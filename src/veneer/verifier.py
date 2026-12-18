@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from veneer.vfs import (
+    A_CONTENTS,
+    A_TYPE,
+    GPU_MANIFEST_NAME,
+    T_DIR,
+    load_fs_pickle,
+    vfs_get,
+    vfs_nvidia_paths,
+)
 
 _PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 _BANNED_PUBLIC_CANARIES = (
@@ -84,23 +95,9 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
     else:
         report.passed.append(f"CPU count consistent ({expected_cpus} vCPUs)")
 
-    # 4. GPU presence / absence consistency
-    nvidia_proc = honeyfs_dir / "proc" / "driver" / "nvidia"
-    if hw["gpu"]["enabled"]:
-        gpu_files = list((nvidia_proc / "gpus").glob("*/information")) if nvidia_proc.exists() else []
-        if len(gpu_files) != hw["gpu"]["count"]:
-            report.errors.append(
-                f"GPU count mismatch: profile={hw['gpu']['count']}, /proc/driver/nvidia={len(gpu_files)}"
-            )
-        else:
-            report.passed.append(f"GPU topology consistent ({hw['gpu']['count']}x {hw['gpu']['short_name']})")
-    else:
-        if nvidia_proc.exists():
-            report.errors.append("Non-GPU persona leaked /proc/driver/nvidia/")
-        elif (honeyfs_dir / "raid").exists():
-            report.errors.append("Non-GPU persona leaked /raid/ model directory")
-        else:
-            report.passed.append("Non-GPU persona clean (zero NVIDIA/AI filesystem leaks)")
+    # 4. GPU presence / absence consistency (manifest + fs.pickle; on-disk honeyfs
+    # PCI dirs are only checked on POSIX since NTFS cannot hold ':' filenames)
+    _check_gpu_topology(runtime_dir, honeyfs_dir, hw, report)
 
     # 5. Zero unrendered placeholders & zero banned static public canaries
     unrendered: list[str] = []
@@ -140,3 +137,70 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
         report.passed.append(f"Exposed service surface realistic ({len(beacon_ports)} beacon port(s))")
 
     return report
+
+
+def _check_gpu_topology(
+    runtime_dir: Path, honeyfs_dir: Path, hw: dict, report: VerifyReport
+) -> None:
+    gpu = hw["gpu"]
+    manifest_path = runtime_dir / GPU_MANIFEST_NAME
+    pickle_path = runtime_dir / "fs.pickle"
+    nvidia_proc = honeyfs_dir / "proc" / "driver" / "nvidia"
+    tree = load_fs_pickle(pickle_path) if pickle_path.is_file() else None
+    if tree is None:
+        report.errors.append("Missing compiled virtual filesystem: fs.pickle")
+
+    if not gpu["enabled"]:
+        leaks: list[str] = []
+        if nvidia_proc.exists():
+            leaks.append("honeyfs /proc/driver/nvidia/")
+        if (honeyfs_dir / "raid").exists():
+            leaks.append("honeyfs /raid/")
+        if manifest_path.exists():
+            leaks.append(GPU_MANIFEST_NAME)
+        if tree is not None:
+            leaks.extend(f"fs.pickle {p}" for p in vfs_nvidia_paths(tree))
+        if leaks:
+            report.errors.append(f"Non-GPU persona leaked NVIDIA/AI artifacts: {', '.join(leaks[:5])}")
+        else:
+            report.passed.append("Non-GPU persona clean (zero NVIDIA/AI filesystem leaks)")
+        return
+
+    expected = int(gpu["count"])
+    expected_buses = sorted(d["pci_bus"] for d in gpu["devices"])
+    problems: list[str] = []
+
+    if not manifest_path.is_file():
+        problems.append(f"missing {GPU_MANIFEST_NAME}")
+    else:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        buses = sorted(d["pci_bus"] for d in manifest.get("devices", []))
+        if buses != expected_buses:
+            problems.append(f"{GPU_MANIFEST_NAME} lists {len(buses)} GPU(s)")
+
+    if tree is not None:
+        gpus_node = vfs_get(tree, "/proc/driver/nvidia/gpus")
+        vfs_buses = (
+            sorted(
+                str(c[0])
+                for c in gpus_node[A_CONTENTS]
+                if c[A_TYPE] == T_DIR and vfs_get(c, "information") is not None
+            )
+            if gpus_node is not None
+            else []
+        )
+        if vfs_buses != expected_buses:
+            problems.append(f"fs.pickle /proc/driver/nvidia/gpus has {len(vfs_buses)}")
+        dev_nodes = [p for p in vfs_nvidia_paths(tree) if re.fullmatch(r"/dev/nvidia\d+", p)]
+        if len(dev_nodes) != expected:
+            problems.append(f"fs.pickle has {len(dev_nodes)} /dev/nvidiaN node(s)")
+
+    if os.name != "nt":
+        disk = len(list((nvidia_proc / "gpus").glob("*/information")))
+        if disk != expected:
+            problems.append(f"honeyfs /proc/driver/nvidia/gpus has {disk}")
+
+    if problems:
+        report.errors.append(f"GPU topology mismatch (profile={expected}): {'; '.join(problems)}")
+    else:
+        report.passed.append(f"GPU topology consistent ({expected}x {gpu['short_name']})")

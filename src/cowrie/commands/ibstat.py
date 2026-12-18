@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -11,7 +12,11 @@ class Command_ibstat(HoneyPotCommand):
     latency_range = (0.03, 0.065)
 
     def call(self) -> None:
-        for i in range(8):
+        count = hwprofile.ib_hca_count()
+        if count == 0:
+            hwprofile.command_not_found(self, "ibstat")
+            return
+        for i in range(count):
             self.write(
                 f"CA 'mlx5_{i}'\n"
                 "\tCA type: MT4129\n"

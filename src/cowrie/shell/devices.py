@@ -130,11 +130,91 @@ DEVICE_NUMBERS: dict[str, tuple[int, int]] = {
 # A session's own terminal, which devpts creates per login.
 _PTS = re.compile(r"^/dev/pts/(\d+)$")
 
+_NUMBERED = re.compile(r"^(\D+?)(\d+)$")
+
+# Binaries and trees only a GPU host has; hidden on a CPU-only persona.
+GPU_ONLY_PATHS: tuple[str, ...] = (
+    "/usr/bin/nvidia-smi",
+    "/usr/bin/nvidia-persistenced",
+    "/usr/bin/nvidia-debugdump",
+    "/usr/bin/nvidia-cuda-mps-control",
+    "/usr/bin/nvidia-cuda-mps-server",
+    "/usr/bin/nvidia-container-cli",
+    "/usr/bin/nvidia-container-runtime",
+    "/usr/bin/nvidia-ctk",
+    "/usr/bin/nv-fabricmanager",
+    "/usr/bin/nv-hostengine",
+    "/usr/bin/dcgmi",
+    "/usr/bin/nvcc",
+    "/usr/bin/sinfo",
+    "/usr/bin/squeue",
+    "/usr/bin/srun",
+    "/usr/bin/sbatch",
+    "/usr/bin/scontrol",
+    "/usr/sbin/ibstat",
+    "/usr/bin/ibstat",
+    "/usr/local/cuda",
+    "/usr/local/cuda-12.4",
+    "/usr/share/nvidia",
+    "/var/run/nvidia-persistenced",
+    "/run/nvidia-persistenced",
+    "/proc/driver/nvidia",
+    "/etc/slurm",
+)
+
+
+def _hw() -> Any:
+    from cowrie.commands import hwprofile
+
+    return hwprofile
+
+
+def node_visible(path: str) -> bool:
+    """Whether the device node at ``path`` exists on the configured persona.
+
+    With no Veneer profile every node of the legacy DGX H100 tree exists. A
+    persona exposes /dev/nvidiaN only for its own GPUs, NVSwitch nodes only on
+    NVSwitch baseboards, /dev/infiniband only with ConnectX HCAs, and no
+    NVIDIA node at all when it has no GPU."""
+    hw = _hw()
+    if not hw.profile_active():
+        return True
+    if path.startswith("/dev/nvidia"):
+        n = hw.gpu_count()
+        if n == 0:
+            return False
+        name = path[len("/dev/"):]
+        if "nvswitch" in name:
+            return hw.has_nvswitch()
+        match = re.fullmatch(r"nvidia(\d+)", name)
+        if match:
+            return int(match.group(1)) < n
+        return True
+    if path.startswith("/dev/infiniband/"):
+        count = hw.ib_hca_count()
+        if count == 0:
+            return False
+        match = _NUMBERED.match(path.rsplit("/", 1)[-1])
+        if match and match.group(1) in ("uverbs", "umad", "issm"):
+            return int(match.group(2)) < count
+        return True
+    if path in ("/dev/md0", "/dev/md127"):
+        return hw.gpu_count() >= 8
+    return True
+
+
+def gpu_only_paths_hidden() -> bool:
+    """Whether GPU-only binaries and trees must be hidden."""
+    hw = _hw()
+    return not hw.gpus()
+
 
 def nodes() -> list[tuple[str, int, int, int]]:
     """(path, stat mode, uid, gid) of every device node, for the builder."""
     out = []
     for path, kind, _major, _minor, mode, gid in _NODES:
+        if not node_visible(path):
+            continue
         fmt = stat.S_IFCHR if kind == "c" else stat.S_IFBLK
         out.append((path, fmt | mode, 0, gid))
     return out
@@ -143,6 +223,8 @@ def nodes() -> list[tuple[str, int, int, int]]:
 def device_number(path: str) -> tuple[int, int] | None:
     """The (major, minor) of the device node at ``path``, if it is one."""
     if path in DEVICE_NUMBERS:
+        if not node_visible(path):
+            return None
         return DEVICE_NUMBERS[path]
     match = _PTS.match(path)
     if match:
@@ -171,7 +253,7 @@ def block_devices() -> list[tuple[str, int, int, int, str | None]]:
         out.append((name, 259, minor, sizes.get(name, 3662109440), parent))
     out.append(("md0", 9, 0, 1874716672, None))
     out.append(("md127", 9, 127, 29296875008, None))
-    return out
+    return [b for b in out if not b[0].startswith("md") or node_visible(f"/dev/{b[0]}")]
 
 
 def partitions_text() -> str:
@@ -194,12 +276,79 @@ _LATE_SYSFS = ("nvidia", "nvme", "mlx5", "ib_", "infiniband", "0000:")
 _dated: dict[int, int] = {}
 
 
+def hidden_paths() -> list[str]:
+    """Filesystem paths that must not exist on the configured persona."""
+    hw = _hw()
+    if not hw.profile_active():
+        return []
+    hidden: list[str] = []
+    if not hw.gpus():
+        hidden.extend(GPU_ONLY_PATHS)
+    else:
+        if hw.gpu_count() < 4:
+            hidden.extend(p for p in GPU_ONLY_PATHS if p.rsplit("/", 1)[-1] in ("sinfo", "squeue", "srun", "sbatch", "scontrol", "slurm"))
+        if not hw.has_nvswitch():
+            hidden.extend(["/usr/bin/nv-fabricmanager", "/usr/share/nvidia/nvswitch"])
+    if not hw.ib_hca_count():
+        hidden.extend(["/usr/sbin/ibstat", "/usr/bin/ibstat"])
+    return hidden
+
+
+def prune_persona_tree(fs: Any) -> None:
+    """Remove device nodes and GPU-only files the persona does not have from
+    a filesystem built for the DGX H100 superset, so ls /dev, ls /usr/bin and
+    which agree with lspci and nvidia-smi."""
+    from cowrie.shell import fs as fsmod
+
+    hw = _hw()
+    if not hw.profile_active():
+        return
+
+    def remove(path: str) -> None:
+        parent_path, _, name = path.rstrip("/").rpartition("/")
+        try:
+            parent = fs.getfile(parent_path or "/", follow_symlinks=False)
+        except Exception:
+            return
+        if parent is None or parent[fsmod.A_TYPE] != fsmod.T_DIR:
+            return
+        contents = parent[fsmod.A_CONTENTS]
+        contents[:] = [e for e in contents if e[fsmod.A_NAME] != name]
+
+    def walk(dir_path: str) -> None:
+        try:
+            node = fs.getfile(dir_path, follow_symlinks=False)
+        except Exception:
+            return
+        if node is None or node[fsmod.A_TYPE] != fsmod.T_DIR:
+            return
+        keep = []
+        for entry in node[fsmod.A_CONTENTS]:
+            child = f"{dir_path}/{entry[fsmod.A_NAME]}"
+            if entry[fsmod.A_TYPE] == fsmod.T_DIR:
+                walk(child)
+                if child.startswith(("/dev/nvidia", "/dev/infiniband")) and not entry[fsmod.A_CONTENTS]:
+                    continue
+                keep.append(entry)
+            elif node_visible(child):
+                keep.append(entry)
+        node[fsmod.A_CONTENTS][:] = keep
+
+    walk("/dev")
+    for path in hidden_paths():
+        remove(path)
+
+
 def stamp_boot_times(fs: Any, boot: float) -> None:
     """Date /dev the way devtmpfs does: udev creates it in the first seconds
     after boot, so its entries carry the boot time, not an install date.
     /proc and /sys are dated the same way (see stamp_kernel_trees)."""
     from cowrie.shell import fs as fsmod
 
+    try:
+        prune_persona_tree(fs)
+    except Exception:
+        pass
     if boot < 946684800:
         # No real start time (a test harness): keep the stored dates.
         return

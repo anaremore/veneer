@@ -3,15 +3,37 @@
 from __future__ import annotations
 
 import json
+import os
+import pickle
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.serialization import (
+    load_ssh_private_key,
+    load_ssh_public_key,
+)
 
 from veneer.auditor import audit_logs
 from veneer.cli import main as cli_main
 from veneer.compiler import compile_persona
 from veneer.schema import load_persona
 from veneer.verifier import verify_runtime
+from veneer.vfs import (
+    A_CONTENTS,
+    A_CTIME,
+    A_MODE,
+    A_TYPE,
+    GPU_MANIFEST_NAME,
+    T_CHR,
+    T_DIR,
+    T_FILE,
+    load_fs_pickle,
+    vfs_get,
+    vfs_nvidia_paths,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PRESETS_DIR = REPO_ROOT / "presets"
@@ -129,3 +151,163 @@ def test_cli_workflow_and_audit(tmp_path: Path) -> None:
     assert summary.failed_commands["htop"] == 1
     assert len(summary.canary_hits) == 1
     assert summary.canary_hits[0]["canary"] == "aws_access_key"
+
+
+def _all_ctimes(node: list, out: list[int]) -> list[int]:
+    for child in node[A_CONTENTS]:
+        out.append(child[A_CTIME])
+        if child[A_TYPE] == T_DIR:
+            _all_ctimes(child, out)
+    return out
+
+
+def test_fs_pickle_gpu_persona_has_full_colon_safe_topology(tmp_path: Path) -> None:
+    spec = load_persona(PRESETS_DIR / "dgx-h100-8x.yaml")
+    runtime_dir = tmp_path / "rt-gpu"
+    profile = compile_persona(spec, REPO_ROOT, runtime_dir, tmp_path / "data-gpu")
+    gpu = profile["hardware"]["gpu"]
+
+    tree = load_fs_pickle(runtime_dir / "fs.pickle")
+    gpus_node = vfs_get(tree, "/proc/driver/nvidia/gpus")
+    assert gpus_node is not None
+    buses = sorted(c[0] for c in gpus_node[A_CONTENTS])
+    assert buses == sorted(d["pci_bus"] for d in gpu["devices"])
+    assert all(":" in b for b in buses)
+    for dev in gpu["devices"]:
+        info = vfs_get(tree, f"/proc/driver/nvidia/gpus/{dev['pci_bus']}/information")
+        assert info is not None and info[A_TYPE] == T_FILE
+        assert dev["uuid"].encode() in info[A_CONTENTS]
+        node = vfs_get(tree, f"/dev/nvidia{dev['minor']}")
+        assert node is not None and node[A_TYPE] == T_CHR and stat.S_ISCHR(node[A_MODE])
+    assert vfs_get(tree, "/dev/nvidiactl") is not None
+    assert vfs_get(tree, "/proc/driver/nvidia/version") is not None
+
+    manifest = json.loads((runtime_dir / GPU_MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["count"] == gpu["count"] == len(manifest["devices"])
+
+    # On Windows no colon-named directory may be created on disk; on POSIX it must be.
+    disk_gpus = runtime_dir / "honeyfs" / "proc" / "driver" / "nvidia" / "gpus"
+    if os.name == "nt":
+        assert not disk_gpus.exists()
+    else:
+        assert len(list(disk_gpus.glob("*/information"))) == gpu["count"]
+
+    # honeyfs + txtcmds are embedded, with persona-rendered contents
+    hostname = vfs_get(tree, "/etc/hostname")
+    assert hostname is not None
+    assert hostname[A_CONTENTS] == (profile["identity"]["hostname"] + "\n").encode()
+    lscpu = vfs_get(tree, "/usr/bin/lscpu")
+    assert lscpu is not None and lscpu[A_MODE] & 0o111
+    assert vfs_get(tree, f"/home/{profile['identity']['admin_user']}") is not None
+    assert vfs_get(tree, "/home/phil") is None
+
+    # ctimes are jittered around the persona's fs_ctime, not one static capture time
+    ctimes = _all_ctimes(tree, [])
+    fs_ctime = profile["os"]["fs_ctime"]
+    assert min(ctimes) >= fs_ctime
+    assert len(set(ctimes)) > 100
+    assert 1718150400 not in ctimes
+
+
+def test_fs_pickle_cpu_persona_has_zero_nvidia_entries(tmp_path: Path) -> None:
+    spec = load_persona(PRESETS_DIR / "linux-server-cpu.yaml")
+    runtime_dir = tmp_path / "rt-cpu"
+    compile_persona(spec, REPO_ROOT, runtime_dir, tmp_path / "data-cpu")
+
+    tree = load_fs_pickle(runtime_dir / "fs.pickle")
+    assert vfs_nvidia_paths(tree) == []
+    assert vfs_get(tree, "/proc/driver/nvidia") is None
+    assert vfs_get(tree, "/usr/bin/nvidia-smi") is None
+    assert vfs_get(tree, "/raid") is None
+    assert vfs_get(tree, "/dev/null") is not None
+    assert not (runtime_dir / GPU_MANIFEST_NAME).exists()
+    modules = runtime_dir / "honeyfs" / "proc" / "modules"
+    if modules.is_file():
+        assert "nvidia" not in modules.read_text(encoding="utf-8")
+    assert verify_runtime(runtime_dir).ok
+
+
+def test_verifier_catches_nvidia_leak_in_cpu_fs_pickle(tmp_path: Path) -> None:
+    spec = load_persona(PRESETS_DIR / "linux-server-cpu.yaml")
+    runtime_dir = tmp_path / "rt-leak"
+    compile_persona(spec, REPO_ROOT, runtime_dir, tmp_path / "data-leak")
+
+    pickle_path = runtime_dir / "fs.pickle"
+    tree = load_fs_pickle(pickle_path)
+    dev = vfs_get(tree, "/dev")
+    assert dev is not None
+    dev[A_CONTENTS].append(["nvidia0", T_CHR, 0, 0, 0, stat.S_IFCHR | 0o666, 0, b"", None, None])
+    pickle_path.write_bytes(pickle.dumps(tree, protocol=4))
+
+    report = verify_runtime(runtime_dir)
+    assert not report.ok
+    assert any("/dev/nvidia0" in e for e in report.errors)
+
+
+def test_verifier_catches_gpu_topology_mismatch(tmp_path: Path) -> None:
+    spec = load_persona(PRESETS_DIR / "gpu-infer-a100-4x.yaml")
+    runtime_dir = tmp_path / "rt-mismatch"
+    compile_persona(spec, REPO_ROOT, runtime_dir, tmp_path / "data-mismatch")
+
+    manifest_path = runtime_dir / GPU_MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["devices"] = manifest["devices"][:-1]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    report = verify_runtime(runtime_dir)
+    assert not report.ok
+    assert any("GPU topology mismatch" in e for e in report.errors)
+
+
+def test_fs_pickle_builds_without_twisted_or_cowrie(tmp_path: Path) -> None:
+    """The compiler must stay pure Python: block twisted/cowrie imports entirely."""
+    script = (
+        "import sys\n"
+        "sys.modules['twisted'] = None\n"
+        "sys.modules['cowrie'] = None\n"
+        "from pathlib import Path\n"
+        "from veneer.compiler import compile_persona\n"
+        "from veneer.schema import load_persona\n"
+        f"root = Path({str(REPO_ROOT)!r})\n"
+        f"out = Path({str(tmp_path / 'rt-pure')!r})\n"
+        "spec = load_persona(root / 'presets' / 'workstation-rtx4090.yaml')\n"
+        "compile_persona(spec, root, out, out.parent / 'data-pure')\n"
+        "assert (out / 'fs.pickle').is_file()\n"
+        "print('OK')\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"))
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=300
+    )
+    assert result.returncode == 0, result.stderr
+    assert "OK" in result.stdout
+
+
+def test_ssh_host_keys_generated_per_deployment_and_wired(tmp_path: Path) -> None:
+    spec_a = load_persona(PRESETS_DIR / "linux-server-cpu.yaml")
+    spec_b = load_persona(PRESETS_DIR / "linux-server-cpu.yaml")
+    rt_a, rt_b = tmp_path / "rt-a", tmp_path / "rt-b"
+    compile_persona(spec_a, REPO_ROOT, rt_a, tmp_path / "data-a")
+    compile_persona(spec_b, REPO_ROOT, rt_b, tmp_path / "data-b")
+
+    for kind in ("ed25519", "rsa", "ecdsa"):
+        priv = rt_a / f"ssh_host_{kind}_key"
+        pub = rt_a / f"ssh_host_{kind}_key.pub"
+        assert priv.is_file() and pub.is_file()
+        assert priv.read_bytes().startswith(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        load_ssh_private_key(priv.read_bytes(), password=None)
+        load_ssh_public_key(pub.read_bytes().strip())
+        if os.name != "nt":
+            assert stat.S_IMODE(priv.stat().st_mode) == 0o600
+        # Distinct deployments never share host keys
+        assert pub.read_bytes() != (rt_b / f"ssh_host_{kind}_key.pub").read_bytes()
+
+        cfg = (rt_a / "cowrie.cfg").read_text(encoding="utf-8")
+        assert f"{kind}_private_key = {priv.resolve().as_posix()}" in cfg
+        assert f"{kind}_public_key = {pub.resolve().as_posix()}" in cfg
+
+    # Rebuilding the same runtime keeps the existing host identity
+    before = (rt_a / "ssh_host_ed25519_key.pub").read_bytes()
+    compile_persona(load_persona(PRESETS_DIR / "linux-server-cpu.yaml"), REPO_ROOT, rt_a,
+                    tmp_path / "data-a")
+    assert (rt_a / "ssh_host_ed25519_key.pub").read_bytes() == before

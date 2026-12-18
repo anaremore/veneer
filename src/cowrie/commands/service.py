@@ -12,6 +12,7 @@ from __future__ import annotations
 import getopt
 from typing import Any
 
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -39,6 +40,8 @@ class Command_service(HoneyPotCommand):
             "[ + ]  uuidd",
         )
         for line in output:
+            if not hwprofile.service_visible(line[7:]):
+                continue
             self.write(line + "\n")
 
     def help(self) -> None:

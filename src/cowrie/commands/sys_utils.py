@@ -19,7 +19,8 @@ from typing import Any
 
 from cowrie.shell import devices, fs
 from cowrie.shell import pwd as pwdmod
-from cowrie.core.node_profile import node_admin_user, node_beacon_ports, node_hostname
+from cowrie.core.node_profile import node_admin_user, node_beacon_ports, node_hostname, veneer_profile
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 from cowrie.shell.pipe import PipeProtocol
 
@@ -646,7 +647,30 @@ class Command_dpkg(HoneyPotCommand):
                 "||/ Name                       Version                        Architecture Description\n"
                 "+++-==========================-==============================-============-========================================\n"
             )
-            for name, ver, arch, desc in self._PACKAGES:
+            pkgs = self._PACKAGES
+            if veneer_profile():
+                gpus = hwprofile.gpus()
+                drv = hwprofile.gpu_driver()
+                major = drv.split(".")[0]
+                cuda = hwprofile.gpu_cuda()
+                cuda_dash = cuda.replace(".", "-")
+                out = []
+                for name, ver, arch, desc in pkgs:
+                    if name.startswith(("cuda-", "datacenter-gpu", "nvidia-")):
+                        if not gpus:
+                            continue
+                        if name == "nvidia-fabricmanager-550" and not hwprofile.has_nvswitch():
+                            continue
+                        if name == "datacenter-gpu-manager" and hwprofile.gpu_pci_info(gpus[0]["model"])["class_id"] == "0300":
+                            continue
+                        name = name.replace("550", major).replace("12-4", cuda_dash)
+                        ver = ver.replace("550.127.05", drv).replace("12.4.1", f"{cuda}.1")
+                        desc = desc.replace("12.4", cuda)
+                    if name == "docker-ce" and not gpus and not veneer_profile().get("services", {}).get("docker", {}).get("enabled", False):
+                        continue
+                    out.append((name, ver, arch, desc))
+                pkgs = tuple(sorted(out))
+            for name, ver, arch, desc in pkgs:
                 self.write(f"ii  {name:<26} {ver:<30} {arch:<12} {desc}\n")
             return
         self.write("Debian 'dpkg' package management program version 1.21.1 (amd64).\n")
@@ -659,8 +683,10 @@ class Command_lsof(HoneyPotCommand):
         admin = node_admin_user()
         rows = [
             "sshd       1204    root    3u  IPv4  19412      0t0  TCP *:ssh (LISTEN)",
-            "nv-hosten  1412    root    7u  IPv4  21408      0t0  TCP 127.0.0.1:5555 (LISTEN)",
         ]
+        has_gpu = bool(hwprofile.gpus())
+        if has_gpu:
+            rows.append("nv-hosten  1412    root    7u  IPv4  21408      0t0  TCP 127.0.0.1:5555 (LISTEN)")
         if 2375 in bports:
             rows.append("dockerd    2045    root    8u  IPv4  22910      0t0  TCP *:2375 (LISTEN)")
         if 9400 in bports:
@@ -671,7 +697,8 @@ class Command_lsof(HoneyPotCommand):
             rows.append(f"ray-dash   3914 {admin:<9s} 11u  IPv4  34120      0t0  TCP *:8265 (LISTEN)")
         if 8000 in bports:
             rows.append(f"python3    4182 {admin:<9s} 14u  IPv4  38920      0t0  TCP *:8000 (LISTEN)")
-            rows.append(f"python3    4182 {admin:<9s} 22u   CHR  195,0      0t0  412 /dev/nvidia0")
+            if has_gpu:
+                rows.append(f"python3    4182 {admin:<9s} 22u   CHR  195,0      0t0  412 /dev/nvidia0")
         if 8888 in bports:
             rows.append(f"jupyter-l  4210 {admin:<9s}  9u  IPv4  41012      0t0  TCP *:8888 (LISTEN)")
         filt = next((a for a in self.args if a.startswith(":") or a.startswith("/dev/")), None)

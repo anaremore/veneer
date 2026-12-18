@@ -1,0 +1,37 @@
+# Keep the build context small and free of secrets / per-deployment artifacts.
+.git
+.github
+.gitignore
+.dockerignore
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.venv
+venv
+*.egg-info
+build
+dist
+
+# Per-deployment / private artifacts: NEVER bake into an image
+runtime
+data
+var
+persona.yaml
+*.env
+.env
+**/canaries.json
+**/*.pem
+**/*.key
+**/id_rsa*
+**/id_ed25519*
+
+# Stale Twisted plugin cache (regenerated during the image build)
+src/twisted/plugins/dropin.cache
+
+# Not needed at runtime
+tests
+docs
+deploy
+docker/docker-compose*.yml

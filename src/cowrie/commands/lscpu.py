@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 
+from cowrie.commands import hwprofile
 from cowrie.shell import fs
 from cowrie.shell.command import HoneyPotCommand
 
@@ -206,6 +207,70 @@ def format_lscpu_from_cpuinfo(raw: bytes) -> str:
     return "".join(out)
 
 
+def synth_cpuinfo() -> str:
+    """/proc/cpuinfo for the Veneer profile's CPU topology."""
+    cpu = hwprofile.cpu()
+    sockets = max(1, int(cpu.get("sockets", 1) or 1))
+    cores = max(1, int(cpu.get("cores_per_socket", 1) or 1))
+    threads = max(1, int(cpu.get("threads_per_core", 1) or 1))
+    total = hwprofile.cpu_total()
+    model_name = str(cpu.get("model", "Intel(R) Xeon(R) CPU"))
+    vendor = str(cpu.get("vendor", "GenuineIntel"))
+    mhz = float(cpu.get("mhz", 2000.0) or 2000.0)
+    amd = "AMD" in vendor.upper()
+    if amd:
+        family, model, stepping, l3_per_core = "25", "1", "1", 4096
+    elif "Platinum 84" in model_name or "Gold 64" in model_name:
+        family, model, stepping, l3_per_core = "6", "143", "8", 1920
+    else:
+        family, model, stepping, l3_per_core = "6", "106", "6", 1536
+    flags = (
+        "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush "
+        "mmx fxsr sse sse2 ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl "
+        "xtopology nonstop_tsc cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 "
+        "x2apic movbe popcnt aes xsave avx f16c rdrand lahf_lm abm avx2 bmi1 bmi2 erms "
+        "sha_ni"
+    )
+    flags += " svm" if amd else " vmx avx512f avx512dq avx512cd avx512bw avx512vl"
+    phys_total = cores * sockets
+    out: list[str] = []
+    for p in range(total):
+        # Linux enumerates the first thread of every core, then the siblings.
+        phys_core = p % phys_total
+        phys = phys_core // cores
+        core_id = phys_core % cores
+        out.append(
+            f"processor\t: {p}\n"
+            f"vendor_id\t: {vendor}\n"
+            f"cpu family\t: {family}\n"
+            f"model\t\t: {model}\n"
+            f"model name\t: {model_name}\n"
+            f"stepping\t: {stepping}\n"
+            f"cpu MHz\t\t: {mhz:.3f}\n"
+            f"cache size\t: {l3_per_core * cores} KB\n"
+            f"physical id\t: {phys}\n"
+            f"siblings\t: {cores * threads}\n"
+            f"core id\t\t: {core_id}\n"
+            f"cpu cores\t: {cores}\n"
+            f"flags\t\t: {flags}\n"
+            f"bogomips\t: {mhz * 2:.2f}\n"
+            "address sizes\t: 46 bits physical, 57 bits virtual\n\n"
+        )
+    return "".join(out)
+
+
+def _cpuinfo_matches_profile(raw: bytes) -> bool:
+    """True when the session's /proc/cpuinfo already describes the profile's
+    CPU (or no Veneer profile is configured)."""
+    if not hwprofile.profile_active():
+        return True
+    stanzas = _parse_cpuinfo(raw) if raw else []
+    if len(stanzas) != hwprofile.cpu_total():
+        return False
+    want = str(hwprofile.cpu().get("model", ""))
+    return not want or stanzas[0].get("model name", "") == want
+
+
 class Command_lscpu(HoneyPotCommand):
     def call(self) -> None:
         # Honor an explicit operator override in [honeypot] txtcmds_path if present.
@@ -218,6 +283,8 @@ class Command_lscpu(HoneyPotCommand):
             raw = self.fs.file_contents("/proc/cpuinfo")
         except (fs.FileNotFound, IsADirectoryError):
             raw = b""
+        if not _cpuinfo_matches_profile(raw):
+            raw = synth_cpuinfo().encode()
         self.write(format_lscpu_from_cpuinfo(raw))
 
 

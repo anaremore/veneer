@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 
 PCI_DEVICES: list[tuple[str, str, str, str, str]] = [
@@ -37,6 +38,57 @@ PCI_DEVICES: list[tuple[str, str, str, str, str]] = [
 
 commands: dict[str, Any] = {}
 
+_IB_SLOTS = ("19", "41", "50", "5f", "9b", "c1", "cf", "dd")
+_NVSWITCH_SLOTS = ("6a", "6b", "e8", "e9")
+
+
+def pci_devices() -> list[tuple[str, str, str, str, str]]:
+    """The PCI device list for the configured persona.
+
+    With no Veneer profile this is exactly the legacy DGX H100 list. With a
+    profile the GPUs, InfiniBand HCAs and NVSwitches follow the hardware
+    section, and a CPU-only persona shows no NVIDIA device at all.
+    """
+    if not hwprofile.profile_active():
+        return list(PCI_DEVICES)
+
+    if hwprofile.is_amd():
+        base = [
+            ("00:00.0", "Host bridge", "0600", "Advanced Micro Devices, Inc. [AMD] Starship/Matisse Root Complex", "1022:1480"),
+            ("00:01.0", "Host bridge", "0600", "Advanced Micro Devices, Inc. [AMD] Starship/Matisse PCIe Dummy Host Bridge", "1022:1482"),
+            ("00:14.0", "SMBus", "0c05", "Advanced Micro Devices, Inc. [AMD] FCH SMBus Controller (rev 61)", "1022:790b"),
+            ("00:14.3", "ISA bridge", "0601", "Advanced Micro Devices, Inc. [AMD] FCH LPC Bridge (rev 51)", "1022:790e"),
+        ]
+    else:
+        base = [d for d in PCI_DEVICES if d[4].startswith("8086:")]
+    devs = list(base)
+    devs.append(PCI_DEVICES[4])  # boot NVMe
+    if hwprofile.gpu_count() or int(hwprofile.ram_gb()) >= 128:
+        devs.append(PCI_DEVICES[5])
+    devs += [d for d in PCI_DEVICES if d[1] == "Ethernet controller"]
+
+    gpus = hwprofile.gpus()
+    used = {d[0].split(":")[0] for d in devs}
+    for g in gpus:
+        info = hwprofile.gpu_pci_info(g["model"])
+        devs.append((g["bus"], info["class_name"], info["class_id"], info["desc"], info["vd"]))
+        used.add(g["bus"].split(":")[0])
+        if info["class_id"] == "0300":
+            # Consumer boards expose their HDMI audio function too.
+            devs.append(
+                (g["bus"].rsplit(".", 1)[0] + ".1", "Audio device", "0403", "NVIDIA Corporation AD102 High Definition Audio Controller (rev a1)", "10de:22ba")
+            )
+    for slot in _IB_SLOTS[: hwprofile.ib_hca_count()]:
+        if slot not in used:
+            devs.append((f"{slot}:00.0", "Infiniband controller", "0207", "Mellanox Technologies MT2910 Family [ConnectX-7]", "15b3:1021"))
+    if hwprofile.has_nvswitch():
+        model = hwprofile.gpu_pci_info(hwprofile.gpu_model())["codename"]
+        short = hwprofile.gpu_short_name() or "H100"
+        for slot in _NVSWITCH_SLOTS:
+            devs.append((f"{slot}:00.0", "Bridge", "0680", f"NVIDIA Corporation {model} [{short} NVSwitch] (rev a1)", "10de:22a3"))
+    devs.sort(key=lambda d: d[0])
+    return devs
+
 
 class Command_lspci(HoneyPotCommand):
     latency_range = (0.035, 0.075)
@@ -56,7 +108,7 @@ class Command_lspci(HoneyPotCommand):
             elif arg == "-s" and idx + 1 < len(self.args):
                 slot_filter = self.args[idx + 1].lower()
 
-        for bdf, cls_name, cls_id, desc, vd_id in PCI_DEVICES:
+        for bdf, cls_name, cls_id, desc, vd_id in pci_devices():
             if vendor_filter:
                 v_part, _, d_part = vendor_filter.partition(":")
                 dev_v, _, dev_d = vd_id.partition(":")
@@ -75,9 +127,12 @@ class Command_lspci(HoneyPotCommand):
                 self.write(f"{bdf} {cls_name}: {desc}\n")
 
             if verbose:
-                if "10de:2330" in vd_id:
+                if vd_id.startswith("10de:") and cls_id in ("0300", "0302"):
+                    sub = desc.split(" (rev")[0].replace("NVIDIA Corporation ", "")
+                    if not hwprofile.profile_active():
+                        sub = "GH100 [DGX H100]"
                     self.write(
-                        "\tSubsystem: NVIDIA Corporation GH100 [DGX H100]\n"
+                        f"\tSubsystem: NVIDIA Corporation {sub}\n"
                         "\tFlags: bus master, fast devsel, latency 0, NUMA node 0\n"
                         "\tKernel driver in use: nvidia\n"
                         "\tKernel modules: nvidia_drm, nvidia\n\n"

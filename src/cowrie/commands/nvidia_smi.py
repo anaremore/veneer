@@ -4,6 +4,7 @@ import datetime
 import random
 from typing import Any
 
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 
 DRIVER_VERSION = "550.127.05"
@@ -156,9 +157,9 @@ def _query_field(gpu: dict[str, Any], field: str, nounits: bool) -> str:
         "gpu_serial": (gpu["serial"], gpu["serial"]),
         "pci.bus_id": (gpu["bus_id"], gpu["bus_id"]),
         "gpu_bus_id": (gpu["bus_id"], gpu["bus_id"]),
-        "driver_version": (DRIVER_VERSION, DRIVER_VERSION),
+        "driver_version": (hwprofile.gpu_driver(), hwprofile.gpu_driver()),
         "vbios_version": (VBIOS_VERSION, VBIOS_VERSION),
-        "count": (str(len(GPUS)), str(len(GPUS))),
+        "count": (str(len(_base_gpus())), str(len(_base_gpus()))),
         "temperature.gpu": (f"{gpu['temp']}", f"{gpu['temp']}"),
         "utilization.gpu": (f"{gpu['util_gpu']} %", f"{gpu['util_gpu']}"),
         "utilization.memory": (f"{gpu['util_mem']} %", f"{gpu['util_mem']}"),
@@ -168,13 +169,17 @@ def _query_field(gpu: dict[str, Any], field: str, nounits: bool) -> str:
         "power.draw": (f"{gpu['power_draw']:.2f} W", f"{gpu['power_draw']:.2f}"),
         "power.limit": (f"{gpu['power_limit']:.2f} W", f"{gpu['power_limit']:.2f}"),
         "pstate": (gpu["pstate"], gpu["pstate"]),
-        "compute_cap": ("9.0", "9.0"),
+        "compute_cap": (_cc(gpu), _cc(gpu)),
         "persistence_mode": ("Enabled", "Enabled"),
         "ecc.mode.current": ("Enabled", "Enabled"),
     }
     if f in mapping:
         return mapping[f][1 if nounits else 0]
     return "[N/A]"
+
+
+def _cc(gpu: dict[str, Any]) -> str:
+    return str(hwprofile.gpu_pci_info(gpu["name"])["compute_cap"])
 
 
 def _render_table(
@@ -188,7 +193,7 @@ def _render_table(
     lines = [
         now,
         "+" + "-" * 89 + "+",
-        f"| NVIDIA-SMI {DRIVER_VERSION:<14} Driver Version: {DRIVER_VERSION:<14} CUDA Version: {CUDA_VERSION:<16} |",
+        f"| NVIDIA-SMI {hwprofile.gpu_driver():<14} Driver Version: {hwprofile.gpu_driver():<14} CUDA Version: {hwprofile.gpu_cuda():<16} |",
         "|" + "-" * 41 + "+" + "-" * 24 + "+" + "-" * 22 + "|",
         "| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |",
         "| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |",
@@ -244,32 +249,59 @@ def _render_table(
 
 
 def _render_topo() -> str:
-    cols = [f"GPU{i}" for i in range(8)] + [f"NIC{i}" for i in range(8)]
-    header = "\t" + "\t".join(cols) + "\tCPU Affinity\tNUMA Affinity"
-    rows = [header]
-    for i in range(8):
-        cells = []
-        for j in range(8):
-            cells.append(" X " if i == j else "NV18")
-        for n in range(8):
-            if n == i:
-                cells.append("PIX")
-            elif (i < 4 and n < 4) or (i >= 4 and n >= 4):
-                cells.append("NODE")
-            else:
-                cells.append("SYS")
-        cpu_aff = "0-55,112-167" if i < 4 else "56-111,168-223"
-        numa = "0" if i < 4 else "1"
-        rows.append(f"GPU{i}\t" + "\t".join(cells) + f"\t{cpu_aff}\t{numa}")
+    n = len(_base_gpus())
+    nics = hwprofile.ib_hca_count()
+    cpu = hwprofile.cpu()
+    total = hwprofile.cpu_total()
+    sockets = max(1, int(cpu.get("sockets", 1) or 1))
+    threads = max(1, int(cpu.get("threads_per_core", 1) or 1))
+    cores_total = max(1, total // threads)
+    cores_per_node = max(1, cores_total // sockets)
+    if hwprofile.has_nvswitch():
+        link = "NV18"
+    elif n > 1 and hwprofile.gpu_pci_info(hwprofile.gpu_model())["class_id"] == "0302":
+        link = "NV12"
+    else:
+        link = "SYS"
+    per_node = max(1, -(-n // sockets))
+
+    def numa(i: int) -> int:
+        return min(sockets - 1, i // per_node)
+
+    def pci(a: int, b: int) -> str:
+        return "NODE" if numa(a) == numa(b) else "SYS"
+
+    cols = [f"GPU{i}" for i in range(n)] + [f"NIC{i}" for i in range(nics)]
+    rows = ["\t" + "\t".join(cols) + "\tCPU Affinity\tNUMA Affinity"]
+    for i in range(n):
+        cells = [" X " if i == j else (link if link != "SYS" else pci(i, j)) for j in range(n)]
+        cells += ["PIX" if k == i else pci(i, k) for k in range(nics)]
+        lo = numa(i) * cores_per_node
+        hi = lo + cores_per_node - 1
+        if threads > 1:
+            aff = f"{lo}-{hi},{lo + cores_total}-{hi + cores_total}"
+        else:
+            aff = f"{lo}-{hi}"
+        rows.append(f"GPU{i}\t" + "\t".join(cells) + f"\t{aff}\t{numa(i)}")
+    for k in range(nics):
+        cells = ["PIX" if k == j else pci(k, j) for j in range(n)]
+        cells += [" X " if k == m else pci(k, m) for m in range(nics)]
+        rows.append(f"NIC{k}\t" + "\t".join(cells))
     rows.append("")
-    rows.append(
+    legend = (
         "Legend:\n"
         "  X    = Self\n"
         "  PIX  = Connection traversing at most a single PCIe bridge\n"
         "  NODE = Connection traversing PCIe as well as the interconnect between PCIe Host Bridges within a NUMA node\n"
-        "  SYS  = Connection traversing PCIe as well as the SMP interconnect between NUMA nodes\n"
-        "  NV18 = Connection traversing a bonded set of 18 NVLinks (900 GB/s bidirectional)"
+        "  SYS  = Connection traversing PCIe as well as the SMP interconnect between NUMA nodes"
     )
+    if link.startswith("NV"):
+        num = link[2:]
+        bw = "900 GB/s" if num == "18" else "600 GB/s"
+        legend += f"\n  {link} = Connection traversing a bonded set of {num} NVLinks ({bw} bidirectional)"
+    if nics:
+        legend += "\n\nNIC Legend:\n\n" + "\n".join(f"  NIC{k}: mlx5_{k}" for k in range(nics))
+    rows.append(legend)
     return "\n".join(rows) + "\n"
 
 
@@ -278,11 +310,11 @@ def _render_query_detail(selected: list[dict[str, Any]]) -> str:
         "%a %b %d %H:%M:%S %Y"
     )
     lines = [
-        f"==============NVSMI LOG==============",
+        "==============NVSMI LOG==============",
         f"Timestamp                                 : {now}",
-        f"Driver Version                            : {DRIVER_VERSION}",
-        f"CUDA Version                              : {CUDA_VERSION}",
-        f"Attached GPUs                             : {len(GPUS)}",
+        f"Driver Version                            : {hwprofile.gpu_driver()}",
+        f"CUDA Version                              : {hwprofile.gpu_cuda()}",
+        f"Attached GPUs                             : {len(_base_gpus())}",
     ]
     for g in selected:
         mem_free = g["mem_total"] - g["mem_used"]
@@ -291,7 +323,7 @@ def _render_query_detail(selected: list[dict[str, Any]]) -> str:
                 f"GPU {g['bus_id']}",
                 f"    Product Name                          : {g['name']}",
                 "    Product Brand                         : NVIDIA",
-                "    Product Architecture                  : Hopper",
+                f"    Product Architecture                  : {hwprofile.gpu_pci_info(g['name'])['arch']}",
                 "    Persistence Mode                      : Enabled",
                 f"    Serial Number                         : {g['serial']}",
                 f"    GPU UUID                              : {g['uuid']}",
@@ -324,7 +356,7 @@ def _render_query_detail(selected: list[dict[str, Any]]) -> str:
                 "    GPU Power Readings",
                 f"        Power Draw                        : {g['power_draw']:.2f} W",
                 f"        Current Power Limit               : {g['power_limit']:.2f} W",
-                "        Max Power Limit                   : 700.00 W",
+                f"        Max Power Limit                   : {g['power_limit']:.2f} W",
             ]
         )
     return "\n".join(lines) + "\n"
@@ -333,6 +365,10 @@ def _render_query_detail(selected: list[dict[str, Any]]) -> str:
 def _base_gpus() -> list[dict[str, Any]]:
     from cowrie.core.node_profile import node_gpu_devices
 
+    from cowrie.core.node_profile import node_gpu_enabled
+
+    if not node_gpu_enabled():
+        return []
     profile_devs = node_gpu_devices()
     if not profile_devs:
         return GPUS
@@ -397,11 +433,8 @@ class Command_nvidia_smi(HoneyPotCommand):
     latency_range = (0.12, 0.23)
 
     def call(self) -> None:
-        from cowrie.core.node_profile import node_gpu_enabled
-
-        if not node_gpu_enabled():
-            self.errorWrite("bash: nvidia-smi: command not found\n")
-            self.exit_code = 127
+        if not hwprofile.gpu_enabled() or not _base_gpus():
+            hwprofile.command_not_found(self, "nvidia-smi")
             return
         args = list(self.args)
         from cowrie.shell import jobs as jobmod
@@ -441,7 +474,7 @@ class Command_nvidia_smi(HoneyPotCommand):
 
         if any(a in ("-h", "--help") for a in args):
             self.write(
-                "NVIDIA System Management Interface -- v" + DRIVER_VERSION + "\n"
+                "NVIDIA System Management Interface -- v" + hwprofile.gpu_driver() + "\n"
                 "Usage: nvidia-smi [OPTION1 [ARG1]] [OPTION2 [ARG2]] ...\n"
                 "  -L, --list-gpus         Display a list of GPUs connected to the system\n"
                 "  -q, --query             Display GPU or Unit info\n"
@@ -453,10 +486,10 @@ class Command_nvidia_smi(HoneyPotCommand):
 
         if any(a in ("--version", "-v") for a in args) and "topo" not in args:
             self.write(
-                f"NVIDIA-SMI version  : {DRIVER_VERSION}\n"
-                f"NVML version        : {DRIVER_VERSION}\n"
-                f"DRIVER version      : {DRIVER_VERSION}\n"
-                f"CUDA Version        : {CUDA_VERSION}\n"
+                f"NVIDIA-SMI version  : {hwprofile.gpu_driver()}\n"
+                f"NVML version        : {hwprofile.gpu_driver()}\n"
+                f"DRIVER version      : {hwprofile.gpu_driver()}\n"
+                f"CUDA Version        : {hwprofile.gpu_cuda()}\n"
             )
             return
 

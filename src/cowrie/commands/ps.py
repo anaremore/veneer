@@ -57,7 +57,30 @@ def _mem_total_kb(command: HoneyPotCommand) -> int:
                 return int(line.split()[1])
     except Exception:
         pass
+    from cowrie.commands import hwprofile
+
+    if hwprofile.profile_active():
+        return hwprofile.ram_kb()
     return 2113929216
+
+
+_GPU_KTHREAD_PREFIXES = ("nv_", "nvidia", "irq/123-nvidia", "UVM ")
+_IB_KTHREAD_PREFIXES = ("ib-", "ib_")
+
+
+def _visible_kernel_threads() -> list[str]:
+    """Global kernel threads, without NVIDIA / InfiniBand workers on hosts
+    that have no such hardware."""
+    from cowrie.commands import hwprofile
+
+    names = list(_KERNEL_THREADS)
+    if not hwprofile.gpus():
+        names = [n for n in names if not n.startswith(_GPU_KTHREAD_PREFIXES)]
+    if not hwprofile.ib_hca_count():
+        names = [n for n in names if not n.startswith(_IB_KTHREAD_PREFIXES)]
+    if hwprofile.profile_active() and hwprofile.gpu_count() < 8:
+        names = [n for n in names if n not in ("raid10", "md", "jbd2/md0-8")]
+    return names
 
 
 def _kernel_threads(nproc: int, taken: set[int]) -> list[dict[str, Any]]:
@@ -66,7 +89,7 @@ def _kernel_threads(nproc: int, taken: set[int]) -> list[dict[str, Any]]:
     names: list[str] = []
     for n in range(nproc):
         names.extend(t.format(n=n) for t in _PER_CPU_THREADS)
-    names.extend(_KERNEL_THREADS)
+    names.extend(_visible_kernel_threads())
     names.extend(f"kworker/u{2 * nproc + 1}:{i}-events_unbound" for i in range(24))
     names.extend(f"kworker/{n}:1H-kblockd" for n in range(0, nproc, 3))
     rows = []

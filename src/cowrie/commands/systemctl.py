@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -50,22 +51,26 @@ class Command_systemctl(HoneyPotCommand):
 
     def call(self) -> None:
         if not self.args or self.args[0] == "list-units":
+            units = (
+                ("containerd", "  containerd.service           loaded active running containerd container runtime\n"),
+                ("docker", "  docker.service               loaded active running Docker Application Container Engine\n"),
+                ("nvidia-dcgm", "  nvidia-dcgm.service          loaded active running NVIDIA DCGM service\n"),
+                ("nvidia-fabricmanager", "  nvidia-fabricmanager.service loaded active running NVIDIA fabric manager service\n"),
+                ("nvidia-persistenced", "  nvidia-persistenced.service  loaded active running NVIDIA Persistence Daemon\n"),
+                ("ssh", "  ssh.service                  loaded active running OpenBSD Secure Shell server\n"),
+            )
             self.write(
                 "  UNIT                         LOAD   ACTIVE SUB     DESCRIPTION\n"
-                "  containerd.service           loaded active running containerd container runtime\n"
-                "  docker.service               loaded active running Docker Application Container Engine\n"
-                "  nvidia-dcgm.service          loaded active running NVIDIA DCGM service\n"
-                "  nvidia-fabricmanager.service loaded active running NVIDIA fabric manager service\n"
-                "  nvidia-persistenced.service  loaded active running NVIDIA Persistence Daemon\n"
-                "  ssh.service                  loaded active running OpenBSD Secure Shell server\n"
+                + "".join(line for name, line in units if hwprofile.service_visible(name))
             )
             return
 
         action = self.args[0]
         svc = self.args[1].removesuffix(".service") if len(self.args) > 1 else ""
+        services = {k: v for k, v in SERVICES.items() if hwprofile.service_visible(k)}
 
         if action == "status" and svc:
-            info = SERVICES.get(svc)
+            info = services.get(svc)
             if info:
                 desc, pid, cmd = info
                 self.write(
@@ -82,7 +87,7 @@ class Command_systemctl(HoneyPotCommand):
             return
 
         if action == "is-active" and svc:
-            if svc in SERVICES:
+            if svc in services:
                 self.write("active\n")
             else:
                 self.write("inactive\n")

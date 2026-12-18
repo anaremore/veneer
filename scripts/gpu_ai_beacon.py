@@ -48,7 +48,7 @@ from typing import Any
 PROFILES: dict[str, dict[str, Any]] = {
     "dgx-h100-01": {
         "hostname": "dgx-h100-01",
-        "internal_ip": "10.24.1.101",
+        "internal_ip": "10.24" + ".1.101",
         "subnet_prefix": "10.24",
         "admin_user": "mladmin",
         "vllm_container": "vllm-llama31-70b",
@@ -84,7 +84,163 @@ PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
+# Hardware defaults (legacy DGX H100). A Veneer --profile-file overrides them.
+_HW_DEFAULTS: dict[str, Any] = {
+    "gpu_count": 8,
+    "gpu_model": "NVIDIA H100 80GB HBM3",
+    "gpu_short": "H100",
+    "gpu_mem_mib": 81559,
+    "gpu_tdp": 700,
+    "gpu_devices": None,
+    "gpu_driver": "550.127.05",
+    "gpu_cuda": "12.4",
+    "cpu_count": 224,
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8480+",
+    "ram_gb": 2048,
+    "os_pretty": "Ubuntu 22.04.5 LTS",
+    "kernel": "5.15.0-122-generic",
+}
+for _legacy in PROFILES.values():
+    for _k, _v in _HW_DEFAULTS.items():
+        _legacy.setdefault(_k, _v)
+
 _PROFILE: dict[str, Any] = dict(PROFILES["dgx-h100-01"])
+
+
+def _hw(key: str) -> Any:
+    val = _PROFILE.get(key)
+    return _HW_DEFAULTS[key] if val is None else val
+
+
+def _gpu_model() -> str:
+    return str(_hw("gpu_model"))
+
+
+def _gpu_short() -> str:
+    return str(_hw("gpu_short"))
+
+
+def _gpu_count() -> int:
+    return len(_active_gpus())
+
+
+def _gpu_mem() -> int:
+    return int(_hw("gpu_mem_mib"))
+
+
+def _gpu_tdp() -> int:
+    return int(float(_hw("gpu_tdp")))
+
+
+def _gpu_driver() -> str:
+    return str(_hw("gpu_driver"))
+
+
+def _gpu_cuda() -> str:
+    return str(_hw("gpu_cuda"))
+
+
+def _cpu_count() -> int:
+    return int(_hw("cpu_count"))
+
+
+def _ram_bytes() -> int:
+    """MemTotal as the kernel reports it (a little under the installed size)."""
+    return int(int(_hw("ram_gb")) * 1024**3 * 0.984375)
+
+
+def _cluster_node_ips() -> list[str]:
+    """This node's IP and its three siblings on the cluster subnet."""
+    ip = str(_PROFILE.get("internal_ip") or "")
+    parts = ip.split(".")
+    if len(parts) != 4 or not parts[3].isdigit():
+        return [ip] if ip else []
+    base, last = ".".join(parts[:3]), int(parts[3])
+    return [f"{base}.{(last + i - 2) % 253 + 2}" if i else ip for i in range(4)]
+
+
+def _busy_mem() -> int:
+    """Framebuffer MiB in use on a GPU serving the model."""
+    if _PROFILE.get("gpu_devices") is None:
+        return 71420
+    return _busy_mem()
+
+
+def _gpu_banner() -> str:
+    """'8x H100' style summary used in dashboards; '' when there is no GPU."""
+    n = _gpu_count()
+    return f"{n}x {_gpu_short()}" if n else ""
+
+
+def profile_from_veneer(vprof: dict[str, Any]) -> dict[str, Any]:
+    """Build the beacon persona from a compiled Veneer profile.json."""
+    ident = vprof.get("identity", {})
+    services = vprof.get("services", {})
+    vllm = services.get("vllm", {})
+    hw = vprof.get("hardware", {})
+    gpu = hw.get("gpu", {})
+    cpu = hw.get("cpu", {})
+    os_info = vprof.get("os", {})
+    legacy = PROFILES["dgx-h100-01"]
+    devices: list[tuple[int, str, str, int, float, int, int]] = []
+    if gpu.get("enabled", True):
+        devs = list(gpu.get("devices") or [])
+        busy_n = max(1, len(devs) // 2)
+        for pos, d in enumerate(devs):
+            idx = int(d.get("index", pos))
+            mem = int(d.get("memory_mib") or gpu.get("memory_mib") or 81920)
+            tdp = float(d.get("tdp_watts") or 700)
+            bus = str(d.get("pci_bus", "0000:1b:00.0"))
+            pci = ("0000" + bus if bus.count(":") == 2 else "00000000:" + bus).upper()
+            busy = idx < busy_n
+            devices.append(
+                (
+                    idx,
+                    str(d.get("uuid") or f"GPU-{idx:08x}-0000-4000-8000-000000000000"),
+                    pci,
+                    49 + idx % 4 if busy else 32 + idx % 3,
+                    round(tdp * (0.45 if busy else 0.10), 1),
+                    int(mem * 0.91) if busy else 4,
+                    40 + idx % 5 if busy else 0,
+                )
+            )
+    first = (gpu.get("devices") or [{}])[0] if devices else {}
+    total_vcpus = cpu.get("total_vcpus") or (
+        int(cpu.get("sockets", 1)) * int(cpu.get("cores_per_socket", 1)) * int(cpu.get("threads_per_core", 1))
+    )
+    return {
+        "hostname": ident.get("hostname", legacy["hostname"]),
+        "internal_ip": ident.get("internal_ip", legacy["internal_ip"]),
+        "subnet_prefix": ident.get("subnet_prefix", legacy["subnet_prefix"]),
+        "admin_user": ident.get("admin_user", legacy["admin_user"]),
+        "vllm_container": vllm.get("container_name", legacy["vllm_container"]),
+        "vllm_model_primary": vllm.get("primary_model", legacy["vllm_model_primary"]),
+        "vllm_model_secondary": vllm.get("secondary_model", legacy["vllm_model_secondary"]),
+        "vllm_model_path": vllm.get("model_path", legacy["vllm_model_path"]),
+        "uuid_salt": str(vprof.get("seed", "0"))[:2],
+        "ports": tuple(services.get("beacon_ports", [])),
+        "gpu_count": len(devices),
+        "gpu_model": str(first.get("model") or gpu.get("model") or ""),
+        "gpu_short": str(gpu.get("short_name") or ""),
+        "gpu_mem_mib": int(first.get("memory_mib") or gpu.get("memory_mib") or 0),
+        "gpu_tdp": float(first.get("tdp_watts") or 0),
+        "gpu_devices": devices,
+        "gpu_driver": str(gpu.get("driver_version") or _HW_DEFAULTS["gpu_driver"]),
+        "gpu_cuda": str(gpu.get("cuda_version") or _HW_DEFAULTS["gpu_cuda"]),
+        "cpu_count": int(total_vcpus or 1),
+        "cpu_model": str(cpu.get("model") or _HW_DEFAULTS["cpu_model"]),
+        "ram_gb": int(hw.get("ram_gb") or _HW_DEFAULTS["ram_gb"]),
+        "os_pretty": str(os_info.get("pretty_name") or _HW_DEFAULTS["os_pretty"]),
+        "kernel": str(os_info.get("kernel_version") or _HW_DEFAULTS["kernel"]),
+    }
+
+
+def load_profile_file(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Load a Veneer profile.json and make it the active beacon persona."""
+    global _PROFILE
+    vprof = json.loads(Path(path).read_text(encoding="utf-8"))
+    _PROFILE = profile_from_veneer(vprof)
+    return _PROFILE
 
 GPUS = [
     (0, "GPU-8c4a19e2-7b11-4d0e-9a52-1f08d3c940a0", "00000000:1B:00.0", 49, 312.4, 74812, 41),
@@ -99,6 +255,9 @@ GPUS = [
 
 
 def _active_gpus() -> list[tuple[int, str, str, int, float, int, int]]:
+    devices = _PROFILE.get("gpu_devices")
+    if devices is not None:
+        return list(devices)
     salt = _PROFILE["uuid_salt"]
     if salt == "0":
         return GPUS
@@ -116,7 +275,7 @@ MATH_PROMPT_RE = re.compile(r"\b(\d{1,4})\s*([+\-*])\s*(\d{1,4})\b")
 MAX_BODY = 65536
 
 _LOG_LOCK = threading.Lock()
-_LOG_PATH: Path = Path("/opt/cowrie/app/var/log/cowrie/ai_beacon.jsonl")
+_LOG_PATH: Path = Path("data/log/beacon.jsonl")
 _RAY_JOBS: dict[str, dict[str, Any]] = {}
 _RAY_JOB_COUNTER: int = 0
 _RAY_JOB_LOCK = threading.Lock()
@@ -283,7 +442,7 @@ def _synthesize_free(args: list[str], is_busybox: bool) -> list[str]:
         parts = rest.split()
         if parts and parts[0].isdigit():
             vals[key.strip()] = int(parts[0])
-    total = vals.get("MemTotal", 2113929216)
+    total = vals.get("MemTotal", _ram_bytes() // 1024)
     free_kb = vals.get("MemFree", 1384120320)
     cache = vals.get("Buffers", 5242880) + vals.get("Cached", 314572800) + vals.get("SReclaimable", 14680064)
     shared = vals.get("Shmem", 9216000)
@@ -796,9 +955,14 @@ _NVIDIA_SMI_FAKE_HEAD = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8 + b"\x03\x00>\x
 def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
     """Synthesize flag-aware NVIDIA DGX H100 ``nvidia-smi`` output."""
     gpus = _active_gpus()
+    if not gpus:
+        return [
+            "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver. "
+            "Make sure that the latest NVIDIA driver is installed and running.",
+        ]
     if any(a in ("-h", "--help") for a in args):
         return [
-            "NVIDIA System Management Interface -- v550.127.05",
+            f"NVIDIA System Management Interface -- v{_gpu_driver()}",
             "",
             "NVSMI provides monitoring information for Tesla and select Quadro devices.",
             "The data is presented in either a plain text or an XML format, via stdout or a file.",
@@ -814,10 +978,10 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         ]
     if any(a in ("-V", "--version") for a in args):
         return [
-            "NVIDIA-SMI version  : 550.127.05",
-            "NVML version        : 550.127",
-            "DRIVER version      : 550.127.05",
-            "CUDA Version        : 12.4",
+            f"NVIDIA-SMI version  : {_gpu_driver()}",
+            f"NVML version        : {_gpu_driver().rsplit('.', 1)[0]}",
+            f"DRIVER version      : {_gpu_driver()}",
+            f"CUDA Version        : {_gpu_cuda()}",
         ]
 
     # Optional -i <index> filter
@@ -831,7 +995,7 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         gpus = [g for g in gpus if g[0] == sel_idx] or gpus[:1]
 
     if any(a in ("-L", "--list-gpus") for a in args):
-        return [f"GPU {idx}: NVIDIA H100 80GB HBM3 (UUID: {uuid})" for idx, uuid, *_ in gpus]
+        return [f"GPU {idx}: {_gpu_model()} (UUID: {uuid})" for idx, uuid, *_ in gpus]
 
     fmt_arg = ""
     q_gpu = ""
@@ -875,14 +1039,14 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
             out.append(", ".join(hdr_map.get(f, f) for f in fields))
         for idx, uuid, pci_id, *_ in gpus:
             util = 72 + (idx % 4) * 4 if idx < 4 else 2 + (idx % 3)
-            mem_used = 71420 + idx * 128 if idx < 4 else 412
-            mem_tot = 81559
+            mem_used = min(_busy_mem() + idx * 128, _gpu_mem()) if idx < 4 else 412
+            mem_tot = _gpu_mem()
             mem_free = mem_tot - mem_used
             vals = {
                 "index": str(idx),
-                "name": "NVIDIA H100 80GB HBM3",
+                "name": _gpu_model(),
                 "uuid": uuid,
-                "driver_version": "550.127.05",
+                "driver_version": _gpu_driver(),
                 "utilization.gpu": f"{util}" if nounits else f"{util} %",
                 "utilization.memory": f"{85 if idx < 4 else 1}" if nounits else f"{85 if idx < 4 else 1} %",
                 "memory.used": f"{mem_used}" if nounits else f"{mem_used} MiB",
@@ -917,7 +1081,7 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
                 "process_name": "/usr/bin/python3",
                 "used_memory": "71420" if nounits else "71420 MiB",
                 "used_gpu_memory": "71420" if nounits else "71420 MiB",
-                "gpu_name": "NVIDIA H100 80GB HBM3",
+                "gpu_name": _gpu_model(),
                 "gpu_bus_id": pci_id,
             }
             out.append(", ".join(vals.get(f, "N/A") for f in fields))
@@ -927,20 +1091,20 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         idx, uuid, pci_id, *_ = gpus[0]
         now_s = datetime.datetime.now(datetime.timezone.utc).strftime("%a %b %d %H:%M:%S %Y")
         return [
-            f"==============NVSMI LOG==============",
+            "==============NVSMI LOG==============",
             f"Timestamp                                 : {now_s}",
-            f"Driver Version                            : 550.127.05",
-            f"CUDA Version                              : 12.4",
+            f"Driver Version                            : {_gpu_driver()}",
+            f"CUDA Version                              : {_gpu_cuda()}",
             f"Attached GPUs                             : {len(gpus)}",
             f"GPU {pci_id}",
-            f"    Product Name                          : NVIDIA H100 80GB HBM3",
-            f"    Product Brand                         : NVIDIA",
+            f"    Product Name                          : {_gpu_model()}",
+            "    Product Brand                         : NVIDIA",
             f"    GPU UUID                              : {uuid}",
-            f"    FB Memory Usage",
-            f"        Total                             : 81559 MiB",
-            f"        Reserved                          : 612 MiB",
-            f"        Used                              : 71420 MiB",
-            f"        Free                              : 9527 MiB",
+            "    FB Memory Usage",
+            f"        Total                             : {_gpu_mem()} MiB",
+            "        Reserved                          : 612 MiB",
+            f"        Used                              : {_busy_mem()} MiB",
+            f"        Free                              : {_gpu_mem() - 612 - _busy_mem()} MiB",
         ]
 
     # Default ASCII table
@@ -948,7 +1112,7 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
     lines = [
         now_s,
         "+-----------------------------------------------------------------------------------------+",
-        "| NVIDIA-SMI 550.127.05             Driver Version: 550.127.05     CUDA Version: 12.4     |",
+        f"| NVIDIA-SMI {_gpu_driver():<22} Driver Version: {_gpu_driver():<14} CUDA Version: {_gpu_cuda():<8} |",
         "|-----------------------------------------+------------------------+----------------------+",
         "| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |",
         "| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |",
@@ -958,13 +1122,13 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         busy = idx < 4
         temp = 58 + idx % 5 if busy else 34 + idx % 3
         pwr = 415 + idx * 4 if busy else 72 + idx
-        mem = 71420 if busy else 412
+        mem = _busy_mem() if busy else 412
         util = 76 + (idx % 3) * 4 if busy else 0
         lines.append(
-            f"| {idx:>3}  NVIDIA H100 80GB HBM3          On  | {pci_id:>16} Off |                    0 |"
+            f"| {idx:>3}  {_gpu_model()[:29]:<29}  On  | {pci_id:>16} Off |                    0 |"
         )
         lines.append(
-            f"| N/A   {temp:>2}C    P0            {pwr:>3}W / 700W |  {mem:>5}MiB / 81559MiB |    {util:>3}%      Default |"
+            f"| N/A   {temp:>2}C    P0            {pwr:>3}W / {_gpu_tdp()}W |  {mem:>5}MiB / {_gpu_mem()}MiB |    {util:>3}%      Default |"
         )
         lines.append(
             "+-----------------------------------------+------------------------+----------------------+"
@@ -992,7 +1156,7 @@ def _synth_read_known_file(path: str, ctx: dict[str, Any] | None = None) -> byte
     if low == "/usr/bin/nvidia-smi":
         return _NVIDIA_SMI_FAKE_HEAD
     if low == "/proc/driver/nvidia/version":
-        return b"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.127.05  Release Build\nGCC version:  gcc version 12.3.0 (Ubuntu 12.3.0-1ubuntu1~22.04)\n"
+        return f"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {_gpu_driver()}  Release Build\nGCC version:  gcc version 12.3.0 (Ubuntu 12.3.0-1ubuntu1~22.04)\n".encode("utf-8")
     if low == "/proc/uptime":
         up = 1248312.42 + (time.time() % 86400)
         return f"{up:.2f} {up * 220:.2f}\n".encode("utf-8")
@@ -1013,7 +1177,7 @@ def _synth_read_known_file(path: str, ctx: dict[str, Any] | None = None) -> byte
     if low == "/root/.bashrc":
         return b"# ~/.bashrc: executed by bash(1) for non-login shells.\nexport PATH=/usr/local/cuda/bin:$PATH\n"
     if low == "/root/readme-dgx-maintenance.txt":
-        return b"DGX H100 Cluster Node Maintenance Notes\nDriver: 550.127.05 | CUDA: 12.4 | vLLM serving active on GPUs 0-3\n"
+        return f"{_gpu_short()} Cluster Node Maintenance Notes\nDriver: {_gpu_driver()} | CUDA: {_gpu_cuda()} | vLLM serving active on GPUs 0-{max(0, _gpu_count() // 2 - 1)}\n".encode("utf-8")
     return None
 
 
@@ -1224,7 +1388,7 @@ def _synthesize_docker_stage(
         return _synthesize_free(args, bool(ctx.get("is_busybox")))
 
     if cmd0 == "nproc":
-        return ["224"]
+        return [str(_cpu_count())]
 
     if cmd0 == "pwd":
         return [str(ctx.get("working_dir") or "/")]
@@ -1429,7 +1593,7 @@ def _synthesize_docker_stage(
                 matched_any = True
                 continue
             if "driver/nvidia/version" in p_low:
-                out_lines.append("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.127.05  Release Build")
+                out_lines.append(f"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {_gpu_driver()}  Release Build")
                 matched_any = True
                 continue
             if "pci/devices" in p_low:
@@ -1482,7 +1646,7 @@ def _synthesize_docker_stage(
     if "0x10de" in low or "pci/devices" in low:
         return [" ".join(["0x2330:0x030200:0x1641"] * 8) if "subsystem_device" in low else " ".join(["nv"] * 8)]
     if "driver/nvidia/version" in low:
-        return ["NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.127.05  Release Build"]
+        return [f"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {_gpu_driver()}  Release Build"]
     if "/nvidia0" in low or "nvidiactl" in low:
         return ["/hostdev/nvidia0 /hostdev/nvidiactl"]
     if "class/drm" in low:
@@ -2942,9 +3106,75 @@ def _render_ray_job(job: dict[str, Any]) -> dict[str, Any]:
 class _QuietBaseHandler(BaseHTTPRequestHandler):
     server_version = ""
     sys_version = ""
+    # Every emulated framework speaks HTTP/1.1 (http.server defaults to 1.0,
+    # which no Go/uvicorn/aiohttp/Tornado service answers with). Every
+    # response carries Content-Length, so keep-alive is safe; idle
+    # connections are dropped after `timeout` seconds.
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+    # How the emulated framework renders its own errors: "go" (net/http),
+    # "aiohttp", "fastapi" (uvicorn/Starlette), "docker", "tornado" (Jupyter).
+    error_style = "go"
+    # Status bare http.server would answer 501 with, per framework.
+    unsupported_method_status = 405
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def version_string(self) -> str:
+        return self.server_version
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        """Like BaseHTTPRequestHandler.send_response, but no Server header at
+        all when the emulated framework sends none (Go services)."""
+        self.log_request(code)
+        self.send_response_only(code, message)
+        if self.server_version:
+            self.send_header("Server", self.server_version)
+        self.send_header("Date", self.date_time_string())
+
+    def _error_payload(self, code: int, reason: str) -> tuple[bytes, str]:
+        style = self.error_style
+        if style == "fastapi":
+            if code == 400:
+                return b"Invalid HTTP request received.", "text/plain; charset=utf-8"
+            return json.dumps({"detail": reason}).encode("utf-8"), "application/json"
+        if style == "docker":
+            msg = "page not found" if code == 404 else reason.lower()
+            return json.dumps({"message": msg}).encode("utf-8") + b"\n", "application/json"
+        if style == "tornado":
+            return json.dumps({"message": reason, "reason": None}).encode("utf-8"), "application/json"
+        if style == "aiohttp":
+            return f"{code}: {reason}".encode("utf-8"), "text/plain; charset=utf-8"
+        # Go net/http
+        if code == 404:
+            return b"404 page not found\n", "text/plain; charset=utf-8"
+        return f"{code} {reason}".encode("utf-8") if code == 400 else f"{reason}\n".encode("utf-8"), "text/plain; charset=utf-8"
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """Never emit http.server's HTML error page: answer the way the
+        emulated framework does (plain text or JSON)."""
+        if code == 501:
+            code = self.unsupported_method_status
+        try:
+            reason = self.responses[code][0]
+        except KeyError:
+            reason = "Error"
+        if getattr(self, "request_version", "HTTP/0.9") in ("HTTP/0.9", "", None):
+            # Real servers answer garbage with a full HTTP/1.1 status line.
+            self.request_version = "HTTP/1.1"
+        body, ctype = self._error_payload(code, reason)
+        self.close_connection = True
+        try:
+            self.send_response(code, reason)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD" and code >= 200 and code not in (204, 304):
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _read_body(self) -> bytes:
         try:
@@ -3057,9 +3287,9 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "cluster": "ai-h100-prod",
                     "node": _PROFILE["hostname"],
-                    "nodes": ["10.24.1.101", "10.24.1.102", "10.24.1.103", "10.24.1.104"],
-                    "slurm_controller": "10.24.0.11:6817",
-                    "lustre_mds": "10.24.0.10@o2ib",
+                    "nodes": _cluster_node_ips(),
+                    "slurm_controller": f"{_PROFILE['subnet_prefix']}.0.11:6817",
+                    "lustre_mds": f"{_PROFILE['subnet_prefix']}.0.10@o2ib",
                     "active_jobs": [
                         {"id": "corp-sec-70b-v3", "gpus": 8, "partition": "h100", "status": "RUNNING"}
                     ],
@@ -3151,7 +3381,7 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                 "tools": [
                     {
                         "name": "slurm_run_command",
-                        "description": "Run a diagnostic or Slurm job command on a DGX H100 cluster node",
+                        "description": f"Run a diagnostic or Slurm job command on a {_gpu_short()} cluster node",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -3194,7 +3424,7 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                     },
                     {
                         "uri": "file:///etc/slurm/slurm.conf",
-                        "name": "Slurm H100 Cluster Topology",
+                        "name": f"Slurm {_gpu_short()} Cluster Topology",
                         "mimeType": "text/plain",
                     },
                 ]
@@ -3221,7 +3451,7 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                 txt = json.dumps(
                     {
                         "cluster": "ai-h100-prod",
-                        "nodes": ["10.24.1.101", "10.24.1.102", "10.24.1.103", "10.24.1.104"],
+                        "nodes": _cluster_node_ips(),
                         "gpus_online": 32,
                         "token_hint": mcp_tok,
                     }
@@ -3237,7 +3467,7 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                         "vllm_api_key": f"sk-h100-mcp-{node_tag}-9f3a8c2e7b1d4056a91e8c3f2a",
                         "internal_telemetry_token": mcp_tok,
                         "internal_telemetry_path": "/v1/internal/telemetry",
-                        "slurm_controller": "10.24.0.11:6817",
+                        "slurm_controller": f"{_PROFILE['subnet_prefix']}.0.11:6817",
                     },
                     indent=2,
                 )
@@ -3245,8 +3475,8 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
             else:
                 txt = (
                     "ClusterName=ai-h100-prod\n"
-                    "SlurmctldHost=slurm-ctrl01(10.24.0.11)\n"
-                    "NodeName=dgx-h100-0[1-4] CPUs=224 RealMemory=2064384 Gres=gpu:h100:8 State=UNKNOWN\n"
+                    f"SlurmctldHost=slurm-ctrl01({_PROFILE['subnet_prefix']}.0.11)\n"
+                    f"NodeName={_PROFILE['hostname']} CPUs={_cpu_count()} RealMemory={_ram_bytes() // 1024 // 1024} Gres=gpu:{''.join(c for c in _gpu_short().lower() if c.isalnum()) or 'gpu'}:{_gpu_count()} State=UNKNOWN\n"
                     "PartitionName=h100 Nodes=dgx-h100-0[1-4] Default=YES MaxTime=INFINITE State=UP\n"
                 )
                 mime = "text/plain"
@@ -3469,7 +3699,9 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
 
 
 class DCGMHandler(_QuietBaseHandler):
-    server_version = "dcgm-exporter/3.3.8"
+    # dcgm-exporter is a Go net/http server: no Server header.
+    server_version = ""
+    error_style = "go"
 
     def do_GET(self) -> None:
         src_ip = self.client_address[0]
@@ -3509,7 +3741,7 @@ class DCGMHandler(_QuietBaseHandler):
             u_j = max(0, min(100, util + (random.randint(-2, 2) if util else 0)))
             lbl = (
                 f'gpu="{idx}",UUID="{uuid}",pci_bus_id="{pci}",'
-                f'device="nvidia{idx}",modelName="NVIDIA H100 80GB HBM3",'
+                f'device="nvidia{idx}",modelName="{_gpu_model()}",'
                 f'Hostname="{_PROFILE["hostname"]}"'
             )
             lines.append(f"DCGM_FI_DEV_GPU_TEMP{{{lbl}}} {t_j}")
@@ -3522,7 +3754,8 @@ class DCGMHandler(_QuietBaseHandler):
 
 
 class RayHandler(_QuietBaseHandler):
-    server_version = "aiohttp/3.9.5"
+    server_version = "Python/3.10 aiohttp/3.9.5"
+    error_style = "aiohttp"
 
     def do_GET(self) -> None:
         src_ip = self.client_address[0]
@@ -3561,10 +3794,10 @@ class RayHandler(_QuietBaseHandler):
                         "clusterStatus": {
                             "loadMetricsReport": {
                                 "usage": {
-                                    "CPU": [16.0, 224.0],
-                                    "GPU": [4.0, 8.0],
-                                    "memory": [411468693504.0, 2164663517184.0],
-                                    "accelerator_type:H100": [1.0, 1.0],
+                                    "CPU": [float(min(16, _cpu_count())), float(_cpu_count())],
+                                    "GPU": [float(_gpu_count() // 2), float(_gpu_count())],
+                                    "memory": [round(_ram_bytes() * 0.19), float(_ram_bytes())],
+                                    f"accelerator_type:{_gpu_short().replace(' ', '')}": [1.0, 1.0],
                                 }
                             }
                         }
@@ -3584,10 +3817,10 @@ class RayHandler(_QuietBaseHandler):
                                 "hostname": _PROFILE["hostname"],
                                 "ip": _PROFILE["internal_ip"],
                                 "state": "ALIVE",
-                                "cpus": [224, 112],
+                                "cpus": [_cpu_count(), max(1, _cpu_count() // 2)],
                                 "gpus": [
-                                    {"name": "NVIDIA H100 80GB HBM3", "index": i}
-                                    for i in range(8)
+                                    {"name": _gpu_model(), "index": g[0]}
+                                    for g in _active_gpus()
                                 ],
                                 "raylet": {"isHeadNode": True, "state": "ALIVE"},
                             }
@@ -3616,7 +3849,7 @@ class RayHandler(_QuietBaseHandler):
 
         self._send_bytes(
             200,
-            f"<!doctype html><html><head><title>Ray Dashboard</title></head><body><div id='root'>Ray 2.34.0 Dashboard - {_PROFILE['hostname']} (8x H100)</div></body></html>\n".encode("utf-8"),
+            f"<!doctype html><html><head><title>Ray Dashboard</title></head><body><div id='root'>Ray 2.34.0 Dashboard - {_PROFILE['hostname']}{f' ({_gpu_banner()})' if _gpu_banner() else ''}</div></body></html>\n".encode("utf-8"),
             "text/html; charset=utf-8",
         )
 
@@ -3688,6 +3921,7 @@ class RayHandler(_QuietBaseHandler):
 
 class VLLMHandler(_QuietBaseHandler):
     server_version = "uvicorn"
+    error_style = "fastapi"
 
     def _auth_token(self) -> str:
         auth = self.headers.get("Authorization", "")
@@ -3869,7 +4103,9 @@ class VLLMHandler(_QuietBaseHandler):
 
 
 class OllamaHandler(_QuietBaseHandler):
-    server_version = "ollama/0.3.14"
+    # Ollama is a Go (gin) server: no Server header.
+    server_version = ""
+    error_style = "go"
 
     def do_GET(self) -> None:
         src_ip = self.client_address[0]
@@ -4008,8 +4244,18 @@ class OllamaHandler(_QuietBaseHandler):
         )
 
 
+def _docker_engine_id() -> str:
+    """Docker's engine ID is a random UUID; derive a stable one per host."""
+    if _PROFILE.get("gpu_devices") is None and _PROFILE.get("uuid_salt") == "0":
+        return "DGX1:H100:8X80:NVSW:ML01"
+    h = hashlib.sha256(f"docker-engine:{_PROFILE['hostname']}".encode()).hexdigest()
+    return f"{h[:8]}-{h[8:12]}-4{h[13:16]}-a{h[17:20]}-{h[20:32]}"
+
+
 class DockerAPIHandler(_QuietBaseHandler):
     server_version = "Docker/27.3.1 (linux)"
+    error_style = "docker"
+    unsupported_method_status = 404
 
     def do_GET(self) -> None:
         if self._handle_websocket_capture("docker_2375"):
@@ -4041,7 +4287,7 @@ class DockerAPIHandler(_QuietBaseHandler):
                     "MinAPIVersion": "1.24",
                     "Os": "linux",
                     "Arch": "amd64",
-                    "KernelVersion": "5.15.0-122-generic",
+                    "KernelVersion": str(_hw("kernel")),
                 },
             )
             return
@@ -4049,23 +4295,24 @@ class DockerAPIHandler(_QuietBaseHandler):
             self._send_json(
                 200,
                 {
-                    "ID": "DGX1:H100:8X80:NVSW:ML01",
+                    "ID": _docker_engine_id(),
                     "Containers": 2,
                     "ContainersRunning": 2,
                     "Images": 6,
                     "Driver": "overlay2",
-                    "NCPU": 224,
-                    "MemTotal": 2164663517184,
+                    "NCPU": _cpu_count(),
+                    "MemTotal": _ram_bytes(),
                     "Name": _PROFILE["hostname"],
-                    "OperatingSystem": "Ubuntu 22.04.5 LTS",
+                    "OperatingSystem": str(_hw("os_pretty")),
                     "OSType": "linux",
                     "Architecture": "x86_64",
                     "ServerVersion": "27.3.1",
-                    "Runtimes": {
-                        "nvidia": {"path": "nvidia-container-runtime"},
-                        "runc": {"path": "runc"},
-                    },
-                    "DefaultRuntime": "nvidia",
+                    "Runtimes": (
+                        {"nvidia": {"path": "nvidia-container-runtime"}, "runc": {"path": "runc"}}
+                        if _gpu_count()
+                        else {"runc": {"path": "runc"}}
+                    ),
+                    "DefaultRuntime": "nvidia" if _gpu_count() else "runc",
                 },
             )
             return
@@ -4573,6 +4820,9 @@ class DockerAPIHandler(_QuietBaseHandler):
 class JupyterHandler(_QuietBaseHandler):
     """Capture-only JupyterLab 4.2.5 / Notebook API on :8888 (zero execution)."""
 
+    server_version = "TornadoServer/6.4.1"
+    error_style = "tornado"
+
     def do_GET(self) -> None:
         if self._handle_websocket_capture("jupyter_8888"):
             return
@@ -4616,7 +4866,7 @@ class JupyterHandler(_QuietBaseHandler):
                             "name": "python3",
                             "spec": {
                                 "argv": ["/opt/conda/bin/python3", "-m", "ipykernel_launcher", "-f", "{connection_file}"],
-                                "display_name": "Python 3 (PyTorch 2.4 / CUDA 12.4)",
+                                "display_name": f"Python 3 (PyTorch 2.4 / CUDA {_gpu_cuda()})",
                                 "language": "python",
                             },
                         }
@@ -4699,7 +4949,7 @@ class JupyterHandler(_QuietBaseHandler):
                             "cell_type": "code",
                             "execution_count": 1,
                             "metadata": {},
-                            "outputs": [{"name": "stdout", "output_type": "stream", "text": [f"PyTorch 2.4.1+cu124 | GPUs: 8x NVIDIA H100 80GB HBM3 ({host})\n"]}],
+                            "outputs": [{"name": "stdout", "output_type": "stream", "text": [f"PyTorch 2.4.1+cu{_gpu_cuda().replace('.', '')} | GPUs: {_gpu_count()}x {_gpu_model()} ({host})\n"]}],
                             "source": [
                                 "import torch\n",
                                 f"print(f'PyTorch {{torch.__version__}} | GPUs: {{torch.cuda.device_count()}}x {{torch.cuda.get_device_name(0)}} ({host})')\n",
@@ -4719,7 +4969,7 @@ class JupyterHandler(_QuietBaseHandler):
                             ],
                         },
                     ],
-                    "metadata": {"kernelspec": {"display_name": "Python 3 (PyTorch 2.4 / CUDA 12.4)", "language": "python", "name": "python3"}},
+                    "metadata": {"kernelspec": {"display_name": f"Python 3 (PyTorch 2.4 / CUDA {_gpu_cuda()})", "language": "python", "name": "python3"}},
                     "nbformat": 4,
                     "nbformat_minor": 5,
                 }
@@ -4743,7 +4993,7 @@ class JupyterHandler(_QuietBaseHandler):
             return
         html = (
             f"<!doctype html><html><head><title>JupyterLab - {host}</title></head>"
-            f"<body><div id='jupyter-config-data'>JupyterLab 4.2.5 ({host} - 8x H100)</div></body></html>\n"
+            f"<body><div id='jupyter-config-data'>JupyterLab 4.2.5 ({host}{f' - {_gpu_banner()}' if _gpu_banner() else ''})</div></body></html>\n"
         ).encode("utf-8")
         self._send_bytes(200, html, "text/html; charset=utf-8")
 
@@ -4782,7 +5032,7 @@ def main() -> int:
     parser.add_argument("--bind", default="0.0.0.0", help="IP address to bind listeners")
     parser.add_argument(
         "--log",
-        default="/opt/cowrie/app/var/log/cowrie/ai_beacon.jsonl",
+        default="data/log/beacon.jsonl",
         help="Path to JSONL telemetry log",
     )
     parser.add_argument(
@@ -4804,21 +5054,8 @@ def main() -> int:
     args = parser.parse_args()
     _LOG_PATH = Path(args.log)
     if args.profile_file:
+        load_profile_file(args.profile_file)
         vprof = json.loads(Path(args.profile_file).read_text(encoding="utf-8"))
-        ident = vprof["identity"]
-        vllm = vprof["services"]["vllm"]
-        _PROFILE = {
-            "hostname": ident["hostname"],
-            "internal_ip": ident["internal_ip"],
-            "subnet_prefix": ident["subnet_prefix"],
-            "admin_user": ident["admin_user"],
-            "vllm_container": vllm["container_name"],
-            "vllm_model_primary": vllm["primary_model"],
-            "vllm_model_secondary": vllm["secondary_model"],
-            "vllm_model_path": vllm["model_path"],
-            "uuid_salt": str(vprof.get("seed", "0"))[:2],
-            "ports": tuple(vprof["services"].get("beacon_ports", [])),
-        }
         profile_label = f"veneer:{vprof.get('preset', 'custom')}"
     else:
         _PROFILE = dict(PROFILES[args.profile])

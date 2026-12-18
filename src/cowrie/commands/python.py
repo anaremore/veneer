@@ -12,7 +12,9 @@ from __future__ import annotations
 import ast
 import getopt
 import operator
+from typing import Any
 
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 
 commands = {}
@@ -24,22 +26,36 @@ class Command_python(HoneyPotCommand):
         self.write(ver + "\n")
 
     def _run_inline_code(self, code: str) -> None:
+        gpus = hwprofile.gpus()
+        if "torch" in code and not gpus:
+            self.errorWrite(
+                "Traceback (most recent call last):\n"
+                '  File "<string>", line 1, in <module>\n'
+                "ModuleNotFoundError: No module named 'torch'\n"
+            )
+            self.exit_code = 1
+            return
+        n = len(gpus)
+        g0 = gpus[0] if gpus else {"model": hwprofile.LEGACY_GPU_MODEL, "memory_mib": 81559}
+        pci = hwprofile.gpu_pci_info(g0["model"])
+        major, _, minor = str(pci["compute_cap"]).partition(".")
+        mem_b = int(g0["memory_mib"]) * 1024 * 1024
         if "torch.cuda.is_available" in code and "device_count" in code:
-            self.write("True 8\n")
+            self.write(f"True {n}\n")
         elif "torch.cuda.is_available" in code:
             self.write("True\n")
         elif "torch.cuda.device_count" in code:
-            self.write("8\n")
+            self.write(f"{n}\n")
         elif "get_device_name" in code:
-            self.write("NVIDIA H100 80GB HBM3\n")
+            self.write(f"{g0['model']}\n")
         elif "get_device_properties" in code:
             self.write(
-                "_CudaDeviceProperties(name='NVIDIA H100 80GB HBM3', major=9, minor=0, total_memory=81559MB, multi_processor_count=132)\n"
+                f"_CudaDeviceProperties(name='{g0['model']}', major={major}, minor={minor or 0}, total_memory={g0['memory_mib']}MB, multi_processor_count={pci['sm_count']})\n"
             )
         elif "mem_get_info" in code:
-            self.write("(85516615680, 85520809984)\n")
+            self.write(f"({mem_b - 4194304}, {mem_b})\n")
         elif "os.cpu_count" in code:
-            self.write("224\n")
+            self.write(f"{hwprofile.cpu_total()}\n")
         elif "torch.__version__" in code:
             self.write("2.4.1+cu124\n")
         elif "sys.version" in code:

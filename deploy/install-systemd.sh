@@ -1,68 +1,321 @@
 #!/usr/bin/env bash
-# Bare-metal systemd installer for Veneer (Ubuntu / Debian / Rocky).
-# Installs to /opt/veneer, builds persona.yaml -> /opt/veneer/runtime,
-# and registers hardened veneer-ssh, veneer-beacon, and veneer-elf-emu units.
+# SPDX-License-Identifier: BSD-3-Clause
+# Bare-metal systemd installer for Veneer (Ubuntu / Debian / Rocky / Alma).
+#
+#   sudo deploy/install-systemd.sh [persona.yaml]      # install or upgrade (idempotent)
+#   sudo deploy/install-systemd.sh --uninstall         # remove units/code, KEEP data/
+#   sudo deploy/install-systemd.sh --uninstall --purge # also delete data/ and the veneer user
+#
+# Installs to $VENEER_DIR (default /opt/veneer), compiles persona.yaml -> runtime/,
+# verifies it, and registers hardened veneer-ssh, veneer-beacon and veneer-elf-emu
+# units. Upgrades back up persona.yaml + runtime/, never touch data/ (logs, captured
+# payloads, SSH host keys), and roll back runtime/ if `veneer verify` fails.
+#
+# Environment:
+#   VENEER_DIR=/opt/veneer        install prefix
+#   VENEER_PYTHON=python3         interpreter used to create the venv (>= 3.11)
+#   VENEER_REDIRECT_PORT_22=1     redirect TCP :22 -> honeypot SSH port (with lockout pre-check)
+#   VENEER_REDIRECT_FORCE=1       skip the lockout pre-check (dangerous)
+#   VENEER_FW_BACKEND=nft|iptables  force firewall backend (default: auto, nft preferred)
 set -euo pipefail
 
 INSTALL_DIR="${VENEER_DIR:-/opt/veneer}"
-PERSONA_FILE="${1:-persona.yaml}"
+PYTHON_BIN="${VENEER_PYTHON:-python3}"
 REDIRECT_PORT_22="${VENEER_REDIRECT_PORT_22:-0}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UNITS=(veneer-ssh.service veneer-beacon.service veneer-elf-emu.service)
+REDIRECT_UNIT=veneer-redirect.service
+SYSTEMD_DIR=/etc/systemd/system
+CODE_ITEMS=(src scripts presets etc honeyfs txtcmds deploy pyproject.toml README.md LICENSE NOTICE)
+STAMP="$(date +%Y%m%d-%H%M%S)"
 
-if [[ $EUID -ne 0 ]]; then
-  echo "Run as root (sudo $0 [persona.yaml])." >&2
-  exit 1
+log()  { echo "[veneer] $*"; }
+warn() { echo "[veneer] WARNING: $*" >&2; }
+die()  { echo "[veneer] ERROR: $*" >&2; exit 1; }
+
+usage() {
+  sed -n '3,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+MODE=install
+PURGE=0
+PERSONA_ARG=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --uninstall) MODE=uninstall ;;
+    --purge) PURGE=1 ;;
+    -h|--help) usage 0 ;;
+    -*) echo "Unknown option: $1" >&2; usage 1 ;;
+    *) [[ -z "$PERSONA_ARG" ]] || die "only one persona file may be given"; PERSONA_ARG="$1" ;;
+  esac
+  shift
+done
+
+[[ $EUID -eq 0 ]] || die "run as root: sudo $0 $*"
+
+# Guard every rm -rf below against a bad prefix.
+case "$INSTALL_DIR" in
+  /|/bin|/boot|/dev|/etc|/home|/lib*|/proc|/root|/run|/sbin|/sys|/tmp|/usr|/var|"")
+    die "refusing unsafe VENEER_DIR=$INSTALL_DIR" ;;
+  /*) ;;
+  *) die "VENEER_DIR must be an absolute path (got $INSTALL_DIR)" ;;
+esac
+
+stop_units() {
+  local u
+  for u in "$REDIRECT_UNIT" "${UNITS[@]}"; do
+    if systemctl list-unit-files "$u" >/dev/null 2>&1 && systemctl is-active --quiet "$u"; then
+      systemctl stop "$u" || true
+    fi
+  done
+}
+
+# --------------------------------------------------------------------------- uninstall
+if [[ "$MODE" == uninstall ]]; then
+  log "Uninstalling Veneer from $INSTALL_DIR"
+  stop_units
+  if [[ -x "$INSTALL_DIR/deploy/veneer-redirect.sh" ]]; then
+    "$INSTALL_DIR/deploy/veneer-redirect.sh" down || true
+  fi
+  for u in "$REDIRECT_UNIT" "${UNITS[@]}"; do
+    systemctl disable "$u" >/dev/null 2>&1 || true
+    rm -f "$SYSTEMD_DIR/$u"
+  done
+  systemctl daemon-reload
+  systemctl reset-failed "${UNITS[@]}" "$REDIRECT_UNIT" >/dev/null 2>&1 || true
+
+  if [[ -d "$INSTALL_DIR" ]]; then
+    for item in "${CODE_ITEMS[@]}" .venv runtime runtime.prev; do
+      rm -rf "${INSTALL_DIR:?}/$item"
+    done
+  fi
+
+  if [[ "$PURGE" == 1 ]]; then
+    rm -rf "${INSTALL_DIR:?}"
+    id -u veneer >/dev/null 2>&1 && userdel veneer 2>/dev/null || true
+    getent group veneer >/dev/null 2>&1 && groupdel veneer 2>/dev/null || true
+    log "Purged $INSTALL_DIR (including data/) and the veneer user."
+  else
+    log "Removed units, code, venv and runtime. Preserved: $INSTALL_DIR/data, persona.yaml, backups/."
+    log "Run again with --uninstall --purge to delete everything."
+  fi
+  exit 0
 fi
 
-if [[ ! -f "$PERSONA_FILE" ]]; then
-  echo "Persona file not found: $PERSONA_FILE" >&2
-  echo "Create one first with: veneer init --preset dgx-h100-8x" >&2
-  exit 1
+# --------------------------------------------------------------------------- preflight
+command -v systemctl >/dev/null 2>&1 || die "systemd is required"
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "$PYTHON_BIN not found (install python3 >= 3.11)"
+"$PYTHON_BIN" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
+  || die "$PYTHON_BIN is $("$PYTHON_BIN" -V 2>&1); Veneer needs Python >= 3.11 (set VENEER_PYTHON)"
+"$PYTHON_BIN" -c 'import venv, ensurepip' 2>/dev/null \
+  || die "python venv module missing (Debian/Ubuntu: apt install python3-venv)"
+[[ -f "$REPO_ROOT/pyproject.toml" && -d "$REPO_ROOT/src/veneer" ]] \
+  || die "cannot locate the Veneer source tree at $REPO_ROOT"
+
+UPGRADE=0
+[[ -f "$INSTALL_DIR/persona.yaml" ]] && UPGRADE=1
+
+# Persona: explicit arg > existing installed persona (upgrade) > ./persona.yaml
+if [[ -n "$PERSONA_ARG" ]]; then
+  PERSONA_SRC="$PERSONA_ARG"
+elif [[ "$UPGRADE" == 1 ]]; then
+  PERSONA_SRC="$INSTALL_DIR/persona.yaml"
+else
+  PERSONA_SRC="persona.yaml"
+fi
+if [[ ! -f "$PERSONA_SRC" ]]; then
+  die "persona file not found: $PERSONA_SRC
+       Create one first with: veneer init --preset dgx-h100-8x"
+fi
+PERSONA_SRC="$(cd "$(dirname "$PERSONA_SRC")" && pwd)/$(basename "$PERSONA_SRC")"
+
+# --------------------------------------------------------------------------- port-22 safety
+VENV="$INSTALL_DIR/.venv"
+if [[ "$REDIRECT_PORT_22" == 1 && "${VENEER_REDIRECT_FORCE:-0}" != 1 ]]; then
+  # Fail BEFORE changing anything if redirecting :22 would lock the operator out.
+  bash "$REPO_ROOT/deploy/veneer-redirect.sh" check
 fi
 
-id -u veneer &>/dev/null || useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin veneer
-mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/data/log" "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/data/tty"
+# --------------------------------------------------------------------------- user + layout
+if ! getent group veneer >/dev/null 2>&1; then
+  groupadd --system veneer
+fi
+if ! id -u veneer >/dev/null 2>&1; then
+  useradd --system --gid veneer --home-dir "$INSTALL_DIR" --no-create-home \
+    --shell /usr/sbin/nologin veneer
+fi
 
-cp -r src scripts presets etc honeyfs txtcmds pyproject.toml LICENSE NOTICE "$INSTALL_DIR/"
-cp "$PERSONA_FILE" "$INSTALL_DIR/persona.yaml"
+mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/backups"
+chmod 0755 "$INSTALL_DIR"
+chmod 0700 "$INSTALL_DIR/backups"
 
-python3 -m venv "$INSTALL_DIR/.venv"
-"$INSTALL_DIR/.venv/bin/pip" install --quiet --upgrade pip
-"$INSTALL_DIR/.venv/bin/pip" install --quiet "$INSTALL_DIR"
+if [[ "$UPGRADE" == 1 ]]; then
+  log "Existing install detected -> upgrading in place (data/ is preserved)."
+  cp -p "$INSTALL_DIR/persona.yaml" "$INSTALL_DIR/backups/persona.yaml.$STAMP"
+  log "Backed up persona.yaml -> backups/persona.yaml.$STAMP"
+  if ! cmp -s "$PERSONA_SRC" "$INSTALL_DIR/persona.yaml"; then
+    warn "persona changed: identity/seed/canaries will differ from the running sensor."
+  fi
+  stop_units
+fi
 
-"$INSTALL_DIR/.venv/bin/veneer" build -c "$INSTALL_DIR/persona.yaml" -o "$INSTALL_DIR/runtime" --data "$INSTALL_DIR/data"
-"$INSTALL_DIR/.venv/bin/veneer" verify -r "$INSTALL_DIR/runtime"
+# Replace code atomically per item (removes files deleted upstream; never touches data/).
+for item in "${CODE_ITEMS[@]}"; do
+  [[ -e "$REPO_ROOT/$item" ]] || { [[ "$item" == README.md ]] && continue; die "missing $item in $REPO_ROOT"; }
+  rm -rf "${INSTALL_DIR:?}/$item.new"
+  cp -a "$REPO_ROOT/$item" "$INSTALL_DIR/$item.new"
+  rm -rf "${INSTALL_DIR:?}/$item"
+  mv "$INSTALL_DIR/$item.new" "$INSTALL_DIR/$item"
+done
+find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o -type d -name __pycache__ -prune \
+  -exec rm -rf {} + 2>/dev/null || true
+rm -f "$INSTALL_DIR/src/twisted/plugins/dropin.cache"
+[[ "$PERSONA_SRC" == "$INSTALL_DIR/persona.yaml" ]] || install -m 0600 -o root -g root "$PERSONA_SRC" "$INSTALL_DIR/persona.yaml"
 
-chown -R veneer:veneer "$INSTALL_DIR"
-chmod 600 "$INSTALL_DIR/runtime/canaries.json" "$INSTALL_DIR/persona.yaml"
+mkdir -p "$INSTALL_DIR/data/log" "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/data/tty"
 
-cat > /etc/systemd/system/veneer-ssh.service <<EOF
+# --------------------------------------------------------------------------- venv
+if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+  rm -rf "${VENV:?}"
+  "$PYTHON_BIN" -m venv "$VENV"
+fi
+"$VENV/bin/pip" install --quiet --disable-pip-version-check --upgrade pip
+"$VENV/bin/pip" install --quiet --disable-pip-version-check --upgrade "$INSTALL_DIR"
+"$VENV/bin/pip" install --quiet --disable-pip-version-check "unicorn>=2.0" \
+  || warn "unicorn unavailable; ELF emulation will report 'unsupported'"
+# Pre-build the Twisted plugin cache: the code tree is read-only to the service user.
+PYTHONPATH="$INSTALL_DIR/src" "$VENV/bin/python" -c \
+  "from twisted.plugin import IPlugin, getPlugins; list(getPlugins(IPlugin))" >/dev/null 2>&1 || true
+
+# --------------------------------------------------------------------------- runtime (with rollback)
+rm -rf "${INSTALL_DIR:?}/runtime.prev"
+[[ -d "$INSTALL_DIR/runtime" ]] && mv "$INSTALL_DIR/runtime" "$INSTALL_DIR/runtime.prev"
+# Carry SSH host keys forward: the compiler keeps existing keys, so the sensor's host
+# fingerprint stays stable across upgrades (a changed key is itself a tell).
+mkdir -p "$INSTALL_DIR/runtime"
+if compgen -G "$INSTALL_DIR/runtime.prev/ssh_host_*" >/dev/null; then
+  cp -p "$INSTALL_DIR"/runtime.prev/ssh_host_* "$INSTALL_DIR/runtime/"
+fi
+rollback() {
+  warn "build/verify failed; restoring previous runtime/"
+  rm -rf "${INSTALL_DIR:?}/runtime"
+  [[ -d "$INSTALL_DIR/runtime.prev" ]] && mv "$INSTALL_DIR/runtime.prev" "$INSTALL_DIR/runtime"
+  if [[ "$UPGRADE" == 1 ]]; then
+    systemctl start "${UNITS[@]}" || true
+  fi
+  exit 1
+}
+(cd "$INSTALL_DIR" && "$VENV/bin/veneer" build -c "$INSTALL_DIR/persona.yaml" \
+  -o "$INSTALL_DIR/runtime" --data "$INSTALL_DIR/data") || rollback
+"$VENV/bin/veneer" verify -r "$INSTALL_DIR/runtime" || rollback
+
+# --------------------------------------------------------------------------- permissions
+# Code + venv: root-owned, read-only to the service. runtime: readable by group veneer.
+# data: the only writable tree. canaries.json + persona.yaml: root-only (audit/ops use).
+find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o -exec chown -h root:root {} +
+find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o ! -type l -exec chmod go-w {} +
+chown -R root:veneer "$INSTALL_DIR/runtime"
+find "$INSTALL_DIR/runtime" -type d -exec chmod 0750 {} +
+find "$INSTALL_DIR/runtime" -type f -exec chmod 0640 {} +
+chown root:root "$INSTALL_DIR/runtime/canaries.json"
+chmod 0600 "$INSTALL_DIR/runtime/canaries.json" "$INSTALL_DIR/persona.yaml"
+chown -R veneer:veneer "$INSTALL_DIR/data"
+chmod 0750 "$INSTALL_DIR/data"
+chmod 0700 "$INSTALL_DIR/backups"
+
+SSH_PORT="$("$VENV/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"]["ssh"]["listen_port"])' \
+  "$INSTALL_DIR/runtime/profile.json" 2>/dev/null || echo 2222)"
+
+# --------------------------------------------------------------------------- units
+read -r -d '' HARDENING <<EOF || true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0027
+EOF
+
+cat > "$SYSTEMD_DIR/veneer-elf-emu.service" <<EOF
+[Unit]
+Description=Veneer isolated ELF emulator (Unicorn, no network)
+Documentation=file://$INSTALL_DIR/README.md
+
+[Service]
+Type=simple
+User=veneer
+Group=veneer
+WorkingDirectory=$INSTALL_DIR
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=$INSTALL_DIR/src
+ExecStart=$VENV/bin/python -u $INSTALL_DIR/scripts/elf_emu_daemon.py --socket /run/cowrie-elf-emu/emu.sock
+RuntimeDirectory=cowrie-elf-emu
+RuntimeDirectoryMode=0770
+Restart=always
+RestartSec=3
+$HARDENING
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=192M
+CPUQuota=50%
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > "$SYSTEMD_DIR/veneer-ssh.service" <<EOF
 [Unit]
 Description=Veneer SSH Honeypot
-After=network-online.target
-Wants=network-online.target
+Documentation=file://$INSTALL_DIR/README.md
+After=network-online.target veneer-elf-emu.service
+Wants=network-online.target veneer-elf-emu.service
 
 [Service]
 Type=simple
 User=veneer
 Group=veneer
 WorkingDirectory=$INSTALL_DIR
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=$INSTALL_DIR/src
 Environment=VENEER_PROFILE=$INSTALL_DIR/runtime/profile.json
 Environment=COWRIE_CFG=$INSTALL_DIR/runtime/cowrie.cfg
-ExecStart=$INSTALL_DIR/.venv/bin/python -u $INSTALL_DIR/scripts/run_cowrie.py
+Environment=VENEER_RUNTIME_DIR=$INSTALL_DIR/runtime
+Environment=VENEER_DATA_DIR=$INSTALL_DIR/data
+ExecStart=$VENV/bin/python -u $INSTALL_DIR/scripts/run_cowrie.py
 Restart=always
 RestartSec=3
-NoNewPrivileges=true
-ProtectSystem=strict
+$HARDENING
 ReadWritePaths=$INSTALL_DIR/data
-PrivateTmp=true
+ReadWritePaths=-/run/cowrie-elf-emu
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+MemoryMax=1G
+TasksMax=256
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/veneer-beacon.service <<EOF
+cat > "$SYSTEMD_DIR/veneer-beacon.service" <<EOF
 [Unit]
 Description=Veneer Multi-Protocol AI/Infra Beacon
+Documentation=file://$INSTALL_DIR/README.md
 After=network-online.target
 Wants=network-online.target
 
@@ -71,26 +324,65 @@ Type=simple
 User=veneer
 Group=veneer
 WorkingDirectory=$INSTALL_DIR
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=$INSTALL_DIR/src
 Environment=VENEER_PROFILE=$INSTALL_DIR/runtime/profile.json
-ExecStart=$INSTALL_DIR/.venv/bin/python -u $INSTALL_DIR/scripts/gpu_ai_beacon.py --bind 0.0.0.0 --profile-file $INSTALL_DIR/runtime/profile.json --log $INSTALL_DIR/data/log/beacon.jsonl
+ExecStart=$VENV/bin/python -u $INSTALL_DIR/scripts/gpu_ai_beacon.py --bind 0.0.0.0 --profile-file $INSTALL_DIR/runtime/profile.json --log $INSTALL_DIR/data/log/beacon.jsonl
 Restart=always
 RestartSec=3
-NoNewPrivileges=true
-ProtectSystem=strict
+$HARDENING
 ReadWritePaths=$INSTALL_DIR/data
-PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+MemoryMax=512M
+TasksMax=256
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
+chmod 0644 "$SYSTEMD_DIR"/veneer-*.service
 systemctl daemon-reload
-systemctl enable --now veneer-ssh.service veneer-beacon.service
+systemctl enable "${UNITS[@]}" >/dev/null
+systemctl restart "${UNITS[@]}"
+rm -rf "${INSTALL_DIR:?}/runtime.prev"
 
-if [[ "$REDIRECT_PORT_22" == "1" ]]; then
-  echo "[!] Enabling TCP :22 -> :2222 redirect. Ensure admin sshd is on another port!"
-  iptables -t nat -C PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222 2>/dev/null \
-    || iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222
+# --------------------------------------------------------------------------- optional :22 redirect
+if [[ "$REDIRECT_PORT_22" == 1 ]]; then
+  cat > "$SYSTEMD_DIR/$REDIRECT_UNIT" <<EOF
+[Unit]
+Description=Veneer TCP :22 -> :$SSH_PORT redirect
+After=network-pre.target nftables.service iptables.service
+Before=veneer-ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=VENEER_REDIRECT_SKIP_CHECK=1
+${VENEER_FW_BACKEND:+Environment=VENEER_FW_BACKEND=$VENEER_FW_BACKEND}
+ExecStart=/usr/bin/env bash $INSTALL_DIR/deploy/veneer-redirect.sh up $SSH_PORT
+ExecStop=/usr/bin/env bash $INSTALL_DIR/deploy/veneer-redirect.sh down $SSH_PORT
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$SYSTEMD_DIR/$REDIRECT_UNIT"
+  systemctl daemon-reload
+  systemctl enable "$REDIRECT_UNIT" >/dev/null
+  systemctl restart "$REDIRECT_UNIT"
+  log "TCP :22 -> :$SSH_PORT redirect enabled ($REDIRECT_UNIT)."
+elif [[ -f "$SYSTEMD_DIR/$REDIRECT_UNIT" ]]; then
+  log "VENEER_REDIRECT_PORT_22 not set; leaving existing $REDIRECT_UNIT untouched."
 fi
 
-echo "Veneer installed and running. Inspect logs under $INSTALL_DIR/data/log/."
+sleep 2
+for u in "${UNITS[@]}"; do
+  if systemctl is-active --quiet "$u"; then
+    log "  $u: active"
+  else
+    warn "  $u: NOT active -> journalctl -u $u -n 50"
+  fi
+done
+log "Veneer $( [[ "$UPGRADE" == 1 ]] && echo upgraded || echo installed ) at $INSTALL_DIR (SSH honeypot port $SSH_PORT)."
+log "Logs: $INSTALL_DIR/data/log/{cowrie.json,beacon.jsonl}"

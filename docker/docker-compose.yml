@@ -1,36 +1,133 @@
 # Veneer multi-service honeypot stack.
-# Usage:
+#
+# Usage (from the repository root):
 #   veneer init --preset dgx-h100-8x
-#   veneer build
+#   veneer build            # writes runtime/ (incl. runtime/docker-compose.override.yml)
 #   veneer verify
-#   docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.yml up -d
+#   docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.yml up -d --build
+#
+# Published ports come ONLY from the compiled runtime/docker-compose.override.yml,
+# so the exposed surface always matches the persona. Paths below are relative to
+# this file's directory (the compose project directory).
+#
+# Optional host-side variables (e.g. in a .env file next to this file; never commit it):
+#   VENEER_HOST_RUNTIME  compiled runtime dir   (default: ../runtime, mounted read-only)
+#   VENEER_HOST_DATA     persistent data dir    (default: ../data, mounted read-write)
+#   VENEER_UID/GID       container user         (default: 10001, matches the image)
+#   VENEER_IMAGE         image tag              (default: veneer:local)
+
+name: veneer
+
+x-veneer-build: &veneer-build
+  context: ..
+  dockerfile: docker/Dockerfile
+  args:
+    VENEER_UID: ${VENEER_UID:-10001}
+    VENEER_GID: ${VENEER_GID:-10001}
+
+x-veneer-logging: &veneer-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-veneer-healthcheck: &veneer-healthcheck
+  test: ["CMD", "python", "/opt/veneer/docker/healthcheck.py"]
+  interval: 30s
+  timeout: 5s
+  start_period: 40s
+  retries: 3
+
+x-veneer-env: &veneer-env
+  VENEER_RUNTIME_DIR: /opt/veneer/runtime
+  VENEER_DATA_DIR: /opt/veneer/data
+  VENEER_PROFILE: /opt/veneer/runtime/profile.json
+  COWRIE_CFG: /opt/veneer/runtime/cowrie.cfg
 
 services:
-  ssh:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    restart: unless-stopped
-    entrypoint: ["python", "-u", "/opt/veneer/scripts/run_cowrie.py"]
+  # One-shot: make data/ writable by the unprivileged runtime user (veneer build
+  # creates it as the host user) and stage the persona's SSH host keys (0600, host-owned
+  # in runtime/) where that user can read them. Minimal capabilities, no network.
+  data-init:
+    image: ${VENEER_IMAGE:-veneer:local}
+    build: *veneer-build
+    user: "0:0"
+    restart: "no"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        D=/opt/veneer/data; R=/opt/veneer/runtime; O="$${VENEER_UID}:$${VENEER_GID}"
+        mkdir -p "$$D/log" "$$D/downloads" "$$D/tty" "$$D/.hostkeys"
+        chown "$$O" "$$D" "$$D/log" "$$D/downloads" "$$D/tty" "$$D/.hostkeys"
+        chmod 0750 "$$D"; chmod 0700 "$$D/.hostkeys"
+        rm -f "$$D"/.hostkeys/ssh_host_*
+        for k in "$$R"/ssh_host_*; do
+          [ -f "$$k" ] || continue
+          cp "$$k" "$$D/.hostkeys/"
+        done
+        if ls "$$D"/.hostkeys/ssh_host_* >/dev/null 2>&1; then
+          chown "$$O" "$$D"/.hostkeys/ssh_host_*
+          chmod 0600 "$$D"/.hostkeys/ssh_host_*
+        fi
     environment:
-      - VENEER_PROFILE=/opt/veneer/runtime/profile.json
-      - COWRIE_CFG=/opt/veneer/runtime/cowrie.cfg
+      VENEER_UID: ${VENEER_UID:-10001}
+      VENEER_GID: ${VENEER_GID:-10001}
     volumes:
-      - ../runtime:/opt/veneer/runtime:ro
-      - ../data:/opt/veneer/data:rw
+      - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
+      - ${VENEER_HOST_DATA:-../data}:/opt/veneer/data:rw
+    read_only: true
     cap_drop:
       - ALL
-    read_only: true
-    tmpfs:
-      - /tmp:noexec,nosuid,size=64m
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
     security_opt:
       - no-new-privileges:true
+    healthcheck:
+      disable: true
+    logging: *veneer-logging
+
+  ssh:
+    image: ${VENEER_IMAGE:-veneer:local}
+    build: *veneer-build
+    restart: unless-stopped
+    init: true
+    user: "${VENEER_UID:-10001}:${VENEER_GID:-10001}"
+    entrypoint: ["python", "-u", "/opt/veneer/scripts/run_cowrie.py"]
+    command: []
+    environment:
+      <<: *veneer-env
+      VENEER_ROLE: ssh
+      VENEER_SSH_KEY_DIR: /opt/veneer/data/.hostkeys
+    volumes:
+      - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
+      - ${VENEER_HOST_DATA:-../data}:/opt/veneer/data:rw
+      - elf-emu-sock:/run/cowrie-elf-emu
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+      elf-emu:
+        condition: service_started
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 768m
+    healthcheck: *veneer-healthcheck
+    logging: *veneer-logging
 
   beacon:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
+    image: ${VENEER_IMAGE:-veneer:local}
+    build: *veneer-build
     restart: unless-stopped
+    init: true
+    user: "${VENEER_UID:-10001}:${VENEER_GID:-10001}"
     entrypoint:
       - python
       - -u
@@ -38,32 +135,62 @@ services:
       - --bind=0.0.0.0
       - --profile-file=/opt/veneer/runtime/profile.json
       - --log=/opt/veneer/data/log/beacon.jsonl
+    command: []
     environment:
-      - VENEER_PROFILE=/opt/veneer/runtime/profile.json
+      <<: *veneer-env
+      VENEER_ROLE: beacon
     volumes:
-      - ../runtime:/opt/veneer/runtime:ro
-      - ../data:/opt/veneer/data:rw
-    cap_drop:
-      - ALL
+      - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
+      - ${VENEER_HOST_DATA:-../data}:/opt/veneer/data:rw
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=32m
+      - /tmp:noexec,nosuid,nodev,size=32m
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    healthcheck: *veneer-healthcheck
+    logging: *veneer-logging
 
+  # Unicorn ELF emulator: no network at all, talks to ssh over a shared unix socket.
   elf-emu:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
+    image: ${VENEER_IMAGE:-veneer:local}
+    build: *veneer-build
     restart: unless-stopped
+    init: true
+    user: "${VENEER_UID:-10001}:${VENEER_GID:-10001}"
+    network_mode: none
     entrypoint: ["python", "-u", "/opt/veneer/scripts/elf_emu_daemon.py"]
+    command: []
+    environment:
+      <<: *veneer-env
+      VENEER_ROLE: elf-emu
     volumes:
-      - ../runtime:/opt/veneer/runtime:ro
-      - ../data:/opt/veneer/data:rw
-    cap_drop:
-      - ALL
+      - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
+      - elf-emu-sock:/run/cowrie-elf-emu
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=64m
+      - /tmp:noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck: *veneer-healthcheck
+    logging: *veneer-logging
+
+volumes:
+  # Ephemeral tmpfs shared between ssh and elf-emu for the emulator unix socket.
+  elf-emu-sock:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0770,uid=${VENEER_UID:-10001},gid=${VENEER_GID:-10001}"

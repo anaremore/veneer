@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Parallel, stateful fleet health & threat-intel digest for H100 honeypot nodes.
+"""Parallel, stateful fleet health & threat-intel digest for Veneer honeypot nodes.
 
 Queries all configured sensors in parallel over SSH, tracks a per-sensor
 timestamp watermark and seen-SHA256 set in ``var/fleet_digest_state.json``
@@ -12,14 +12,27 @@ Discord webhook.
 Setup:
   1. Create ``var/fleet_nodes.json`` (gitignored) with your sensors:
      {
-       "ssh_key": "C:\\Users\\you\\.ssh\\your_key",
-       "ssh_port": 22022,
+       "ssh_key": "~/.ssh/your_key",
+       "ssh_user": "root",
+       "ssh_port": 22,
+       "log_dir": "/opt/veneer/data/log",
+       "services": ["veneer-ssh", "veneer-beacon", "veneer-elf-emu"],
        "skip_ips": ["127.0.0.1", "YOUR_HOME_IP"],
+       "noise_ips": [],
+       "noise_creds": ["contec/contec"],
        "nodes": [
-         {"name": "SENSOR-US-1", "ssh_host": "1.2.3.4", "public_ips": ["1.2.3.4"]}
+         {"name": "SENSOR-1", "ssh_host": "192.0.2.10", "public_ips": ["192.0.2.10"]}
        ]
      }
-  2. Run:
+     Per-node "log_dir", "services", "ssh_user" and "ssh_port" override the globals.
+  2. Environment overrides (all optional):
+     VENEER_FLEET_NODES       path to the nodes JSON   (default: var/fleet_nodes.json)
+     VENEER_FLEET_STATE       path to the state JSON   (default: var/fleet_digest_state.json)
+     VENEER_LOG_DIR           sensor log dir for --local and default remote log_dir
+                              (default: /opt/veneer/data/log)
+     VENEER_SERVICES          comma-separated systemd units to health-check
+     VENEER_DISCORD_WEBHOOK   Discord webhook URL (never commit it)
+  3. Run:
      python scripts/fleet_digest.py                # since last watermark
      python scripts/fleet_digest.py --since 24h    # last 24 hours
      python scripts/fleet_digest.py --report       # cumulative sanitized stats
@@ -30,12 +43,12 @@ Setup:
 from __future__ import annotations
 
 import argparse
-import collections
 import concurrent.futures
 import datetime
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import urllib.request
@@ -43,9 +56,19 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_NODES_FILE = ROOT / "var" / "fleet_nodes.json"
-DEFAULT_STATE_FILE = ROOT / "var" / "fleet_digest_state.json"
+DEFAULT_NODES_FILE = Path(
+    os.environ.get("VENEER_FLEET_NODES", "") or ROOT / "var" / "fleet_nodes.json"
+)
+DEFAULT_STATE_FILE = Path(
+    os.environ.get("VENEER_FLEET_STATE", "") or ROOT / "var" / "fleet_digest_state.json"
+)
 DEFAULT_WEBHOOK_FILE = ROOT / "var" / "discord_webhook.txt"
+DEFAULT_LOG_DIR = os.environ.get("VENEER_LOG_DIR", "").strip() or "/opt/veneer/data/log"
+DEFAULT_SERVICES = [
+    s.strip()
+    for s in os.environ.get("VENEER_SERVICES", "veneer-ssh,veneer-beacon,veneer-elf-emu").split(",")
+    if s.strip()
+]
 
 # Remote Python snippet piped over SSH (zero temp files on the VPS)
 _REMOTE_PY = r'''
@@ -55,6 +78,10 @@ cfg = json.loads(sys.argv[1])
 SINCE = cfg["since"]
 SKIP_IPS = set(cfg["skip_ips"])
 KNOWN_SHAS = set(cfg["known_shas"])
+LOG_DIR = cfg["log_dir"].rstrip("/")
+SERVICES = list(cfg["services"])
+NOISE_IPS = set(cfg.get("noise_ips") or [])
+NOISE_CREDS = set(cfg.get("noise_creds") or [])
 
 def run_out(cmd):
     try:
@@ -62,17 +89,21 @@ def run_out(cmd):
     except Exception:
         return ""
 
-svcs = {s: run_out(["systemctl", "is-active", s]) for s in ("cowrie", "gpu-ai-beacon", "cowrie-elf-emu", "fail2ban")}
+svcs = {s: run_out(["systemctl", "is-active", s]) for s in SERVICES}
 mem_line = run_out(["bash", "-c", "free -m | awk '/Mem:/ {print $2, $3, $7}'"]).split()
 disk_line = run_out(["bash", "-c", "df -h / | awk 'NR==2 {print $4, $5}'"]).split()
-j_errs = run_out([
-    "bash", "-c",
-    "journalctl -u cowrie -u gpu-ai-beacon -u cowrie-elf-emu --since '2 hours ago' --no-pager "
-    "| grep -E 'AttributeError|NameError|TypeError|KeyError|SyntaxError|ImportError' | wc -l"
-])
+j_errs = "0"
+if SERVICES:
+    j_errs = run_out(
+        ["journalctl"] + [a for s in SERVICES for a in ("-u", s)]
+        + ["--since", "2 hours ago", "--no-pager", "-o", "cat"]
+    )
+    j_errs = str(len(re.findall(
+        r"AttributeError|NameError|TypeError|KeyError|SyntaxError|ImportError", j_errs
+    )))
 
-# Collect cowrie logs covering SINCE date..today
-cfiles = sorted(glob.glob("/opt/cowrie/app/var/log/cowrie/cowrie.json.*")) + ["/opt/cowrie/app/var/log/cowrie/cowrie.json"]
+# Collect SSH honeypot logs covering SINCE date..today
+cfiles = sorted(glob.glob(LOG_DIR + "/cowrie.json.*")) + [LOG_DIR + "/cowrie.json"]
 since_day = SINCE[:10]
 cfiles = [f for f in cfiles if os.path.exists(f) and (f.endswith("cowrie.json") or f[-10:] >= since_day)]
 
@@ -115,15 +146,15 @@ for cf in cfiles:
             elif eid == "cowrie.login.success":
                 logins_total += 1
                 unique_ssh_ips.add(ip)
-                u, p = e.get("username", ""), e.get("password", "")
-                if ip == "62.171.133.1":
-                    noise["62.171.133.1"] += 1
-                elif u == "contec" and p == "contec":
-                    noise["contec/contec"] += 1
+                cred = f"{e.get('username', '')}/{e.get('password', '')}"
+                if ip in NOISE_IPS:
+                    noise[ip] += 1
+                elif cred in NOISE_CREDS:
+                    noise[cred] += 1
             elif eid == "cowrie.command.input":
                 unique_ssh_ips.add(ip)
                 cmd = e.get("input", "")
-                if ip == "62.171.133.1":
+                if ip in NOISE_IPS:
                     continue
                 cmds_by_ip[ip].append((ts[:19], cmd[:200]))
             elif eid in ("cowrie.session.file_download", "cowrie.session.file_upload"):
@@ -150,7 +181,7 @@ for ip, clist in cmds_by_ip.items():
         ssh_humans.append({"ip": ip, "count": len(clist), "first": clist[0][0], "last": clist[-1][0], "samples": [c for _, c in clist[:6]]})
 
 # AI/GPU Beacon
-blog = "/opt/cowrie/app/var/log/cowrie/ai_beacon.jsonl"
+blog = LOG_DIR + "/beacon.jsonl"
 beacon_total = 0
 beacon_by_svc = collections.Counter()
 beacon_ips = set()
@@ -259,25 +290,41 @@ def _redact(text: str, redact_ips: set[str]) -> str:
     return text
 
 
+def _remote_payload(since: str, skip_ips: list[str], known_shas: list[str], opts: dict[str, Any]) -> str:
+    return json.dumps(
+        {
+            "since": since,
+            "skip_ips": skip_ips,
+            "known_shas": known_shas,
+            "log_dir": str(opts.get("log_dir") or DEFAULT_LOG_DIR),
+            "services": list(opts.get("services") or DEFAULT_SERVICES),
+            "noise_ips": list(opts.get("noise_ips") or []),
+            "noise_creds": list(opts.get("noise_creds") or []),
+        }
+    )
+
+
 def _query_node(
     node: dict[str, Any],
     ssh_key: str,
+    ssh_user: str,
     ssh_port: int,
     since: str,
     skip_ips: list[str],
     known_shas: list[str],
+    opts: dict[str, Any],
 ) -> tuple[str, dict[str, Any]]:
     name = node["name"]
     host = node["ssh_host"]
-    payload = json.dumps({"since": since, "skip_ips": skip_ips, "known_shas": known_shas})
-    remote_cmd = f"tr -d '\\r' | python3 - {json.dumps(payload)}"
+    payload = _remote_payload(since, skip_ips, known_shas, opts)
+    remote_cmd = f"tr -d '\\r' | python3 - {shlex.quote(payload)}"
     cmd = [
         "ssh",
-        "-i", ssh_key,
+        "-i", os.path.expanduser(ssh_key),
         "-p", str(ssh_port),
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
-        f"root@{host}",
+        f"{ssh_user}@{host}",
         remote_cmd,
     ]
     try:
@@ -301,8 +348,9 @@ def _query_local(
     since: str,
     skip_ips: list[str],
     known_shas: list[str],
+    opts: dict[str, Any],
 ) -> tuple[str, dict[str, Any]]:
-    payload = json.dumps({"since": since, "skip_ips": skip_ips, "known_shas": known_shas})
+    payload = _remote_payload(since, skip_ips, known_shas, opts)
     try:
         proc = subprocess.run(
             [sys.executable, "-c", _REMOTE_PY, payload],
@@ -353,7 +401,7 @@ def _has_tier1(results: dict[str, dict[str, Any]]) -> bool:
 def _format_console(results: dict[str, dict[str, Any]], since_map: dict[str, str], redact_ips: set[str]) -> str:
     lines: list[str] = []
     now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    lines.append(f"=== H100 Fleet Digest ({now_str}) ===")
+    lines.append(f"=== Veneer Fleet Digest ({now_str}) ===")
     for name, data in results.items():
         lines.append(f"\n[{name}] (since {since_map.get(name, '?')[:19]}Z)")
         if "error" in data:
@@ -361,7 +409,7 @@ def _format_console(results: dict[str, dict[str, Any]], since_map: dict[str, str
             continue
         h, s, b = data["health"], data["ssh"], data["beacon"]
         bad_svcs = [k for k, v in h["services"].items() if v != "active"]
-        svc_str = "ALL 4 ACTIVE" if not bad_svcs else f"DOWN: {bad_svcs}"
+        svc_str = f"ALL {len(h['services'])} ACTIVE" if not bad_svcs else f"DOWN: {bad_svcs}"
         lines.append(
             f"  Health: {svc_str} | RAM avail {h['mem_avail_mb']}/{h['mem_total_mb']}MB | "
             f"Disk {h['disk_free']} free ({h['disk_pct']}) | Errs(2h)={h['journal_errs']}"
@@ -434,7 +482,7 @@ def _post_discord(
         h, s, b = data["health"], data["ssh"], data["beacon"]
         bad = [k for k, v in h["services"].items() if v != "active"]
         health_icon = "🟢" if (not bad and h["journal_errs"] == 0) else "🔴"
-        svc_txt = "All 4 active" if not bad else f"DOWN: {', '.join(bad)}"
+        svc_txt = f"All {len(h['services'])} active" if not bad else f"DOWN: {', '.join(bad)}"
         err_txt = f" · ⚠️ {h['journal_errs']} errs" if h["journal_errs"] else ""
         parts = [
             f"{health_icon} **Health:** {svc_txt} · RAM {h['mem_avail_mb']:,} MB free · Disk {h['disk_free']} free ({h['disk_pct']}){err_txt}",
@@ -491,10 +539,10 @@ def _post_discord(
         only_name = next(iter(results))
         title = f"🚨 {only_name} — Tier-1 Findings" if has_alert else f"✅ {only_name} — Hourly Check"
     else:
-        title = "🚨 H100 Fleet — Tier-1 Findings" if has_alert else "✅ H100 Fleet — Hourly Check (All Quiet)"
+        title = "🚨 Veneer Fleet — Tier-1 Findings" if has_alert else "✅ Veneer Fleet — Hourly Check (All Quiet)"
 
     payload = {
-        "username": "H100 Honeypot Fleet",
+        "username": "Veneer Fleet",
         "embeds": [
             {
                 "title": title,
@@ -508,7 +556,7 @@ def _post_discord(
     req = urllib.request.Request(
         webhook_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "H100FleetDigest/1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "VeneerFleetDigest/1.0"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
@@ -517,12 +565,17 @@ def _post_discord(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Parallel stateful H100 honeypot fleet digest")
+    parser = argparse.ArgumentParser(description="Parallel stateful Veneer honeypot fleet digest")
     parser.add_argument("--nodes", default=str(DEFAULT_NODES_FILE))
     parser.add_argument("--state", default=str(DEFAULT_STATE_FILE))
     parser.add_argument("--local", action="store_true", help="Run directly on a VPS against local logs (no SSH)")
     parser.add_argument("--name", default="", help="Sensor display name for --local mode (defaults to hostname)")
-    parser.add_argument("--skip-ips", default="127.0.0.1", help="Comma-separated IPs to skip and redact in --local mode")
+    parser.add_argument(
+        "--skip-ips",
+        default=os.environ.get("VENEER_FLEET_SKIP_IPS", "127.0.0.1"),
+        help="Comma-separated IPs to skip and redact in --local mode",
+    )
+    parser.add_argument("--log-dir", default=DEFAULT_LOG_DIR, help="Sensor log directory for --local mode")
     parser.add_argument("--since", default="last", help="Watermark ('last', '1h', '24h', 'all', or ISO timestamp)")
     parser.add_argument("--no-save", action="store_true", help="Do not advance watermark/state")
     parser.add_argument("--discord", action="store_true", help="Post digest to Discord webhook")
@@ -560,7 +613,8 @@ def main() -> None:
         redact_ips = set(skip_ips)
         since = _parse_since(args.since, watermarks.get(node_name))
         since_map[node_name] = since
-        _, res = _query_local(node_name, since, skip_ips, sorted(known_shas))
+        local_opts = {"log_dir": args.log_dir, "services": DEFAULT_SERVICES, "noise_creds": ["contec/contec"]}
+        _, res = _query_local(node_name, since, skip_ips, sorted(known_shas), local_opts)
         ordered[node_name] = res
     else:
         nodes_path = Path(args.nodes)
@@ -568,7 +622,9 @@ def main() -> None:
             sys.exit(f"Missing {nodes_path}. Create it with your sensors (gitignored).")
         cfg = json.loads(nodes_path.read_text(encoding="utf-8"))
         ssh_key = cfg["ssh_key"]
-        ssh_port = int(cfg.get("ssh_port", 22022))
+        ssh_user = str(cfg.get("ssh_user", "root"))
+        ssh_port = int(cfg.get("ssh_port", 22))
+        global_opts = {k: cfg[k] for k in ("log_dir", "services", "noise_ips", "noise_creds") if k in cfg}
         skip_ips = list(cfg.get("skip_ips", ["127.0.0.1"]))
         redact_ips = set(skip_ips)
         for n in cfg["nodes"]:
@@ -583,7 +639,20 @@ def main() -> None:
             for node in cfg["nodes"]:
                 since = _parse_since(args.since, watermarks.get(node["name"]))
                 since_map[node["name"]] = since
-                futs.append(ex.submit(_query_node, node, ssh_key, ssh_port, since, skip_ips, sorted(known_shas)))
+                node_opts = {**global_opts, **{k: node[k] for k in global_opts.keys() | {"log_dir", "services"} if k in node}}
+                futs.append(
+                    ex.submit(
+                        _query_node,
+                        node,
+                        str(node.get("ssh_key", ssh_key)),
+                        str(node.get("ssh_user", ssh_user)),
+                        int(node.get("ssh_port", ssh_port)),
+                        since,
+                        skip_ips,
+                        sorted(known_shas),
+                        node_opts,
+                    )
+                )
             for fut in concurrent.futures.as_completed(futs):
                 name, res = fut.result()
                 results[name] = res
@@ -619,11 +688,12 @@ def main() -> None:
         webhook_path = Path(args.webhook_file)
         webhook = (
             args.discord_webhook
+            or os.environ.get("VENEER_DISCORD_WEBHOOK", "").strip()
             or os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
             or (webhook_path.read_text(encoding="utf-8").strip() if webhook_path.exists() else "")
         )
         if not webhook:
-            sys.exit(f"No Discord webhook configured. Save URL to {webhook_path} or set DISCORD_WEBHOOK_URL.")
+            sys.exit(f"No Discord webhook configured. Save URL to {webhook_path} or set VENEER_DISCORD_WEBHOOK.")
         if args.alerts_only and not _has_tier1(ordered):
             print("\n[Discord] Skipped (--alerts-only and no Tier-1 alerts).")
         elif args.skip_empty and not _has_activity(ordered):

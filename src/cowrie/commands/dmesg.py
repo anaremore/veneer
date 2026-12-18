@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from cowrie.commands import hwprofile
+from cowrie.core.node_profile import veneer_profile
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -33,13 +35,78 @@ DGX_DMESG = """[    0.000000] Linux version 5.15.0-122-generic (buildd@lcy02-amd
 """
 
 
+def render_dmesg() -> str:
+    """Kernel ring buffer for the configured persona (legacy DGX text when no
+    Veneer profile is configured)."""
+    prof = veneer_profile()
+    if not prof:
+        return DGX_DMESG
+
+    os_info = prof.get("os", {})
+    kver = str(os_info.get("kernel_version") or "5.15.0-122-generic")
+    kbuild = str(os_info.get("kernel_build_string") or "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024")
+    is_debian = "debian" in f"{os_info.get('id', '')} {os_info.get('profile', '')}".lower()
+    if is_debian:
+        builder = "debian-kernel@lists.debian.org"
+        cc = "gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40"
+        boot = f"BOOT_IMAGE=/boot/vmlinuz-{kver} root=UUID=4e1f0c2a-9b3d-4a51-8f6e-2c7d1b90e4a3 ro quiet"
+    else:
+        builder = "buildd@lcy02-amd64-044"
+        cc = "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0"
+        root = "/dev/md0" if hwprofile.gpu_count() >= 8 else "/dev/nvme0n1p2"
+        boot = f"BOOT_IMAGE=/vmlinuz-{kver} root={root} ro"
+        if hwprofile.gpu_enabled() and hwprofile.gpu_count():
+            boot += " nvidia-drm.modeset=1 iommu=pt"
+
+    manu, product = hwprofile.platform()
+    total = hwprofile.cpu_total()
+    ram_k = hwprofile.ram_gb() * 1024 * 1024
+    avail_k = int(ram_k * 0.984375)
+    lines = [
+        f"[    0.000000] Linux version {kver} ({builder}) ({cc}) {kbuild}",
+        f"[    0.000000] Command line: {boot}",
+        f"[    0.000000] DMI: {manu} {product}/{product}, BIOS 2.14.1 06/12/2024",
+        f"[    0.412801] smpboot: Allowing {total} CPUs, 0 hotplug CPUs",
+        f"[    0.428114] Memory: {avail_k}K/{ram_k}K available (16392K kernel code, 4398K rwdata, 10844K rodata)",
+    ]
+    t = 2.184012
+    for g in hwprofile.gpus():
+        info = hwprofile.gpu_pci_info(g["model"])
+        lines.append(f"[{t:12.6f}] pci 0000:{g['bus']}: [{info['vd']}] type 00 class 0x{info['class_id']}00")
+        t += 0.000811
+    lines.append("[    4.812033] nvme nvme0: pci function 0000:04:00.0")
+    if hwprofile.gpu_count() >= 8:
+        lines.append("[    5.104892] md/raid1:md0: active with 2 out of 2 mirrors")
+        lines.append("[    5.419204] md/raid0:md127: md_size is 58593750016 sectors.")
+    lines.append("[    7.912445] mlx5_core 0000:08:00.0: firmware version: 22.39.2048")
+    if hwprofile.ib_hca_count():
+        lines.append("[    8.104218] mlx5_core 0000:19:00.0: firmware version: 28.41.1000")
+    if hwprofile.gpus():
+        drv = hwprofile.gpu_driver()
+        lines += [
+            "[   12.308411] nvidia: loading out-of-tree module taints kernel.",
+            "[   12.482910] nvidia-nvlink: Nvlink Core is being initialized, major device number 234",
+            f"[   13.094218] NVRM: loading NVIDIA UNIX x86_64 Kernel Module  {drv}  Tue Oct  1 16:15:02 UTC 2024",
+            "[   14.210944] nvidia_uvm: module uses symbols from proprietary module nvidia, inheriting taint.",
+        ]
+    if hwprofile.gpu_count() >= 8:
+        lines += [
+            "[   14.882019] XFS (md127): Mounting V5 Filesystem",
+            "[   15.014820] XFS (md127): Ending clean mount",
+        ]
+    else:
+        lines.append("[    6.201933] EXT4-fs (nvme0n1p2): mounted filesystem with ordered data mode. Quota mode: none.")
+        lines.sort(key=lambda ln: float(ln[1:13]))
+    return "\n".join(lines) + "\n"
+
+
 class Command_dmesg(HoneyPotCommand):
     def call(self) -> None:
         if self.user["uid"] != 0:
             self.errorWrite("dmesg: read kernel buffer failed: Operation not permitted\n")
             self.exit_code = 1
             return
-        self.write(DGX_DMESG)
+        self.write(render_dmesg())
 
 
 commands["/bin/dmesg"] = Command_dmesg

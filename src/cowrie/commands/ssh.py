@@ -16,7 +16,12 @@ from twisted.internet import reactor
 from twisted.logger import Logger
 
 from cowrie.core.config import CowrieConfig
-from cowrie.core.node_profile import node_admin_user
+from cowrie.core.node_profile import (
+    node_admin_user,
+    node_internal_ip,
+    node_subnet_prefix,
+    veneer_profile,
+)
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -32,21 +37,45 @@ OUTPUT = [
     "           [-w local_tun[:remote_tun]] destination [command]",
 ]
 
+# Legacy ~/.ssh/config aliases (no Veneer profile): (host octets under the
+# cluster subnet prefix, default user).
 INTERNAL_CLUSTER_ALIASES: dict[str, tuple[str, str]] = {
-    "dgx-h100-02": ("10.24.1.102", "mladmin"),
-    "dgx-h100-03": ("10.24.1.103", "mladmin"),
-    "dgx-h100-04": ("10.24.1.104", "mladmin"),
-    "slurm-ctrl": ("10.24.0.11", "mladmin"),
+    "dgx-h100-02": ("1.102", "mladmin"),
+    "dgx-h100-03": ("1.103", "mladmin"),
+    "dgx-h100-04": ("1.104", "mladmin"),
+    "slurm-ctrl": ("0.11", "mladmin"),
 }
 
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def internal_cluster_aliases() -> dict[str, tuple[str, str]]:
+    """Sibling hosts from ~/.ssh/config, derived from this node's identity."""
+    if not veneer_profile():
+        prefix = node_subnet_prefix()
+        return {k: (f"{prefix}.{v[0]}", v[1]) for k, v in INTERNAL_CLUSTER_ALIASES.items()}
+    from cowrie.commands import hwprofile
+
+    ip = node_internal_ip()
+    parts = ip.split(".")
+    try:
+        last = int(parts[3])
+        net3 = ".".join(parts[:3])
+    except (IndexError, ValueError):
+        last, net3 = 101, f"{node_subnet_prefix()}.1"
+    aliases: dict[str, tuple[str, str]] = {}
+    for i, peer in enumerate(hwprofile.peer_hostnames(3), start=1):
+        aliases[peer.lower()] = (f"{net3}.{(last + i - 1) % 253 + 2}", "mladmin")
+    if hwprofile.gpu_count() >= 4:
+        aliases["slurm-ctrl"] = (f"{node_subnet_prefix()}.0.11", "mladmin")
+    return aliases
 
 
 class Command_ssh(HoneyPotCommand):
     """
     Emulated OpenSSH client that never makes real outbound connections, but
     fails realistically:
-    - Internal cluster hosts (dgx-h100-02..04, slurm-ctrl, 10.24.x.x, localhost):
+    - Internal cluster hosts (sibling nodes, slurm-ctrl, the cluster subnet, localhost):
       realistic handshake delay then ``Permission denied (publickey).``
     - External hosts: realistic egress timeout delay then
       ``ssh: connect to host <host> port <port>: Connection timed out``
@@ -126,13 +155,14 @@ class Command_ssh(HoneyPotCommand):
         resolved_host = host
         is_internal = False
 
-        if host_lower in INTERNAL_CLUSTER_ALIASES:
-            resolved_host, default_user = INTERNAL_CLUSTER_ALIASES[host_lower]
+        aliases = internal_cluster_aliases()
+        if host_lower in aliases:
+            resolved_host, default_user = aliases[host_lower]
             if not user:
                 # ~/.ssh/config logs in to the cluster as this node's admin.
                 user = node_admin_user() if default_user == "mladmin" else default_user
             is_internal = True
-        elif host_lower in ("localhost", "127.0.0.1", "::1") or host_lower.startswith("10.24."):
+        elif host_lower in ("localhost", "127.0.0.1", "::1") or host_lower.startswith(f"{node_subnet_prefix()}."):
             if not user:
                 user = self.user.get("username", "root")
             is_internal = True

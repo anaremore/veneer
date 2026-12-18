@@ -16,6 +16,7 @@ import posixpath
 import struct
 from typing import Any
 
+from cowrie.core.node_profile import veneer_profile
 from cowrie.shell import fs
 from cowrie.shell.command import HoneyPotCommand
 from cowrie.shell.pipe import PipeProtocol
@@ -465,43 +466,110 @@ class Command_lsmod(HoneyPotCommand):
                     self.write(f"{parts[0]:<23} {parts[1]:>8}  {parts[2]} {used_by}\n")
 
 
+def _os_identity() -> dict[str, str]:
+    """Distribution identity for lsb_release / hostnamectl."""
+    os_info = veneer_profile().get("os", {})
+    if not os_info:
+        return {
+            "id": "Ubuntu",
+            "pretty": "Ubuntu 22.04.5 LTS",
+            "release": "22.04",
+            "codename": "jammy",
+            "kernel": "5.15.0-122-generic",
+        }
+    name = str(os_info.get("name") or "Ubuntu")
+    dist_id = {"debian": "Debian", "ubuntu": "Ubuntu", "rocky": "Rocky"}.get(
+        str(os_info.get("id", "")).lower(), name.split()[0]
+    )
+    return {
+        "id": dist_id,
+        "pretty": str(os_info.get("pretty_name") or name),
+        "release": str(os_info.get("version_id") or ""),
+        "codename": str(os_info.get("version_codename") or "n/a"),
+        "kernel": str(os_info.get("kernel_version") or "5.15.0-122-generic"),
+    }
+
+
+def _dmi_identity() -> dict[str, str]:
+    """SMBIOS system identity for dmidecode / hostnamectl."""
+    prof = veneer_profile()
+    hw = prof.get("hardware", {})
+    if not hw:
+        return {
+            "vendor": "NVIDIA",
+            "product": "DGXH100",
+            "version": "920-24287-2530-000",
+            "serial": "1653923000104",
+            "family": "DGX",
+            "bios_vendor": "American Megatrends International, LLC.",
+            "bios_version": "01.02.07",
+            "uuid": "4c4c4544-0044-4758-8048-b1c04f313030",
+            "machine_id": "9f4c2e1b8a7d4032b6c1e8a5d2f90314",
+        }
+    vendor = str(hw.get("manufacturer") or "To Be Filled By O.E.M.")
+    product = str(hw.get("platform_name") or "Server")
+    if vendor.upper() == "NVIDIA":
+        product = product.replace(" ", "")
+    mid = str(prof.get("identity", {}).get("machine_id") or "9f4c2e1b8a7d4032b6c1e8a5d2f90314")
+    m = (mid + "0" * 32)[:32]
+    bios = {
+        "dell inc.": ("Dell Inc.", "2.19.0"),
+        "hpe": ("HPE", "U30 v2.90"),
+        "lenovo": ("LENOVO", "S07KT5BA"),
+    }.get(vendor.lower(), ("American Megatrends International, LLC.", "01.02.07"))
+    return {
+        "vendor": vendor,
+        "product": product,
+        "version": "Not Specified" if vendor.upper() != "NVIDIA" else "920-24287-2530-000",
+        "serial": str(hw.get("chassis_serial") or "Not Specified"),
+        "family": product.split()[0] if product else "Server",
+        "bios_vendor": bios[0],
+        "bios_version": bios[1],
+        "uuid": f"{m[:8]}-{m[8:12]}-{m[12:16]}-{m[16:20]}-{m[20:32]}",
+        "machine_id": m,
+    }
+
+
 class Command_lsb_release(HoneyPotCommand):
     def call(self) -> None:
+        o = _os_identity()
         short = "-s" in self.args or "--short" in self.args
         if "-d" in self.args or "--description" in self.args:
-            self.write("Ubuntu 22.04.5 LTS\n" if short else "Description:\tUbuntu 22.04.5 LTS\n")
+            self.write(f"{o['pretty']}\n" if short else f"Description:\t{o['pretty']}\n")
             return
         if "-c" in self.args or "--codename" in self.args:
-            self.write("jammy\n" if short else "Codename:\tjammy\n")
+            self.write(f"{o['codename']}\n" if short else f"Codename:\t{o['codename']}\n")
             return
         if "-r" in self.args or "--release" in self.args:
-            self.write("22.04\n" if short else "Release:\t22.04\n")
+            self.write(f"{o['release']}\n" if short else f"Release:\t{o['release']}\n")
             return
         if "-i" in self.args or "--id" in self.args:
-            self.write("Ubuntu\n" if short else "Distributor ID:\tUbuntu\n")
+            self.write(f"{o['id']}\n" if short else f"Distributor ID:\t{o['id']}\n")
             return
         self.write(
-            "Distributor ID:\tUbuntu\n"
-            "Description:\tUbuntu 22.04.5 LTS\n"
-            "Release:\t22.04\n"
-            "Codename:\tjammy\n"
+            f"Distributor ID:\t{o['id']}\n"
+            f"Description:\t{o['pretty']}\n"
+            f"Release:\t{o['release']}\n"
+            f"Codename:\t{o['codename']}\n"
         )
 
 
 class Command_hostnamectl(HoneyPotCommand):
     def call(self) -> None:
         host = self.protocol.hostname
+        o = _os_identity()
+        d = _dmi_identity()
         self.write(
             f" Static hostname: {host}\n"
             "       Icon name: computer-server\n"
             "         Chassis: server\n"
-            "      Machine ID: 9f4c2e1b8a7d4032b6c1e8a5d2f90314\n"
+            f"      Machine ID: {d['machine_id']}\n"
             "         Boot ID: 3a7b9c1d4e5f60718293a4b5c6d7e8f9\n"
-            "Operating System: Ubuntu 22.04.5 LTS\n"
-            "          Kernel: Linux 5.15.0-122-generic\n"
+            f"Operating System: {o['pretty']}\n"
+            f"          Kernel: Linux {o['kernel']}\n"
             "    Architecture: x86-64\n"
-            " Hardware Vendor: NVIDIA\n"
-            "  Hardware Model: DGXH100\n"
+            f" Hardware Vendor: {d['vendor']}\n"
+            f"  Hardware Model: {d['product']}\n"
         )
 
 
@@ -517,18 +585,19 @@ class Command_dmidecode(HoneyPotCommand):
             )
             self.exit_code = 1
             return
+        d = _dmi_identity()
         if "-s" in self.args:
             idx = self.args.index("-s")
             key = self.args[idx + 1] if idx + 1 < len(self.args) else ""
             mapping = {
-                "system-manufacturer": "NVIDIA",
-                "system-product-name": "DGXH100",
-                "system-version": "920-24287-2530-000",
-                "system-serial-number": "1653923000104",
-                "bios-vendor": "American Megatrends International, LLC.",
-                "bios-version": "01.02.07",
+                "system-manufacturer": d["vendor"],
+                "system-product-name": d["product"],
+                "system-version": d["version"],
+                "system-serial-number": d["serial"],
+                "bios-vendor": d["bios_vendor"],
+                "bios-version": d["bios_version"],
             }
-            self.write(mapping.get(key, "DGXH100") + "\n")
+            self.write(mapping.get(key, d["product"]) + "\n")
             return
         self.write(
             "# dmidecode 3.3\n"
@@ -536,12 +605,12 @@ class Command_dmidecode(HoneyPotCommand):
             "SMBIOS 3.5.0 present.\n\n"
             "Handle 0x0001, DMI type 1, 27 bytes\n"
             "System Information\n"
-            "\tManufacturer: NVIDIA\n"
-            "\tProduct Name: DGXH100\n"
-            "\tVersion: 920-24287-2530-000\n"
-            "\tSerial Number: 1653923000104\n"
-            "\tUUID: 4c4c4544-0044-4758-8048-b1c04f313030\n"
-            "\tFamily: DGX\n"
+            f"\tManufacturer: {d['vendor']}\n"
+            f"\tProduct Name: {d['product']}\n"
+            f"\tVersion: {d['version']}\n"
+            f"\tSerial Number: {d['serial']}\n"
+            f"\tUUID: {d['uuid']}\n"
+            f"\tFamily: {d['family']}\n"
         )
 
 

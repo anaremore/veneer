@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import getopt
+import hashlib
 import json
 import posixpath
 import random
@@ -634,10 +635,16 @@ class Command_curl(HoneyPotCommand):
 
     def _local_service_reply(self, path: str) -> tuple[int, str, str] | None:
         """What a service on this node answers, or None when nothing listens."""
-        auth_ok = any(
-            "sk-dgx-internal-94f2a8c1e7b043d6a51f82c9e0b471d3" in h
-            for h in self.req_headers
-        )
+        from cowrie.core.node_profile import veneer_profile
+
+        prof = veneer_profile()
+        api_key = str(prof.get("canaries", {}).get("vllm_api_key") or "")
+        if not api_key:
+            # No compiled persona: derive a per-host key instead of shipping a
+            # static, fleet-wide one.
+            host = node_hostname()
+            api_key = f"sk-{host[:8]}-{hashlib.sha256(host.encode()).hexdigest()[:32]}"
+        auth_ok = any(api_key in h for h in self.req_headers)
         if self.port == 8000:
             if path == "/version":
                 return 200, '{"version":"0.6.2"}\n', "application/json"
@@ -659,16 +666,31 @@ class Command_curl(HoneyPotCommand):
                 )
             return 404, '{"detail":"Not Found"}\n', "application/json"
         if self.port == 9400:
+            from cowrie.commands import hwprofile
+
             host = node_hostname()
+            gpus = hwprofile.gpus()
+            if not gpus:
+                return None
+            if not prof:
+                sample = [(0, 49, 74812), (1, 51, 74812), (4, 32, 4)]
+            else:
+                busy = max(1, len(gpus) // 2)
+                sample = [
+                    (g["index"], 49 + g["index"] % 4 if g["index"] < busy else 32 + g["index"] % 3,
+                     int(g["memory_mib"] * 0.91) if g["index"] < busy else 4)
+                    for g in gpus
+                ]
+            names = {g["index"]: g["model"] for g in gpus}
+            body = "# HELP DCGM_FI_DEV_GPU_TEMP GPU temperature (in C).\n# TYPE DCGM_FI_DEV_GPU_TEMP gauge\n"
+            for idx, temp, _used in sample:
+                body += f'DCGM_FI_DEV_GPU_TEMP{{gpu="{idx}",modelName="{names.get(idx, "")}",Hostname="{host}"}} {temp}\n'
+            fb = sample if prof else [sample[0], sample[2]]
+            for idx, _temp, used in fb:
+                body += f'DCGM_FI_DEV_FB_USED{{gpu="{idx}",modelName="{names.get(idx, "")}",Hostname="{host}"}} {used}\n'
             return (
                 200,
-                "# HELP DCGM_FI_DEV_GPU_TEMP GPU temperature (in C).\n"
-                "# TYPE DCGM_FI_DEV_GPU_TEMP gauge\n"
-                f'DCGM_FI_DEV_GPU_TEMP{{gpu="0",modelName="NVIDIA H100 80GB HBM3",Hostname="{host}"}} 49\n'
-                f'DCGM_FI_DEV_GPU_TEMP{{gpu="1",modelName="NVIDIA H100 80GB HBM3",Hostname="{host}"}} 51\n'
-                f'DCGM_FI_DEV_GPU_TEMP{{gpu="4",modelName="NVIDIA H100 80GB HBM3",Hostname="{host}"}} 32\n'
-                f'DCGM_FI_DEV_FB_USED{{gpu="0",modelName="NVIDIA H100 80GB HBM3",Hostname="{host}"}} 74812\n'
-                f'DCGM_FI_DEV_FB_USED{{gpu="4",modelName="NVIDIA H100 80GB HBM3",Hostname="{host}"}} 4\n',
+                body,
                 "text/plain; version=0.0.4; charset=utf-8",
             )
         if self.port == 8265:

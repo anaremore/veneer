@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from cowrie.commands import hwprofile
+from cowrie.core.node_profile import node_internal_ip, veneer_profile
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -17,14 +19,28 @@ commands: dict[str, Any] = {}
 
 class Command_ifconfig(HoneyPotCommand):
     def call(self) -> None:
-        host_ip = getattr(self.protocol, "kippoIP", "10.24.1.101") or "10.24.1.101"
-        brd = ".".join(host_ip.split(".")[:3] + ["255"]) if host_ip.count(".") == 3 else "10.24.255.255"
+        prof = veneer_profile()
+        default_ip = node_internal_ip()
+        host_ip = getattr(self.protocol, "kippoIP", default_ip) or default_ip
+        if prof:
+            host_ip = default_ip
+        brd = ".".join(host_ip.split(".")[:3] + ["255"]) if host_ip.count(".") == 3 else f"{default_ip.rsplit('.', 1)[0]}.255"
+        mac = str(prof.get("identity", {}).get("primary_mac") or "b8:ce:f6:4a:91:08").lower()
+        octets = mac.split(":")
+        if len(octets) == 6:
+            first = int(octets[0], 16) ^ 0x02
+            groups = (f"{first:02x}{octets[1]}", f"{octets[2]}ff", f"fe{octets[3]}", f"{octets[4]}{octets[5]}")
+            ll6 = "fe80::" + ":".join(g.lstrip("0") or "0" for g in groups)
+        else:
+            ll6 = "fe80::bace:f6ff:fe4a:9108"
+        if not prof:
+            ll6 = "fe80::bace:f6ff:fe4a:9108"
         ifaces = {
             "enp8s0f0np0": (
                 "enp8s0f0np0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\n"
                 f"        inet {host_ip}  netmask 255.255.255.0  broadcast {brd}\n"
-                "        inet6 fe80::bace:f6ff:fe4a:9108  prefixlen 64  scopeid 0x20<link>\n"
-                "        ether b8:ce:f6:4a:91:08  txqueuelen 1000  (Ethernet)\n"
+                f"        inet6 {ll6}  prefixlen 64  scopeid 0x20<link>\n"
+                f"        ether {mac}  txqueuelen 1000  (Ethernet)\n"
                 "        RX packets 48291420  bytes 61294018294 (61.2 GB)\n"
                 "        RX errors 0  dropped 0  overruns 0  frame 0\n"
                 "        TX packets 39104821  bytes 48120941288 (48.1 GB)\n"
@@ -59,6 +75,11 @@ class Command_ifconfig(HoneyPotCommand):
                 "        TX errors 0  dropped 0 overruns 0  carrier 0  collisions 0\n"
             ),
         }
+        if prof:
+            if not hwprofile.ib_hca_count():
+                ifaces.pop("ibp25s0", None)
+            if not prof.get("services", {}).get("docker", {}).get("enabled", False) and not hwprofile.gpu_count():
+                ifaces.pop("docker0", None)
         target = next((a for a in self.args if not a.startswith("-")), None)
         if target:
             if target in ifaces:

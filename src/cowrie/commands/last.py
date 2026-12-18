@@ -12,6 +12,7 @@ from cowrie.core.node_profile import (
     node_admin_user,
     node_bastion_ip,
     node_bastion_ip2,
+    veneer_profile,
 )
 from cowrie.shell.command import HoneyPotCommand
 
@@ -30,15 +31,17 @@ def last_date(stamp: float, *, seconds: bool) -> str:
 
 class Command_last(HoneyPotCommand):
     # Realistic historical sessions from internal cluster bastion / ops hosts.
-    # (username, tty, host, age_seconds_before_login, duration_seconds)
+    # (username, tty, host, age_seconds_before_login, duration_seconds); the
+    # names "admin"/"ops" and hosts "bastion1"/"bastion2" are resolved
+    # from the node profile when rendered.
     _HISTORICAL_SESSIONS: tuple[tuple[str, str, str, int, int], ...] = (
-        ("mladmin", "pts/1", "10.24.0.50", 14_400, 2_700),
-        ("mladmin", "pts/0", "10.24.0.50", 46_800, 5_160),
-        ("ubuntu", "pts/2", "10.24.0.12", 104_400, 1_920),
-        ("root", "pts/0", "10.24.0.50", 190_800, 840),
-        ("mladmin", "pts/1", "10.24.0.50", 284_400, 7_380),
-        ("ubuntu", "pts/0", "10.24.0.12", 410_400, 3_420),
-        ("mladmin", "pts/0", "10.24.0.50", 583_200, 4_680),
+        ("admin", "pts/1", "bastion1", 14_400, 2_700),
+        ("admin", "pts/0", "bastion1", 46_800, 5_160),
+        ("ops", "pts/2", "bastion2", 104_400, 1_920),
+        ("root", "pts/0", "bastion1", 190_800, 840),
+        ("admin", "pts/1", "bastion1", 284_400, 7_380),
+        ("ops", "pts/0", "bastion2", 410_400, 3_420),
+        ("admin", "pts/0", "bastion1", 583_200, 4_680),
     )
 
     def call(self) -> None:
@@ -69,9 +72,12 @@ class Command_last(HoneyPotCommand):
             admin_user = node_admin_user()
             bastion1 = node_bastion_ip()
             bastion2 = node_bastion_ip2()
+            prof = veneer_profile()
+            os_id = str(prof.get("os", {}).get("id", "ubuntu")).lower()
+            ops_user = "ubuntu" if (not prof or os_id == "ubuntu") else admin_user
             for uname, tty, host, age_s, dur_s in self._HISTORICAL_SESSIONS:
-                uname = admin_user if uname == "mladmin" else uname
-                host = bastion1 if host == "10.24.0.50" else (bastion2 if host == "10.24.0.12" else host)
+                uname = admin_user if uname == "admin" else (ops_user if uname == "ops" else uname)
+                host = bastion1 if host == "bastion1" else bastion2
                 start_ts = self.protocol.logintime - age_s
                 end_ts = start_ts + dur_s
                 if start_ts <= boot + 600 or end_ts >= self.protocol.logintime - 60:
@@ -96,7 +102,7 @@ class Command_last(HoneyPotCommand):
                     "{:8s} {:12s} {:16s} {}   still running\n".format(
                         "reboot",
                         "system boot",
-                        "5.15.0-122-gener",
+                        str(veneer_profile().get("os", {}).get("kernel_version") or "5.15.0-122-generic")[:16],
                         last_date(boot, seconds=False),
                     )
                 )

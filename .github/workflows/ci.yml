@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  opsec:
+    name: OpSec leak gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scan tracked files for canaries, placeholders, webhooks, keys, artifacts
+        env:
+          # Optional repo secret: comma/newline separated real operator IPs/hostnames.
+          OPSEC_DENYLIST: ${{ secrets.OPSEC_DENYLIST }}
+        run: python .github/scripts/opsec_gate.py
+      - name: Shell scripts use LF line endings and parse
+        run: |
+          set -euo pipefail
+          bad=0
+          while IFS= read -r -d '' f; do
+            if grep -q $'\r' "$f"; then echo "::error file=$f::CRLF line endings"; bad=1; fi
+            bash -n "$f" || bad=1
+          done < <(git ls-files -z '*.sh')
+          exit "$bad"
+
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Ruff
+        run: ruff check src/veneer tests scripts/run_cowrie.py scripts/fleet_digest.py docker .github/scripts
+
+      - name: Pytest
+        run: pytest -v tests/
+
+      - name: Compile & verify all presets
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          for preset in dgx-h100-8x gpu-infer-a100-4x workstation-rtx4090 linux-server-cpu; do
+            echo "::group::$preset"
+            veneer init --preset "$preset" -o "$work/$preset.yaml" --force
+            veneer build -c "$work/$preset.yaml" -o "$work/$preset/runtime" --data "$work/$preset/data"
+            veneer verify -r "$work/$preset/runtime"
+            echo "::endgroup::"
+          done
+
+  docker:
+    name: Docker build & compose config
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile a persona for compose validation
+        run: |
+          python -m pip install -e .
+          veneer init --preset linux-server-cpu -o persona.yaml
+          veneer build -c persona.yaml
+      - name: Validate compose stack
+        run: docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.yml config -q
+      - name: Build image
+        run: docker build -f docker/Dockerfile -t veneer:ci .
+      - name: Smoke test image (non-root, CLI works)
+        run: |
+          test "$(docker run --rm --entrypoint id veneer:ci -u)" != "0"
+          docker run --rm veneer:ci presets

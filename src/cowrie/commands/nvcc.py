@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -9,11 +10,15 @@ commands: dict[str, Any] = {}
 
 class Command_nvcc(HoneyPotCommand):
     def call(self) -> None:
+        if not hwprofile.gpu_enabled():
+            hwprofile.command_not_found(self, "nvcc")
+            return
+        cuda = hwprofile.gpu_cuda()
         if any(a in ("-V", "--version") for a in self.args):
             self.write(
                 "nvcc: NVIDIA (R) Cuda compiler driver\n"
-                "Cuda compilation tools, release 12.4, V12.4.131\n"
-                "Build cuda_12.4.r12.4/compiler.34097967_0\n"
+                f"Cuda compilation tools, release {cuda}, V{cuda}.131\n"
+                f"Build cuda_{cuda}.r{cuda}/compiler.34097967_0\n"
             )
             return
         if any(a in ("-h", "--help") for a in self.args):

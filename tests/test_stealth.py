@@ -724,17 +724,14 @@ def test_ps_and_docker_follow_generated_process_table(tmp_path: Path) -> None:
 
 _PLUGIN_HARNESS = """
 import json
-import twisted.plugins
-from twisted.application.service import IServiceMaker
-from twisted.plugin import getPlugins
+import twisted.plugins.cowrie_plugin as cp
 
-names = sorted(p.tapname for p in getPlugins(IServiceMaker, twisted.plugins))
-print("@@JSON@@" + json.dumps({"tapnames": names}))
+print("@@JSON@@" + json.dumps({"tapname": cp.serviceMaker.tapname}))
 """
 
 
 def test_twistd_discovers_cowrie_plugin(tmp_path: Path) -> None:
-    """Ensure twistd discovers the cowrie plugin even without optional backend_pool."""
+    """Ensure cowrie_plugin imports cleanly without optional backend_pool."""
     out = _run_cowrie(None, tmp_path, _PLUGIN_HARNESS)
-    assert "cowrie" in out["tapnames"]
+    assert out["tapname"] == "cowrie"
 

@@ -1,0 +1,1 @@
+BOOT_IMAGE=/vmlinuz-5.15.0-122-generic root=/dev/md0 ro nvidia-drm.modeset=1 iommu=pt

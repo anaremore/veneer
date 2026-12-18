@@ -1,0 +1,24 @@
+# Compiled per-deployment runtime artifacts (NEVER commit)
+runtime/
+data/
+var/
+persona.yaml
+.env
+*.env
+
+# Generated host keys & pickles
+etc/fs.pickle
+etc/cowrie.cfg
+etc/ssh_host_*
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+build/

@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Parallel, stateful fleet health & threat-intel digest for H100 honeypot nodes.
+
+Queries all configured sensors in parallel over SSH, tracks a per-sensor
+timestamp watermark and seen-SHA256 set in ``var/fleet_digest_state.json``
+(gitignored), separates Tier-1 high-signal findings from background bot noise,
+accumulates sanitized 14-day stats, and optionally posts formatted embeds to a
+Discord webhook.
+
+Setup:
+  1. Create ``var/fleet_nodes.json`` (gitignored) with your sensors:
+     {
+       "ssh_key": "C:\\Users\\you\\.ssh\\your_key",
+       "ssh_port": 22022,
+       "skip_ips": ["127.0.0.1", "YOUR_HOME_IP"],
+       "nodes": [
+         {"name": "SENSOR-US-1", "ssh_host": "1.2.3.4", "public_ips": ["1.2.3.4"]}
+       ]
+     }
+  2. Run:
+     python scripts/fleet_digest.py                # since last watermark
+     python scripts/fleet_digest.py --since 24h    # last 24 hours
+     python scripts/fleet_digest.py --report       # cumulative sanitized stats
+     python scripts/fleet_digest.py --discord      # post digest to Discord
+     python scripts/fleet_digest.py --discord --alerts-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_NODES_FILE = ROOT / "var" / "fleet_nodes.json"
+DEFAULT_STATE_FILE = ROOT / "var" / "fleet_digest_state.json"
+DEFAULT_WEBHOOK_FILE = ROOT / "var" / "discord_webhook.txt"
+
+# Remote Python snippet piped over SSH (zero temp files on the VPS)
+_REMOTE_PY = r'''
+import collections, glob, json, os, re, subprocess, sys
+
+cfg = json.loads(sys.argv[1])
+SINCE = cfg["since"]
+SKIP_IPS = set(cfg["skip_ips"])
+KNOWN_SHAS = set(cfg["known_shas"])
+
+def run_out(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=6).stdout.strip()
+    except Exception:
+        return ""
+
+svcs = {s: run_out(["systemctl", "is-active", s]) for s in ("cowrie", "gpu-ai-beacon", "cowrie-elf-emu", "fail2ban")}
+mem_line = run_out(["bash", "-c", "free -m | awk '/Mem:/ {print $2, $3, $7}'"]).split()
+disk_line = run_out(["bash", "-c", "df -h / | awk 'NR==2 {print $4, $5}'"]).split()
+j_errs = run_out([
+    "bash", "-c",
+    "journalctl -u cowrie -u gpu-ai-beacon -u cowrie-elf-emu --since '2 hours ago' --no-pager "
+    "| grep -E 'AttributeError|NameError|TypeError|KeyError|SyntaxError|ImportError' | wc -l"
+])
+
+# Collect cowrie logs covering SINCE date..today
+cfiles = sorted(glob.glob("/opt/cowrie/app/var/log/cowrie/cowrie.json.*")) + ["/opt/cowrie/app/var/log/cowrie/cowrie.json"]
+since_day = SINCE[:10]
+cfiles = [f for f in cfiles if os.path.exists(f) and (f.endswith("cowrie.json") or f[-10:] >= since_day)]
+
+logins_total = 0
+failed_total = 0
+unique_ssh_ips = set()
+noise = collections.Counter()
+cmds_by_ip = collections.defaultdict(list)
+new_files = []
+all_files = []
+elf_emus = []
+latest_ts = SINCE
+
+BOT_SESSION_RE = re.compile(
+    r"check_[0-9a-f]{32}|_filter_|/sys/class/dmi/id/sys_vendor|chattr -ia \.ssh|"
+    r"AAAAB3NzaC1yc2EAAAABJQAAAQEArDp4|dota3\.tar\.gz|locate D877F783D5D3EF8Cs|"
+    r"/ip cloud print|command -v uname >/dev/null"
+)
+
+for cf in cfiles:
+    with open(cf, "r", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            ts = e.get("timestamp", "")
+            if ts <= SINCE:
+                continue
+            if ts > latest_ts:
+                latest_ts = ts
+            ip = e.get("src_ip", "")
+            if ip in SKIP_IPS:
+                continue
+            eid = e.get("eventid", "")
+            if eid == "cowrie.login.failed":
+                failed_total += 1
+            elif eid == "cowrie.login.success":
+                logins_total += 1
+                unique_ssh_ips.add(ip)
+                u, p = e.get("username", ""), e.get("password", "")
+                if ip == "62.171.133.1":
+                    noise["62.171.133.1"] += 1
+                elif u == "contec" and p == "contec":
+                    noise["contec/contec"] += 1
+            elif eid == "cowrie.command.input":
+                unique_ssh_ips.add(ip)
+                cmd = e.get("input", "")
+                if ip == "62.171.133.1":
+                    continue
+                cmds_by_ip[ip].append((ts[:19], cmd[:200]))
+            elif eid in ("cowrie.session.file_download", "cowrie.session.file_upload"):
+                sha = e.get("shasum", "")
+                rec = {"ts": ts[:19], "ip": ip, "event": eid.rsplit(".", 1)[-1], "name": e.get("filename") or e.get("url") or "", "sha": sha[:16]}
+                all_files.append(rec)
+                if sha and sha[:16] not in KNOWN_SHAS:
+                    new_files.append(rec)
+            elif eid == "cowrie.elf.emulated":
+                elf_emus.append({
+                    "ts": ts[:19], "ip": ip, "arch": e.get("arch"), "status": e.get("status"),
+                    "rc": e.get("exit_code"), "stdout_len": e.get("stdout_len"),
+                    "connects": e.get("connects") or [],
+                })
+
+# Classify SSH command IPs: whole-session bot template vs potential interactive human
+ssh_humans = []
+ssh_bots = collections.Counter()
+for ip, clist in cmds_by_ip.items():
+    joined = "\n".join(c for _, c in clist)
+    if BOT_SESSION_RE.search(joined) or (len(clist) == 1 and re.match(r"^(/bin/\./)?uname\b|^echo OK$", clist[0][1])):
+        ssh_bots[ip] += len(clist)
+    else:
+        ssh_humans.append({"ip": ip, "count": len(clist), "first": clist[0][0], "last": clist[-1][0], "samples": [c for _, c in clist[:6]]})
+
+# AI/GPU Beacon
+blog = "/opt/cowrie/app/var/log/cowrie/ai_beacon.jsonl"
+beacon_total = 0
+beacon_by_svc = collections.Counter()
+beacon_ips = set()
+canary_hits = []
+docker_loads = []
+docker_escapes = []
+ray_jobs = []
+ws_sessions = collections.defaultdict(list)
+cred_hunts = collections.Counter()
+CRED_RE = re.compile(r"(\.gemini|\.antigravity|antigravity|gcloud|\.aws|\.ssh|\.kube|\.env|credentials|oauth|token|secret)", re.I)
+
+if os.path.exists(blog):
+    with open(blog, "r", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            ts = e.get("timestamp", "") or e.get("ts", "")
+            if ts <= SINCE:
+                continue
+            if ts > latest_ts:
+                latest_ts = ts
+            ip = e.get("src_ip", "") or e.get("ip", "")
+            if ip in SKIP_IPS:
+                continue
+            beacon_total += 1
+            beacon_ips.add(ip)
+            svc = str(e.get("service") or e.get("port") or "unknown")
+            beacon_by_svc[svc] += 1
+            ev = e.get("event", "")
+            path = str(e.get("path", ""))
+            if e.get("canary_hit") or ev == "canary_hit":
+                canary_hits.append({"ts": ts[:19], "ip": ip, "svc": svc, "path": path, "auth": e.get("auth_prefix", "")})
+            if ev == "docker_image_load":
+                docker_loads.append({"ts": ts[:19], "ip": ip, "size": e.get("size", 0), "sha": str(e.get("sha256", ""))[:16], "saved": e.get("saved_path", "")})
+            if ev == "docker_post" and (e.get("docker_binds") or "/exec" in path):
+                docker_escapes.append({"ts": ts[:19], "ip": ip, "path": path, "image": e.get("docker_image", ""), "cmd": str(e.get("docker_cmd") or "")[:140]})
+            if ev == "ray_job_submit" or (svc == "ray_8265" and e.get("method") == "POST" and "/api/jobs" in path):
+                ray_jobs.append({"ts": ts[:19], "ip": ip, "entrypoint": str(e.get("ray_entrypoint") or e.get("body_preview") or "")[:140]})
+            if ev == "websocket_frame":
+                ws_sessions[ip].append((ts[:19], path, str(e.get("frame", ""))[:180]))
+            m = CRED_RE.search(path)
+            if m:
+                cred_hunts[m.group(1).lower()] += 1
+
+print(json.dumps({
+    "latest_ts": latest_ts,
+    "health": {
+        "services": svcs,
+        "mem_total_mb": int(mem_line[0]) if len(mem_line) >= 3 else 0,
+        "mem_avail_mb": int(mem_line[2]) if len(mem_line) >= 3 else 0,
+        "disk_free": disk_line[0] if len(disk_line) >= 2 else "?",
+        "disk_pct": disk_line[1] if len(disk_line) >= 2 else "?",
+        "journal_errs": int(j_errs) if j_errs.isdigit() else 0,
+    },
+    "ssh": {
+        "logins": logins_total,
+        "failed": failed_total,
+        "unique_ips": len(unique_ssh_ips),
+        "noise": dict(noise),
+        "bot_cmd_ips": len(ssh_bots),
+        "humans": ssh_humans,
+        "new_files": new_files,
+        "total_files": len(all_files),
+        "elf_emus": elf_emus,
+    },
+    "beacon": {
+        "total": beacon_total,
+        "unique_ips": len(beacon_ips),
+        "by_svc": dict(beacon_by_svc),
+        "canary_hits": canary_hits,
+        "docker_loads": docker_loads,
+        "docker_escapes": docker_escapes[:10],
+        "ray_jobs": ray_jobs[:20],
+        "ray_jobs_total": len(ray_jobs),
+        "ws_sessions": {ip: {"count": len(v), "samples": v[:4]} for ip, v in ws_sessions.items()},
+        "cred_hunts": dict(cred_hunts.most_common(8)),
+    },
+}))
+'''
+
+
+def _parse_since(spec: str, saved_since: str | None) -> str:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if spec == "last":
+        if saved_since:
+            return saved_since
+        return (now - datetime.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S")
+    if spec == "all":
+        return "2020-01-01T00:00:00"
+    m = re.fullmatch(r"(\d+)([mhd])", spec.strip().lower())
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        delta = {"m": datetime.timedelta(minutes=n), "h": datetime.timedelta(hours=n), "d": datetime.timedelta(days=n)}[unit]
+        return (now - delta).strftime("%Y-%m-%dT%H:%M:%S")
+    return spec
+
+
+def _redact(text: str, redact_ips: set[str]) -> str:
+    for ip in redact_ips:
+        if ip and ip != "127.0.0.1":
+            text = text.replace(ip, "[REDACTED]")
+    return text
+
+
+def _query_node(
+    node: dict[str, Any],
+    ssh_key: str,
+    ssh_port: int,
+    since: str,
+    skip_ips: list[str],
+    known_shas: list[str],
+) -> tuple[str, dict[str, Any]]:
+    name = node["name"]
+    host = node["ssh_host"]
+    payload = json.dumps({"since": since, "skip_ips": skip_ips, "known_shas": known_shas})
+    remote_cmd = f"tr -d '\\r' | python3 - {json.dumps(payload)}"
+    cmd = [
+        "ssh",
+        "-i", ssh_key,
+        "-p", str(ssh_port),
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        f"root@{host}",
+        remote_cmd,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=_REMOTE_PY,
+            text=True,
+            capture_output=True,
+            timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return name, {"error": proc.stderr.strip() or f"ssh_rc={proc.returncode}"}
+        return name, json.loads(proc.stdout)
+    except Exception as exc:
+        return name, {"error": str(exc)}
+
+
+def _query_local(
+    name: str,
+    since: str,
+    skip_ips: list[str],
+    known_shas: list[str],
+) -> tuple[str, dict[str, Any]]:
+    payload = json.dumps({"since": since, "skip_ips": skip_ips, "known_shas": known_shas})
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _REMOTE_PY, payload],
+            text=True,
+            capture_output=True,
+            timeout=25,
+        )
+        if proc.returncode != 0:
+            return name, {"error": proc.stderr.strip() or f"local_rc={proc.returncode}"}
+        return name, json.loads(proc.stdout)
+    except Exception as exc:
+        return name, {"error": str(exc)}
+
+
+def _has_activity(results: dict[str, dict[str, Any]]) -> bool:
+    if _has_tier1(results):
+        return True
+    for data in results.values():
+        if "error" in data:
+            return True
+        if data["ssh"]["logins"] > 0 or data["beacon"]["total"] > 0:
+            return True
+    return False
+
+
+def _has_tier1(results: dict[str, dict[str, Any]]) -> bool:
+    for data in results.values():
+        if "error" in data:
+            return True
+        h = data["health"]
+        if any(v != "active" for v in h["services"].values()) or h["journal_errs"] > 0:
+            return True
+        s, b = data["ssh"], data["beacon"]
+        if (
+            s["humans"]
+            or s["new_files"]
+            or s["elf_emus"]
+            or b["canary_hits"]
+            or b["docker_loads"]
+            or b["docker_escapes"]
+            or b.get("ray_jobs")
+            or b["ws_sessions"]
+        ):
+            return True
+    return False
+
+
+def _format_console(results: dict[str, dict[str, Any]], since_map: dict[str, str], redact_ips: set[str]) -> str:
+    lines: list[str] = []
+    now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines.append(f"=== H100 Fleet Digest ({now_str}) ===")
+    for name, data in results.items():
+        lines.append(f"\n[{name}] (since {since_map.get(name, '?')[:19]}Z)")
+        if "error" in data:
+            lines.append(f"  ERROR: {data['error']}")
+            continue
+        h, s, b = data["health"], data["ssh"], data["beacon"]
+        bad_svcs = [k for k, v in h["services"].items() if v != "active"]
+        svc_str = "ALL 4 ACTIVE" if not bad_svcs else f"DOWN: {bad_svcs}"
+        lines.append(
+            f"  Health: {svc_str} | RAM avail {h['mem_avail_mb']}/{h['mem_total_mb']}MB | "
+            f"Disk {h['disk_free']} free ({h['disk_pct']}) | Errs(2h)={h['journal_errs']}"
+        )
+        # Tier-1 highlights
+        t1: list[str] = []
+        if b["canary_hits"]:
+            t1.append(f"CANARY HIT x{len(b['canary_hits'])}: {b['canary_hits'][:2]}")
+        if s["elf_emus"]:
+            t1.append(f"ELF EMULATED x{len(s['elf_emus'])}: {s['elf_emus'][:3]}")
+        if b["docker_loads"]:
+            t1.append(f"DOCKER IMAGE LOAD x{len(b['docker_loads'])}: {b['docker_loads'][:2]}")
+        if b["ws_sessions"]:
+            ws_desc = ", ".join(f"{ip}({v['count']} frames)" for ip, v in b["ws_sessions"].items())
+            t1.append(f"JUPYTER WS LIVE: {ws_desc}")
+        if b["docker_escapes"]:
+            ips = sorted({x["ip"] for x in b["docker_escapes"]})
+            t1.append(f"DOCKER ESCAPE/EXEC x{len(b['docker_escapes'])} from {ips}")
+        if b.get("ray_jobs"):
+            r_ips = sorted({x["ip"] for x in b["ray_jobs"]})
+            r_total = b.get("ray_jobs_total", len(b["ray_jobs"]))
+            t1.append(f"RAY JOB SUBMIT x{r_total} from {r_ips}")
+        if s["humans"]:
+            for hu in s["humans"]:
+                t1.append(f"SSH INTERACTIVE: {hu['ip']} ({hu['count']} cmds, sample={hu['samples'][:2]})")
+        if s["new_files"]:
+            t1.append(f"NEW PAYLOAD SHAs x{len(s['new_files'])}: {[(x['ip'], x['name'], x['sha']) for x in s['new_files'][:4]]}")
+
+        if t1:
+            lines.append("  [TIER-1 ALERTS]")
+            for item in t1:
+                lines.append(f"    * {item}")
+        else:
+            lines.append("  [TIER-1] None")
+
+        noise_str = ", ".join(f"{k} x{v}" for k, v in s["noise"].items()) or "none"
+        lines.append(
+            f"  SSH: logins={s['logins']} (unique_ips={s['unique_ips']}, failed={s['failed']}, "
+            f"files={s['total_files']}, bot_cmd_ips={s['bot_cmd_ips']}, noise: {noise_str})"
+        )
+        lines.append(
+            f"  Beacon: total={b['total']} (unique_ips={b['unique_ips']}, by_svc={b['by_svc']})"
+            + (f" | cred_hunts={b['cred_hunts']}" if b["cred_hunts"] else "")
+        )
+    return _redact("\n".join(lines), redact_ips)
+
+
+def _fmt_kv(d: dict[str, int], *, code: bool = False, limit: int = 8) -> str:
+    items = list(d.items())[:limit]
+    if not items:
+        return "none"
+    if code:
+        return " · ".join(f"`{k}`×{v}" for k, v in items)
+    return " · ".join(f"{k}: {v:,}" for k, v in items)
+
+
+def _post_discord(
+    webhook_url: str,
+    results: dict[str, dict[str, Any]],
+    redact_ips: set[str],
+    window_label: str = "since last check",
+) -> None:
+    has_alert = _has_tier1(results)
+    color = 0xE74C3C if has_alert else 0x2ECC71
+    fields = []
+    for name, data in results.items():
+        if "error" in data:
+            fields.append({"name": f"❌ {name}", "value": _redact(data["error"][:900], redact_ips), "inline": False})
+            continue
+        h, s, b = data["health"], data["ssh"], data["beacon"]
+        bad = [k for k, v in h["services"].items() if v != "active"]
+        health_icon = "🟢" if (not bad and h["journal_errs"] == 0) else "🔴"
+        svc_txt = "All 4 active" if not bad else f"DOWN: {', '.join(bad)}"
+        err_txt = f" · ⚠️ {h['journal_errs']} errs" if h["journal_errs"] else ""
+        parts = [
+            f"{health_icon} **Health:** {svc_txt} · RAM {h['mem_avail_mb']:,} MB free · Disk {h['disk_free']} free ({h['disk_pct']}){err_txt}",
+            f"🔐 **SSH:** {s['logins']:,} logins ({s['unique_ips']} IPs) · {s['failed']:,} failed · {s['total_files']} files · {len(s['elf_emus'])} ELF emu",
+        ]
+        if b["total"]:
+            svc_clean = {k.split("_")[0]: v for k, v in b["by_svc"].items()}
+            parts.append(f"📡 **Beacon:** {b['total']:,} reqs ({b['unique_ips']} IPs) — {_fmt_kv(svc_clean)}")
+        else:
+            parts.append("📡 **Beacon:** 0 reqs")
+
+        if b["canary_hits"]:
+            c_ips = ", ".join(f"`{x['ip']}`" for x in b["canary_hits"][:4])
+            parts.append(f"🚨 **Canary Hit ({len(b['canary_hits'])}):** {c_ips}")
+        if s["elf_emus"]:
+            e_desc = " | ".join(
+                f"`{x['ip']}` ({x['arch']}, rc={x['rc']}, {x['stdout_len']}B"
+                + (f", net={x['connects']}" if x["connects"] else "")
+                + ")"
+                for x in s["elf_emus"][:3]
+            )
+            parts.append(f"🧬 **ELF Emulated:** {e_desc}")
+        if b["docker_loads"]:
+            d_desc = " | ".join(
+                f"`{x['ip']}` · {x['size'] / 1048576:.2f} MB · `{x['sha'][:12]}`"
+                + (" ✅" if x.get("saved") else "")
+                for x in b["docker_loads"][:2]
+            )
+            parts.append(f"🐳 **Docker Image Load:** {d_desc}")
+        if b["docker_escapes"]:
+            d_ips = ", ".join(f"`{ip}`" for ip in sorted({x["ip"] for x in b["docker_escapes"]})[:5])
+            parts.append(f"🐳 **Docker Escape/Exec ({len(b['docker_escapes'])}):** {d_ips}")
+        if b.get("ray_jobs"):
+            r_ips = ", ".join(f"`{ip}`" for ip in sorted({x["ip"] for x in b["ray_jobs"]})[:5])
+            r_total = b.get("ray_jobs_total", len(b["ray_jobs"]))
+            parts.append(f"⚡ **Ray Job Submit ({r_total}):** {r_ips}")
+        if b["ws_sessions"]:
+            ws_ips = " · ".join(f"`{ip}` ({v['count']})" for ip, v in list(b["ws_sessions"].items())[:5])
+            parts.append(f"👤 **Jupyter WS Live:** {ws_ips}")
+        if s["humans"]:
+            h_desc = " | ".join(
+                f"`{hu['ip']}` ({hu['count']} cmds)" for hu in s["humans"][:4]
+            )
+            parts.append(f"👤 **SSH Novel/Interactive:** {h_desc}")
+        if s["new_files"]:
+            seen_shas = list(dict.fromkeys(x["sha"][:12] for x in s["new_files"] if x.get("sha")))
+            parts.append(f"📦 **New Payloads ({len(seen_shas)}):** " + ", ".join(f"`{x}`" for x in seen_shas[:5]))
+        if b["cred_hunts"]:
+            parts.append(f"🔑 **Cred Hunts:** {_fmt_kv(b['cred_hunts'], code=True, limit=6)}")
+
+        fields.append({"name": f"🖥️ {name}", "value": _redact("\n".join(parts)[:1024], redact_ips), "inline": False})
+
+    if len(results) == 1:
+        only_name = next(iter(results))
+        title = f"🚨 {only_name} — Tier-1 Findings" if has_alert else f"✅ {only_name} — Hourly Check"
+    else:
+        title = "🚨 H100 Fleet — Tier-1 Findings" if has_alert else "✅ H100 Fleet — Hourly Check (All Quiet)"
+
+    payload = {
+        "username": "H100 Honeypot Fleet",
+        "embeds": [
+            {
+                "title": title,
+                "color": color,
+                "fields": fields,
+                "footer": {"text": f"Window: {window_label} · Own IPs auto-redacted"},
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+        ],
+    }
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "H100FleetDigest/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        if resp.status not in (200, 204):
+            raise RuntimeError(f"Discord HTTP {resp.status}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Parallel stateful H100 honeypot fleet digest")
+    parser.add_argument("--nodes", default=str(DEFAULT_NODES_FILE))
+    parser.add_argument("--state", default=str(DEFAULT_STATE_FILE))
+    parser.add_argument("--local", action="store_true", help="Run directly on a VPS against local logs (no SSH)")
+    parser.add_argument("--name", default="", help="Sensor display name for --local mode (defaults to hostname)")
+    parser.add_argument("--skip-ips", default="127.0.0.1", help="Comma-separated IPs to skip and redact in --local mode")
+    parser.add_argument("--since", default="last", help="Watermark ('last', '1h', '24h', 'all', or ISO timestamp)")
+    parser.add_argument("--no-save", action="store_true", help="Do not advance watermark/state")
+    parser.add_argument("--discord", action="store_true", help="Post digest to Discord webhook")
+    parser.add_argument("--discord-webhook", default="", help="Override Discord webhook URL")
+    parser.add_argument("--webhook-file", default=str(DEFAULT_WEBHOOK_FILE), help="File containing Discord webhook URL")
+    parser.add_argument("--alerts-only", action="store_true", help="With --discord, only post on Tier-1/health alerts")
+    parser.add_argument("--skip-empty", action="store_true", help="With --discord, skip posting when 0 logins, 0 beacon reqs, and healthy")
+    parser.add_argument("--report", action="store_true", help="Print cumulative sanitized rollup stats from state")
+    args = parser.parse_args()
+
+    state_path = Path(args.state)
+    state: dict[str, Any] = {}
+    if state_path.exists():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+
+    if args.report:
+        print(json.dumps(state.get("cumulative", {}), indent=2))
+        return
+
+    watermarks: dict[str, str] = state.setdefault("watermarks", {})
+    known_shas: set[str] = set(state.get("known_shas", []))
+    since_map: dict[str, str] = {}
+    ordered: dict[str, dict[str, Any]] = {}
+
+    if args.local:
+        import socket
+
+        node_name = args.name.strip() or socket.gethostname()
+        skip_ips = [ip.strip() for ip in args.skip_ips.split(",") if ip.strip()]
+        if "127.0.0.1" not in skip_ips:
+            skip_ips.append("127.0.0.1")
+        redact_ips = set(skip_ips)
+        since = _parse_since(args.since, watermarks.get(node_name))
+        since_map[node_name] = since
+        _, res = _query_local(node_name, since, skip_ips, sorted(known_shas))
+        ordered[node_name] = res
+    else:
+        nodes_path = Path(args.nodes)
+        if not nodes_path.exists():
+            sys.exit(f"Missing {nodes_path}. Create it with your sensors (gitignored).")
+        cfg = json.loads(nodes_path.read_text(encoding="utf-8"))
+        ssh_key = cfg["ssh_key"]
+        ssh_port = int(cfg.get("ssh_port", 22022))
+        skip_ips = list(cfg.get("skip_ips", ["127.0.0.1"]))
+        redact_ips = set(skip_ips)
+        for n in cfg["nodes"]:
+            redact_ips.add(n["ssh_host"])
+            redact_ips.update(n.get("public_ips", []))
+            skip_ips.extend(n.get("public_ips", []))
+            skip_ips.append(n["ssh_host"])
+
+        results: dict[str, dict[str, Any]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(cfg["nodes"]))) as ex:
+            futs = []
+            for node in cfg["nodes"]:
+                since = _parse_since(args.since, watermarks.get(node["name"]))
+                since_map[node["name"]] = since
+                futs.append(ex.submit(_query_node, node, ssh_key, ssh_port, since, skip_ips, sorted(known_shas)))
+            for fut in concurrent.futures.as_completed(futs):
+                name, res = fut.result()
+                results[name] = res
+
+        # Preserve node order from config
+        ordered = {n["name"]: results[n["name"]] for n in cfg["nodes"] if n["name"] in results}
+
+    print(_format_console(ordered, since_map, redact_ips))
+
+    # Update watermark, known SHAs, and cumulative rollup
+    if not args.no_save:
+        cum = state.setdefault("cumulative", {"ssh_logins": 0, "ssh_failed": 0, "beacon_reqs": 0, "elf_emus": 0, "docker_loads": 0, "canary_hits": 0})
+        for name, data in ordered.items():
+            if "error" in data:
+                continue
+            if data.get("latest_ts"):
+                watermarks[name] = data["latest_ts"]
+            for f in data["ssh"]["new_files"]:
+                if f.get("sha"):
+                    known_shas.add(f["sha"])
+            if args.since == "last":
+                cum["ssh_logins"] += data["ssh"]["logins"]
+                cum["ssh_failed"] += data["ssh"]["failed"]
+                cum["beacon_reqs"] += data["beacon"]["total"]
+                cum["elf_emus"] += len(data["ssh"]["elf_emus"])
+                cum["docker_loads"] += len(data["beacon"]["docker_loads"])
+                cum["canary_hits"] += len(data["beacon"]["canary_hits"])
+        state["known_shas"] = sorted(known_shas)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    if args.discord:
+        webhook_path = Path(args.webhook_file)
+        webhook = (
+            args.discord_webhook
+            or os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+            or (webhook_path.read_text(encoding="utf-8").strip() if webhook_path.exists() else "")
+        )
+        if not webhook:
+            sys.exit(f"No Discord webhook configured. Save URL to {webhook_path} or set DISCORD_WEBHOOK_URL.")
+        if args.alerts_only and not _has_tier1(ordered):
+            print("\n[Discord] Skipped (--alerts-only and no Tier-1 alerts).")
+        elif args.skip_empty and not _has_activity(ordered):
+            print("\n[Discord] Skipped (--skip-empty and 0 activity, all healthy).")
+        else:
+            wlabel = "since last check" if args.since == "last" else f"last {args.since}"
+            _post_discord(webhook, ordered, redact_ips, window_label=wlabel)
+            print("\n[Discord] Digest posted.")
+
+
+if __name__ == "__main__":
+    main()

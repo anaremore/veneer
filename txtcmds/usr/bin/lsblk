@@ -1,0 +1,25 @@
+NAME        MAJ:MIN RM   SIZE RO TYPE  MOUNTPOINTS
+nvme0n1     259:0    0   1.8T  0 disk
+├─nvme0n1p1 259:1    0   512M  0 part  /boot/efi
+└─nvme0n1p2 259:2    0   1.8T  0 part
+  └─md0       9:0    0   1.8T  0 raid1 /
+nvme1n1     259:3    0   1.8T  0 disk
+├─nvme1n1p1 259:4    0   512M  0 part
+└─nvme1n1p2 259:5    0   1.8T  0 part
+  └─md0       9:0    0   1.8T  0 raid1 /
+nvme2n1     259:6    0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid
+nvme3n1     259:7    0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid
+nvme4n1     259:8    0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid
+nvme5n1     259:9    0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid
+nvme6n1     259:10   0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid
+nvme7n1     259:11   0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid
+nvme8n1     259:12   0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid
+nvme9n1     259:13   0   3.5T  0 disk
+└─md127       9:127  0    28T  0 raid0 /raid

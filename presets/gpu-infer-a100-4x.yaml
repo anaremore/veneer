@@ -1,0 +1,71 @@
+# 4x NVIDIA A100 Cluster Worker (Ray + Jupyter)
+preset: gpu-infer-a100-4x
+seed: auto
+os_profile: ubuntu-22.04
+
+identity:
+  hostname: auto
+  domain: auto
+  admin_user: auto
+  subnet_prefix: auto
+  timezone: UTC
+
+hardware:
+  platform_name: PowerEdge XE8545
+  manufacturer: Dell Inc.
+  ram_gb: 512
+  disk_gb: 1920
+  raid_tb: 8
+  cpu:
+    model: AMD EPYC 7763 64-Core Processor
+    vendor: AuthenticAMD
+    sockets: 1
+    cores_per_socket: 64
+    threads_per_core: 2
+    mhz: 2450.0
+  gpu:
+    enabled: true
+    model: NVIDIA A100-SXM4-80GB
+    short_name: A100
+    count: 4
+    memory_mib: 81920
+    driver_version: "550.54.15"
+    cuda_version: "12.4"
+    tdp_watts: 400
+
+services:
+  ssh:
+    enabled: true
+    listen_port: 2222
+    public_port: 22
+    auth_mode: random
+    auth_min_failures: 2
+    auth_max_failures: 4
+    auth_cache_size: 20
+    share_instance_scope: subnet24
+  ray:
+    enabled: true
+    port: 8265
+  jupyter:
+    enabled: true
+    port: 8888
+  vllm:
+    enabled: false
+    port: 8000
+    container_name: auto
+    primary_model: Qwen/Qwen2.5-72B-Instruct
+    secondary_model: rag-72b-v2
+    model_path: /raid/models/Qwen2.5-72B-Instruct
+  docker:
+    enabled: false
+    port: 2375
+  dcgm:
+    enabled: false
+    port: 9400
+  ollama:
+    enabled: false
+    port: 11434
+  mcp:
+    enabled: false
+    port: 8080
+  elf_emulation: true

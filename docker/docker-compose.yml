@@ -1,0 +1,69 @@
+# Veneer multi-service honeypot stack.
+# Usage:
+#   veneer init --preset dgx-h100-8x
+#   veneer build
+#   veneer verify
+#   docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.yml up -d
+
+services:
+  ssh:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    entrypoint: ["python", "-u", "/opt/veneer/scripts/run_cowrie.py"]
+    environment:
+      - VENEER_PROFILE=/opt/veneer/runtime/profile.json
+      - COWRIE_CFG=/opt/veneer/runtime/cowrie.cfg
+    volumes:
+      - ../runtime:/opt/veneer/runtime:ro
+      - ../data:/opt/veneer/data:rw
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+
+  beacon:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    entrypoint:
+      - python
+      - -u
+      - /opt/veneer/scripts/gpu_ai_beacon.py
+      - --bind=0.0.0.0
+      - --profile-file=/opt/veneer/runtime/profile.json
+      - --log=/opt/veneer/data/log/beacon.jsonl
+    environment:
+      - VENEER_PROFILE=/opt/veneer/runtime/profile.json
+    volumes:
+      - ../runtime:/opt/veneer/runtime:ro
+      - ../data:/opt/veneer/data:rw
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+    security_opt:
+      - no-new-privileges:true
+
+  elf-emu:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    entrypoint: ["python", "-u", "/opt/veneer/scripts/elf_emu_daemon.py"]
+    volumes:
+      - ../runtime:/opt/veneer/runtime:ro
+      - ../data:/opt/veneer/data:rw
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true

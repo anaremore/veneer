@@ -1,0 +1,4 @@
+# Accept any username and any password by default.
+# Once a user runs `passwd` or `chpasswd` inside their assigned per-IP instance,
+# Cowrie enforces that new password for that client IP + username.
+*:x:*

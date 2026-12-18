@@ -1,0 +1,71 @@
+# Enterprise 8x NVIDIA H100 AI Training / Inference Node
+preset: dgx-h100-8x
+seed: auto
+os_profile: ubuntu-22.04
+
+identity:
+  hostname: auto
+  domain: auto
+  admin_user: auto
+  subnet_prefix: auto
+  timezone: UTC
+
+hardware:
+  platform_name: DGX H100
+  manufacturer: NVIDIA
+  ram_gb: 2048
+  disk_gb: 3840
+  raid_tb: 30
+  cpu:
+    model: Intel(R) Xeon(R) Platinum 8480+
+    vendor: GenuineIntel
+    sockets: 2
+    cores_per_socket: 56
+    threads_per_core: 2
+    mhz: 2000.0
+  gpu:
+    enabled: true
+    model: NVIDIA H100 80GB HBM3
+    short_name: H100
+    count: 8
+    memory_mib: 81920
+    driver_version: "550.90.07"
+    cuda_version: "12.4"
+    tdp_watts: 700
+
+services:
+  ssh:
+    enabled: true
+    listen_port: 2222
+    public_port: 22
+    auth_mode: random
+    auth_min_failures: 2
+    auth_max_failures: 4
+    auth_cache_size: 20
+    share_instance_scope: subnet24
+  vllm:
+    enabled: true
+    port: 8000
+    container_name: auto
+    primary_model: meta-llama/Llama-3.1-70B-Instruct
+    secondary_model: corp-sec-70b-finetune
+    model_path: /raid/models/Llama-3.1-70B-Instruct
+  docker:
+    enabled: true
+    port: 2375
+  dcgm:
+    enabled: true
+    port: 9400
+  ray:
+    enabled: false
+    port: 8265
+  jupyter:
+    enabled: false
+    port: 8888
+  ollama:
+    enabled: false
+    port: 11434
+  mcp:
+    enabled: false
+    port: 8080
+  elf_emulation: true

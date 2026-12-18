@@ -1,0 +1,20 @@
+cluster: ai-prod-us-central
+nodes:
+  - hostname: dgx-h100-01.ai.internal
+    ip: 10.24.1.101
+    gpus: 8x NVIDIA H100 80GB HBM3
+    role: hybrid-inference-train
+  - hostname: dgx-h100-02.ai.internal
+    ip: 10.24.1.102
+    gpus: 8x NVIDIA H100 80GB HBM3
+    role: slurm-worker
+  - hostname: dgx-h100-03.ai.internal
+    ip: 10.24.1.103
+    gpus: 8x NVIDIA H100 80GB HBM3
+    role: slurm-worker
+  - hostname: dgx-h100-04.ai.internal
+    ip: 10.24.1.104
+    gpus: 8x NVIDIA H100 80GB HBM3
+    role: slurm-worker
+registry: registry.ai.internal:5000
+storage_nfs: 10.24.0.10:/lustre/ai-datasets

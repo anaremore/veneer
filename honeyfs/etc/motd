@@ -1,0 +1,14 @@
+Welcome to NVIDIA DGX OS 6.2.2 (Ubuntu 22.04.5 LTS) (GNU/Linux 5.15.0-122-generic x86_64)
+
+ * Documentation:  https://docs.nvidia.com/dgx/
+ * Management:     https://10.24.254.101/
+ * Support:        https://enterprise.nvidia.com/support
+
+  System information:
+    Platform:      NVIDIA DGX H100 (8x NVIDIA H100 80GB HBM3 SXM5)
+    Memory usage:  20% of 2.00 TiB
+    NVMe /raid:    44% of 28.0 TiB
+
+ * Notice: GPUs 0-3 reserved for vLLM production serving (Llama-3.1-70B).
+   GPUs 4-7 available for interactive training & FSDP benchmarks.
+

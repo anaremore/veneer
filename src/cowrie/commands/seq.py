@@ -1,0 +1,169 @@
+# SPDX-FileCopyrightText: 2026 Cowrie H100 Classroom Honeypot
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""
+GNU coreutils 8.32 seq command.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, Any
+
+from cowrie.shell.command import HoneyPotCommand
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+commands: dict[str, Callable[..., Any]] = {}
+
+_MAX_ITEMS = 100_000
+
+
+def _looks_like_number(s: str) -> bool:
+    try:
+        Decimal(s)
+        return True
+    except InvalidOperation:
+        return False
+
+
+class Command_seq(HoneyPotCommand):
+    """Print a sequence of numbers."""
+
+    def call(self) -> None:
+        separator = "\n"
+        equal_width = False
+        fmt: str | None = None
+        operands: list[str] = []
+
+        args = list(self.args)
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--":
+                operands.extend(args[i + 1 :])
+                break
+            if arg == "--help":
+                self.write(
+                    "Usage: seq [OPTION]... LAST\n"
+                    "  or:  seq [OPTION]... FIRST LAST\n"
+                    "  or:  seq [OPTION]... FIRST INCREMENT LAST\n"
+                )
+                return
+            if arg in ("-w", "--equal-width"):
+                equal_width = True
+                i += 1
+                continue
+            if arg == "-s":
+                if i + 1 >= len(args):
+                    self.errorWrite("seq: option requires an argument -- 's'\n")
+                    self.exit_code = 1
+                    return
+                separator = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("-s"):
+                separator = arg[2:]
+                i += 1
+                continue
+            if arg.startswith("--separator="):
+                separator = arg[len("--separator=") :]
+                i += 1
+                continue
+            if arg == "-f":
+                if i + 1 >= len(args):
+                    self.errorWrite("seq: option requires an argument -- 'f'\n")
+                    self.exit_code = 1
+                    return
+                fmt = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("-f"):
+                fmt = arg[2:]
+                i += 1
+                continue
+            if arg.startswith("--format="):
+                fmt = arg[len("--format=") :]
+                i += 1
+                continue
+            if arg.startswith("-") and len(arg) > 1 and not _looks_like_number(arg):
+                self.errorWrite(f"seq: invalid option -- '{arg[1:]}'\n")
+                self.errorWrite("Try 'seq --help' for more information.\n")
+                self.exit_code = 1
+                return
+            operands.append(arg)
+            i += 1
+
+        if not operands:
+            self.errorWrite("seq: missing operand\n")
+            self.errorWrite("Try 'seq --help' for more information.\n")
+            self.exit_code = 1
+            return
+        if len(operands) > 3:
+            self.errorWrite(f"seq: extra operand '{operands[3]}'\n")
+            self.exit_code = 1
+            return
+
+        vals: list[Decimal] = []
+        for op in operands:
+            try:
+                vals.append(Decimal(op))
+            except InvalidOperation:
+                self.errorWrite(f"seq: invalid floating point argument: '{op}'\n")
+                self.exit_code = 1
+                return
+
+        if len(vals) == 1:
+            first, step, last = Decimal(1), Decimal(1), vals[0]
+        elif len(vals) == 2:
+            first, step, last = vals[0], Decimal(1), vals[1]
+        else:
+            first, step, last = vals[0], vals[1], vals[2]
+
+        if step == 0:
+            self.errorWrite(f"seq: invalid Zero increment value: '{operands[1]}'\n")
+            self.exit_code = 1
+            return
+
+        # Determine decimal precision
+        prec = max(
+            -v.as_tuple().exponent if isinstance(v.as_tuple().exponent, int) and v.as_tuple().exponent < 0 else 0
+            for v in (first, step, last)
+        )
+        width = 0
+        if equal_width:
+            width = max(len(f"{first:.{prec}f}"), len(f"{last:.{prec}f}"))
+
+        out: list[str] = []
+        cur = first
+        count = 0
+        while (step > 0 and cur <= last) or (step < 0 and cur >= last):
+            if count >= _MAX_ITEMS:
+                break
+            if fmt is not None:
+                try:
+                    out.append(fmt % float(cur))
+                except (TypeError, ValueError):
+                    self.errorWrite(f"seq: invalid format string: '{fmt}'\n")
+                    self.exit_code = 1
+                    return
+            elif equal_width:
+                s = f"{cur:.{prec}f}"
+                if s.startswith("-"):
+                    out.append("-" + s[1:].zfill(width - 1))
+                else:
+                    out.append(s.zfill(width))
+            else:
+                out.append(f"{cur:.{prec}f}" if prec > 0 else str(int(cur)))
+            cur += step
+            count += 1
+
+        if out:
+            self.write(separator.join(out) + "\n")
+
+
+commands["seq"] = Command_seq
+commands["/usr/bin/seq"] = Command_seq
+commands["/bin/seq"] = Command_seq

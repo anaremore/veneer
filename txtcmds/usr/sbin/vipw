@@ -1,0 +1,4 @@
+Error opening terminal: unknown.
+vipw: sensible-editor returned with status 1
+vipw: sensible-editor: Operation not permitted
+vipw: /etc/passwd is unchanged

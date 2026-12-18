@@ -1,0 +1,53 @@
+from __future__ import annotations
+
+from twisted.conch.interfaces import IConchUser
+from twisted.conch.telnet import ITelnetProtocol
+from twisted.cred.portal import IRealm
+from zope.interface import implementer
+
+from cowrie.core.auth import client_instance_key
+from cowrie.core.config import CowrieConfig
+from cowrie.shell import avatar as shellavatar
+from cowrie.shell import server as shellserver
+from cowrie.shell import telnet
+
+
+_ACTIVE_REALM: HoneyPotRealm | None = None
+
+
+def get_server_for_ip(ip: str) -> shellserver.CowrieServer | None:
+    if not ip or _ACTIVE_REALM is None:
+        return None
+    return _ACTIVE_REALM._servers_by_ip.get(client_instance_key(ip))
+
+
+@implementer(IRealm)
+class HoneyPotRealm:
+    def __init__(self) -> None:
+        global _ACTIVE_REALM
+        self._servers_by_ip: dict[str, shellserver.CowrieServer] = {}
+        _ACTIVE_REALM = self
+
+    def _server_for_client(self, mind: object) -> shellserver.CowrieServer:
+        share_by_ip = CowrieConfig.getboolean(
+            "honeypot", "share_instance_by_ip", fallback=False
+        )
+        if share_by_ip and isinstance(mind, str) and mind:
+            key = client_instance_key(mind)
+            serv = self._servers_by_ip.get(key)
+            if serv is None:
+                serv = shellserver.CowrieServer(self)
+                self._servers_by_ip[key] = serv
+            return serv
+        return shellserver.CowrieServer(self)
+
+    def requestAvatar(self, avatarId, _mind, *interfaces):
+        if IConchUser in interfaces:
+            serv = self._server_for_client(_mind)
+            conch_user = shellavatar.CowrieUser(avatarId, serv)
+            return interfaces[0], conch_user, conch_user.logout
+        if ITelnetProtocol in interfaces:
+            serv = self._server_for_client(_mind)
+            telnet_user = telnet.HoneyPotTelnetSession(avatarId, serv)
+            return interfaces[0], telnet_user, telnet_user.logout
+        raise NotImplementedError

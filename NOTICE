@@ -1,0 +1,10 @@
+Veneer
+Copyright (c) 2026 Veneer Contributors
+
+This project includes a heavily customized SSH/SFTP shell emulation engine
+derived from Cowrie (https://github.com/cowrie/cowrie), licensed under the
+BSD 3-Clause License:
+  Copyright (c) 2009-2024 Upi Tamminen <desaster@gmail.com>
+  Copyright (c) 2017-2026 Michel Oosterhof <michel@oosterhof.net>
+
+See LICENSE for the full BSD 3-Clause license text.

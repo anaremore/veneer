@@ -1,0 +1,696 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Tests for Unicorn static ELF emulation, CPUID spoofing, syscall logging,
+and foreign-arch Exec format error handling."""
+
+from __future__ import annotations
+
+import os
+import stat
+import struct
+import unittest
+
+from cowrie.shell import elfemu
+from cowrie.shell import fs as fsmod
+from cowrie.shell.protocol import HoneyPotInteractiveProtocol
+from cowrie.test.fake_server import FakeAvatar, FakeServer
+from cowrie.test.fake_transport import FakeTransport
+
+os.environ["COWRIE_HONEYPOT_DATA_PATH"] = "data"
+os.environ["COWRIE_SHELL_FILESYSTEM"] = "src/cowrie/data/fs.pickle"
+
+
+def _make_elf64(code: bytes, data: bytes = b"", base: int = 0x400000) -> bytes:
+    """Build a minimal valid static x86_64 ELF executable."""
+    ehdr_sz = 64
+    phdr_sz = 56
+    code_off = ehdr_sz + phdr_sz
+    entry = base + code_off
+    payload = code + data
+    total = code_off + len(payload)
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        2,  # ET_EXEC
+        62,  # EM_X86_64
+        1,
+        entry,
+        ehdr_sz,
+        0,
+        0,
+        ehdr_sz,
+        phdr_sz,
+        1,
+        0,
+        0,
+        0,
+    )
+    phdr = struct.pack(
+        "<IIQQQQQQ",
+        1,  # PT_LOAD
+        7,  # PF_R|PF_W|PF_X
+        0,
+        base,
+        base,
+        total,
+        total,
+        0x1000,
+    )
+    return ehdr + phdr + payload
+
+
+def _make_elf32(code: bytes, data: bytes = b"", base: int = 0x08048000, machine: int = 3) -> bytes:
+    """Build a minimal valid static 32-bit ELF executable."""
+    ehdr_sz = 52
+    phdr_sz = 32
+    code_off = ehdr_sz + phdr_sz
+    entry = base + code_off
+    payload = code + data
+    total = code_off + len(payload)
+    ehdr = struct.pack(
+        "<16sHHIIIIIHHHHHH",
+        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+        2,  # ET_EXEC
+        machine,
+        1,
+        entry,
+        ehdr_sz,
+        0,
+        0,
+        ehdr_sz,
+        phdr_sz,
+        1,
+        0,
+        0,
+        0,
+    )
+    phdr = struct.pack(
+        "<IIIIIIII",
+        1,  # PT_LOAD
+        0,
+        base,
+        base,
+        total,
+        total,
+        7,
+        0x1000,
+    )
+    return ehdr + phdr + payload
+
+
+class ElfEmuTests(unittest.TestCase):
+    def test_static_x86_64_hello_world(self) -> None:
+        msg = b"Hello, world!\n"
+        base = 0x400000
+        # mov eax,1; mov edi,1; lea rsi,[rip+msg]; mov edx,len; syscall; mov eax,60; mov edi,0; syscall
+        # Place msg right after the 31-byte code block
+        code = (
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (write)
+            b"\xbf\x01\x00\x00\x00"  # mov edi, 1 (stdout)
+            b"\x48\x8d\x35\x13\x00\x00\x00"  # lea rsi, [rip + 19]
+            + struct.pack("<BI", 0xBA, len(msg))  # mov edx, len
+            + b"\x0f\x05"  # syscall
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\xbf\x00\x00\x00\x00"  # mov edi, 0
+            b"\x0f\x05"  # syscall
+        )
+        elf = _make_elf64(code, msg, base=base)
+        res = elfemu.emulate_elf(elf)
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.stdout, msg)
+
+    def test_static_x86_32_hello_world(self) -> None:
+        msg = b"Hello, world!\n"
+        base = 0x08048000
+        code_len = 31
+        msg_addr = base + 52 + 32 + code_len
+        code = (
+            b"\xb8\x04\x00\x00\x00"  # mov eax, 4 (write)
+            b"\xbb\x01\x00\x00\x00"  # mov ebx, 1
+            + struct.pack("<BI", 0xB9, msg_addr)  # mov ecx, msg_addr
+            + struct.pack("<BI", 0xBA, len(msg))  # mov edx, len
+            + b"\xcd\x80"  # int 0x80
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (exit)
+            b"\x31\xdb"  # xor ebx, ebx
+            b"\xcd\x80"  # int 0x80
+        )
+        assert len(code) == code_len
+        elf = _make_elf32(code, msg, base=base)
+        res = elfemu.emulate_elf(elf)
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.stdout, msg)
+
+    def test_cpuid_spoofs_genuine_intel(self) -> None:
+        # xor eax,eax; cpuid; sub rsp,16; mov [rsp],ebx; mov [rsp+4],edx; mov [rsp+8],ecx;
+        # write(1, rsp, 12); exit(0)
+        code = (
+            b"\x31\xc0"  # xor eax, eax
+            b"\x0f\xa2"  # cpuid
+            b"\x48\x83\xec\x10"  # sub rsp, 16
+            b"\x89\x1c\x24"  # mov [rsp], ebx
+            b"\x89\x54\x24\x04"  # mov [rsp+4], edx
+            b"\x89\x4c\x24\x08"  # mov [rsp+8], ecx
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (write)
+            b"\xbf\x01\x00\x00\x00"  # mov edi, 1
+            b"\x48\x89\xe6"  # mov rsi, rsp
+            b"\xba\x0c\x00\x00\x00"  # mov edx, 12
+            b"\x0f\x05"  # syscall
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x31\xff"  # xor edi, edi
+            b"\x0f\x05"  # syscall
+        )
+        res = elfemu.emulate_elf(_make_elf64(code))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.stdout, b"GenuineIntel")
+
+    def test_connect_is_logged_and_blocked(self) -> None:
+        # sockaddr_in for 1.2.3.4:4444 (0x115c)
+        sa = struct.pack("<HH4s8s", 2, 0x5C11, bytes([1, 2, 3, 4]), b"\x00" * 8)
+        base = 0x400000
+        code_len = 50
+        sa_addr = base + 64 + 56 + code_len
+        code = (
+            b"\xb8\x29\x00\x00\x00"  # mov eax, 41 (socket)
+            b"\xbf\x02\x00\x00\x00"  # mov edi, 2 (AF_INET)
+            b"\xbe\x01\x00\x00\x00"  # mov esi, 1 (SOCK_STREAM)
+            b"\x31\xd2"  # xor edx, edx
+            b"\x0f\x05"  # syscall
+            b"\x48\x89\xc7"  # mov rdi, rax (fd)
+            b"\xb8\x2a\x00\x00\x00"  # mov eax, 42 (connect)
+            + struct.pack("<BQ", 0xBE, sa_addr)[:5]  # mov esi, sa_addr
+            + b"\xba\x10\x00\x00\x00"  # mov edx, 16
+            b"\x0f\x05"  # syscall
+            b"\xf7\xd8"  # neg eax (-> ENETUNREACH = 101)
+            b"\x89\xc7"  # mov edi, eax
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x0f\x05"  # syscall
+        )
+        assert len(code) == code_len
+        res = elfemu.emulate_elf(_make_elf64(code, sa, base=base))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.connects, ["1.2.3.4:4444"])
+        self.assertEqual(res.exit_code, 101)  # ENETUNREACH
+
+    def test_infinite_loop_hits_limit(self) -> None:
+        res = elfemu.emulate_elf(_make_elf64(b"\xeb\xfe"), max_insns=1000)
+        self.assertEqual(res.status, "timeout")
+
+    def test_foreign_arm_elf_gets_exec_format_error(self) -> None:
+        arm_elf = _make_elf32(b"\x00\x00\x00\x00", machine=40)  # EM_ARM
+        self.assertEqual(elfemu.classify_elf(arm_elf).action, "exec_format_error")
+
+        proto = HoneyPotInteractiveProtocol(FakeAvatar(FakeServer()))
+        tr = FakeTransport("", "31337")
+        proto.makeConnection(tr)
+        proto.fs._ensure_private_fs()
+        proto.fs.mkfile("/tmp/arm_probe", 0, 0, len(arm_elf), stat.S_IFREG | 0o755)
+        node = proto.fs.getfile("/tmp/arm_probe")
+        assert node is not None
+        node[fsmod.A_CONTENTS] = arm_elf
+        tr.clear()
+        proto.lineReceived(b"/tmp/arm_probe; echo RC=$?\n")
+        out = tr.value()
+        proto.connectionLost()
+        self.assertIn(b"Exec format error", out)
+        self.assertIn(b"RC=126", out)
+
+    def test_exec_protocol_runs_uploaded_hello_world(self) -> None:
+        """Regression test: HoneyPotExecProtocol has no .cwd; Command_scriptcmd
+        must pass self.cwd to elfemu.emulate_via_socket."""
+        from unittest.mock import patch
+        from cowrie.shell.protocol import HoneyPotExecProtocol
+
+        msg = b"Hello, world!\n"
+        code = (
+            b"\xb8\x01\x00\x00\x00"
+            b"\xbf\x01\x00\x00\x00"
+            b"\x48\x8d\x35\x13\x00\x00\x00"
+            + struct.pack("<BI", 0xBA, len(msg))
+            + b"\x0f\x05"
+            b"\xb8\x3c\x00\x00\x00"
+            b"\xbf\x00\x00\x00\x00"
+            b"\x0f\x05"
+        )
+        elf = _make_elf64(code, msg)
+
+        def fake_via_socket(raw: bytes, **kw: object) -> elfemu.EmuResult:
+            return elfemu.emulate_elf(
+                raw,
+                argv=list(kw["argv"]),  # type: ignore[arg-type]
+                hostname=str(kw["hostname"]),
+                cwd=str(kw["cwd"]),
+            )
+
+        avatar = FakeAvatar(FakeServer())
+        proto = HoneyPotExecProtocol(avatar, b"LC_ALL=C /tmp/probe")
+        proto.fs._ensure_private_fs()
+        proto.fs.mkfile("/tmp/probe", 0, 0, len(elf), stat.S_IFREG | 0o755)
+        node = proto.fs.getfile("/tmp/probe")
+        assert node is not None
+        node[fsmod.A_CONTENTS] = elf
+        tr = FakeTransport("", "31337")
+        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket):
+            proto.makeConnection(tr)
+        out = tr.value()
+        proto.connectionLost()
+        self.assertEqual(out, msg)
+
+    def test_x86_64_fork_returns_child_pid(self) -> None:
+        base = 0x400000
+        code_len = 55
+        data_addr = base + 64 + 56 + code_len
+        parent_addr = data_addr
+        fail_addr = data_addr + 7
+        code = (
+            b"\xb8\x39\x00\x00\x00"  # mov eax, 57 (fork)
+            b"\x0f\x05"  # syscall
+            b"\x48\x85\xc0"  # test rax, rax
+            b"\x7e\x0c"  # jle +12 (fail)
+            + struct.pack("<BI", 0xBE, parent_addr)  # mov esi, parent_addr
+            + b"\xba\x07\x00\x00\x00"  # mov edx, 7
+            b"\xeb\x0a"  # jmp +10
+            + struct.pack("<BI", 0xBE, fail_addr)  # mov esi, fail_addr
+            + b"\xba\x05\x00\x00\x00"  # mov edx, 5
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (write)
+            b"\xbf\x01\x00\x00\x00"  # mov edi, 1
+            b"\x0f\x05"  # syscall
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x31\xff"  # xor edi, edi
+            b"\x0f\x05"  # syscall
+        )
+        assert len(code) == code_len
+        res = elfemu.emulate_elf(_make_elf64(code, b"parent\nfail\n", base=base))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.stdout, b"parent\n")
+        self.assertEqual(res.forks, 1)
+
+    def test_x86_32_fork_returns_child_pid(self) -> None:
+        base = 0x08048000
+        code_len = 54
+        data_addr = base + 52 + 32 + code_len
+        parent_addr = data_addr
+        fail_addr = data_addr + 7
+        code = (
+            b"\xb8\x02\x00\x00\x00"  # mov eax, 2 (fork)
+            b"\xcd\x80"  # int 0x80
+            b"\x85\xc0"  # test eax, eax
+            b"\x7e\x0c"  # jle +12 (fail)
+            + struct.pack("<BI", 0xB9, parent_addr)  # mov ecx, parent_addr
+            + b"\xba\x07\x00\x00\x00"  # mov edx, 7
+            b"\xeb\x0a"  # jmp +10
+            + struct.pack("<BI", 0xB9, fail_addr)  # mov ecx, fail_addr
+            + b"\xba\x05\x00\x00\x00"  # mov edx, 5
+            b"\xb8\x04\x00\x00\x00"  # mov eax, 4 (write)
+            b"\xbb\x01\x00\x00\x00"  # mov ebx, 1
+            b"\xcd\x80"  # int 0x80
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (exit)
+            b"\x31\xdb"  # xor ebx, ebx
+            b"\xcd\x80"  # int 0x80
+        )
+        assert len(code) == code_len
+        res = elfemu.emulate_elf(_make_elf32(code, b"parent\nfail\n", base=base))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.stdout, b"parent\n")
+        self.assertEqual(res.forks, 1)
+
+    def test_x86_64_wait4_reaps_child_then_echild(self) -> None:
+        code = (
+            b"\xb8\x39\x00\x00\x00"  # mov eax, 57 (fork)
+            b"\x0f\x05"  # syscall
+            b"\x48\x83\xec\x10"  # sub rsp, 16
+            b"\xc7\x04\x24\x78\x56\x34\x12"  # mov dword [rsp], 0x12345678
+            b"\xb8\x3d\x00\x00\x00"  # mov eax, 61 (wait4)
+            b"\x48\xc7\xc7\xff\xff\xff\xff"  # mov rdi, -1
+            b"\x48\x89\xe6"  # mov rsi, rsp
+            b"\x31\xd2"  # xor edx, edx
+            b"\x4d\x31\xd2"  # xor r10, r10
+            b"\x0f\x05"  # syscall
+            b"\x89\x44\x24\x04"  # mov [rsp+4], eax
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (write)
+            b"\xbf\x01\x00\x00\x00"  # mov edi, 1
+            b"\x48\x89\xe6"  # mov rsi, rsp
+            b"\xba\x08\x00\x00\x00"  # mov edx, 8
+            b"\x0f\x05"  # syscall
+            b"\xb8\x3d\x00\x00\x00"  # mov eax, 61 (wait4 again -> -ECHILD)
+            b"\x48\xc7\xc7\xff\xff\xff\xff"  # mov rdi, -1
+            b"\x31\xf6"  # xor esi, esi
+            b"\x31\xd2"  # xor edx, edx
+            b"\x4d\x31\xd2"  # xor r10, r10
+            b"\x0f\x05"  # syscall
+            b"\xf7\xd8"  # neg eax (-> ECHILD = 10)
+            b"\x89\xc7"  # mov edi, eax
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x0f\x05"  # syscall
+        )
+        res = elfemu.emulate_elf(_make_elf64(code), pid=5000)
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 10)  # ECHILD
+        status_val, reaped_pid = struct.unpack("<ii", res.stdout)
+        self.assertEqual(status_val, 0)
+        self.assertEqual(reaped_pid, 5001)
+
+    def test_x86_64_clone_thread_returns_enosys(self) -> None:
+        code = (
+            b"\xb8\x38\x00\x00\x00"  # mov eax, 56 (clone)
+            b"\xbf\x00\x00\x01\x00"  # mov edi, 0x10000 (CLONE_THREAD)
+            b"\x31\xf6"  # xor esi, esi
+            b"\x31\xd2"  # xor edx, edx
+            b"\x0f\x05"  # syscall
+            b"\xf7\xd8"  # neg eax (-> ENOSYS = 38)
+            b"\x89\xc7"  # mov edi, eax
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x0f\x05"  # syscall
+        )
+        res = elfemu.emulate_elf(_make_elf64(code))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 38)  # ENOSYS
+        self.assertEqual(res.forks, 0)
+
+    def test_x86_64_getdents64_lists_proc(self) -> None:
+        base = 0x400000
+        code_len = 69
+        path_addr = base + 64 + 56 + code_len
+        code = (
+            b"\xb8\x02\x00\x00\x00"  # mov eax, 2 (open)
+            + struct.pack("<BI", 0xBF, path_addr)  # mov edi, path_addr
+            + b"\x31\xf6"  # xor esi, esi
+            b"\x0f\x05"  # syscall
+            b"\x49\x89\xc4"  # mov r12, rax
+            b"\x48\x81\xec\x00\x10\x00\x00"  # sub rsp, 4096
+            b"\xb8\xd9\x00\x00\x00"  # mov eax, 217 (getdents64)
+            b"\x4c\x89\xe7"  # mov rdi, r12
+            b"\x48\x89\xe6"  # mov rsi, rsp
+            b"\xba\x00\x10\x00\x00"  # mov edx, 4096
+            b"\x0f\x05"  # syscall
+            b"\x48\x89\xc2"  # mov rdx, rax
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (write)
+            b"\xbf\x01\x00\x00\x00"  # mov edi, 1
+            b"\x48\x89\xe6"  # mov rsi, rsp
+            b"\x0f\x05"  # syscall
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x31\xff"  # xor edi, edi
+            b"\x0f\x05"  # syscall
+        )
+        assert len(code) == code_len
+        procs = [
+            {"pid": 1, "ppid": 0, "uid": 0, "comm": "systemd", "args": "/sbin/init", "state": "S"},
+            {"pid": 999, "ppid": 1, "uid": 0, "comm": "sshd", "args": "/usr/sbin/sshd -D", "state": "S"},
+        ]
+        res = elfemu.emulate_elf(_make_elf64(code, b"/proc\x00", base=base), pid=4217, procs=procs)
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 0)
+
+        entries: dict[str, int] = {}
+        off = 0
+        raw = res.stdout
+        while off < len(raw):
+            _ino, _doff, reclen, dtype = struct.unpack_from("<QqHB", raw, off)
+            self.assertGreater(reclen, 19)
+            self.assertEqual(reclen % 8, 0)
+            name_slice = raw[off + 19 : off + reclen]
+            name = name_slice.split(b"\x00", 1)[0].decode("ascii")
+            entries[name] = dtype
+            off += reclen
+        self.assertEqual(entries.get("."), 4)  # DT_DIR
+        self.assertEqual(entries.get(".."), 4)
+        self.assertEqual(entries.get("1"), 4)
+        self.assertEqual(entries.get("999"), 4)
+        self.assertEqual(entries.get("4217"), 4)
+        self.assertEqual(entries.get("self"), 10)  # DT_LNK
+        self.assertEqual(entries.get("cpuinfo"), 8)  # DT_REG
+
+    def test_x86_64_legacy_getdents_lists_proc(self) -> None:
+        base = 0x400000
+        code_len = 69
+        path_addr = base + 64 + 56 + code_len
+        code = (
+            b"\xb8\x02\x00\x00\x00"  # mov eax, 2 (open)
+            + struct.pack("<BI", 0xBF, path_addr)
+            + b"\x31\xf6"
+            b"\x0f\x05"
+            b"\x49\x89\xc4"
+            b"\x48\x81\xec\x00\x10\x00\x00"
+            b"\xb8\x4e\x00\x00\x00"  # mov eax, 78 (getdents)
+            b"\x4c\x89\xe7"
+            b"\x48\x89\xe6"
+            b"\xba\x00\x10\x00\x00"
+            b"\x0f\x05"
+            b"\x48\x89\xc2"
+            b"\xb8\x01\x00\x00\x00"
+            b"\xbf\x01\x00\x00\x00"
+            b"\x48\x89\xe6"
+            b"\x0f\x05"
+            b"\xb8\x3c\x00\x00\x00"
+            b"\x31\xff"
+            b"\x0f\x05"
+        )
+        assert len(code) == code_len
+        procs = [{"pid": 777, "ppid": 1, "uid": 0, "comm": "worker", "args": "/usr/bin/worker", "state": "S"}]
+        res = elfemu.emulate_elf(_make_elf64(code, b"/proc\x00", base=base), pid=4217, procs=procs)
+        self.assertEqual(res.status, "ok", res.error)
+        entries: dict[str, int] = {}
+        off = 0
+        raw = res.stdout
+        while off < len(raw):
+            _ino, _doff, reclen = struct.unpack_from("<QQH", raw, off)
+            self.assertGreater(reclen, 18)
+            self.assertEqual(reclen % 8, 0)
+            dtype = raw[off + reclen - 1]
+            name = raw[off + 18 : off + reclen - 1].split(b"\x00", 1)[0].decode("ascii")
+            entries[name] = dtype
+            off += reclen
+        self.assertEqual(entries.get("777"), 4)
+        self.assertEqual(entries.get("self"), 10)
+
+    def test_x86_64_open_read_proc_pid_stat(self) -> None:
+        base = 0x400000
+        code_len = 63
+        path_addr = base + 64 + 56 + code_len
+        code = (
+            b"\xb8\x02\x00\x00\x00"  # mov eax, 2 (open)
+            + struct.pack("<BI", 0xBF, path_addr)
+            + b"\x31\xf6"  # xor esi, esi
+            b"\x0f\x05"  # syscall
+            b"\x48\x89\xc7"  # mov rdi, rax
+            b"\x48\x81\xec\x00\x04\x00\x00"  # sub rsp, 1024
+            b"\x31\xc0"  # xor eax, eax (read)
+            b"\x48\x89\xe6"  # mov rsi, rsp
+            b"\xba\x00\x04\x00\x00"  # mov edx, 1024
+            b"\x0f\x05"  # syscall
+            b"\x48\x89\xc2"  # mov rdx, rax
+            b"\xb8\x01\x00\x00\x00"  # mov eax, 1 (write)
+            b"\xbf\x01\x00\x00\x00"  # mov edi, 1
+            b"\x48\x89\xe6"  # mov rsi, rsp
+            b"\x0f\x05"  # syscall
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x31\xff"  # xor edi, edi
+            b"\x0f\x05"  # syscall
+        )
+        assert len(code) == code_len
+        procs = [{"pid": 1234, "ppid": 1, "uid": 0, "comm": "miner", "args": "/tmp/miner", "state": "R"}]
+        res = elfemu.emulate_elf(_make_elf64(code, b"/proc/1234/stat\x00", base=base), procs=procs)
+        self.assertEqual(res.status, "ok", res.error)
+        parts = res.stdout.decode("ascii").strip().split()
+        self.assertEqual(len(parts), 52)
+        self.assertEqual(parts[0], "1234")
+        self.assertEqual(parts[1], "(miner)")
+        self.assertEqual(parts[2], "R")
+        self.assertEqual(parts[3], "1")
+
+    def test_x86_64_kill_esrch_recorded_and_self_kill(self) -> None:
+        def _kill_elf(target_pid: int, sig: int) -> bytes:
+            code = (
+                b"\xb8\x3e\x00\x00\x00"  # mov eax, 62 (kill)
+                + struct.pack("<BI", 0xBF, target_pid & 0xFFFFFFFF)
+                + struct.pack("<BI", 0xBE, sig & 0xFFFFFFFF)
+                + b"\x0f\x05"  # syscall
+                b"\xf7\xd8"  # neg eax
+                b"\x89\xc7"  # mov edi, eax
+                b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+                b"\x0f\x05"  # syscall
+            )
+            return _make_elf64(code)
+
+        procs = [{"pid": 888, "ppid": 1, "uid": 0, "comm": "sshd", "args": "/usr/sbin/sshd", "state": "S"}]
+
+        # Unknown PID -> ESRCH (3)
+        res_esrch = elfemu.emulate_elf(_kill_elf(99999, 9), pid=4217, procs=procs)
+        self.assertEqual(res_esrch.status, "ok", res_esrch.error)
+        self.assertEqual(res_esrch.exit_code, 3)
+        self.assertEqual(res_esrch.kills, [])
+
+        # Known PID -> returns 0 and recorded in kills
+        res_ok = elfemu.emulate_elf(_kill_elf(888, 9), pid=4217, procs=procs)
+        self.assertEqual(res_ok.status, "ok", res_ok.error)
+        self.assertEqual(res_ok.exit_code, 0)
+        self.assertEqual(res_ok.kills, [(888, 9)])
+
+        # Self-kill -> ends emulation with exit code 128 + sig
+        res_self = elfemu.emulate_elf(_kill_elf(4217, 9), pid=4217, procs=procs)
+        self.assertEqual(res_self.status, "ok", res_self.error)
+        self.assertEqual(res_self.exit_code, 137)
+
+    def test_protocol_recorded_kill_removes_pid_from_process_table(self) -> None:
+        from unittest.mock import patch
+        from cowrie.commands import ps as psmod
+        from cowrie.shell.protocol import HoneyPotExecProtocol
+
+        server = FakeServer()
+        server.process = [
+            {
+                "USER": "root",
+                "PID": "1",
+                "CPU": "0.0",
+                "MEM": "0.1",
+                "VSZ": "10000",
+                "RSS": "2000",
+                "TTY": "?",
+                "STAT": "Ss",
+                "START": "Nov02",
+                "TIME": "0:01",
+                "COMMAND": "/sbin/init",
+            },
+            {
+                "USER": "root",
+                "PID": "7777",
+                "CPU": "0.0",
+                "MEM": "0.1",
+                "VSZ": "10000",
+                "RSS": "2000",
+                "TTY": "?",
+                "STAT": "S",
+                "START": "Nov02",
+                "TIME": "0:01",
+                "COMMAND": "/usr/bin/target-daemon",
+            },
+        ]
+        # ELF that calls kill(7777, 9) and exits 0
+        code = (
+            b"\xb8\x3e\x00\x00\x00"  # mov eax, 62 (kill)
+            + struct.pack("<BI", 0xBF, 7777)
+            + b"\xbe\x09\x00\x00\x00"  # mov esi, 9
+            b"\x0f\x05"  # syscall
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x31\xff"  # xor edi, edi
+            b"\x0f\x05"  # syscall
+        )
+        elf = _make_elf64(code)
+
+        def fake_via_socket(raw: bytes, **kw: object) -> elfemu.EmuResult:
+            return elfemu.emulate_elf(
+                raw,
+                argv=list(kw["argv"]),  # type: ignore[arg-type]
+                hostname=str(kw["hostname"]),
+                cwd=str(kw["cwd"]),
+                uid=int(kw["uid"]),  # type: ignore[arg-type]
+                gid=int(kw["gid"]),  # type: ignore[arg-type]
+                pid=int(kw["pid"]),  # type: ignore[arg-type]
+                procs=kw.get("procs"),  # type: ignore[arg-type]
+            )
+
+        # The target is listed before the kill, so the check below means something.
+        proto0 = HoneyPotInteractiveProtocol(FakeAvatar(server))
+        tr0 = FakeTransport("", "31337")
+        proto0.makeConnection(tr0)
+        tr0.clear()
+        proto0.lineReceived(b"ps -ef\n")
+        before = tr0.value()
+        proto0.connectionLost()
+        self.assertIn(b"target-daemon", before)
+
+        avatar = FakeAvatar(server)
+        proto = HoneyPotExecProtocol(avatar, b"/tmp/killer")
+        proto.fs._ensure_private_fs()
+        proto.fs.mkfile("/tmp/killer", 0, 0, len(elf), stat.S_IFREG | 0o755)
+        node = proto.fs.getfile("/tmp/killer")
+        assert node is not None
+        node[fsmod.A_CONTENTS] = elf
+        tr = FakeTransport("", "31337")
+        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket):
+            proto.makeConnection(tr)
+        proto.connectionLost()
+
+        # Verify 7777 is now absent from process_table in a subsequent session
+        proto2 = HoneyPotInteractiveProtocol(FakeAvatar(server))
+        tr2 = FakeTransport("", "31337")
+        proto2.makeConnection(tr2)
+        tr2.clear()
+        proto2.lineReceived(b"ps -ef\n")
+        ps_out = tr2.value()
+        proto2.connectionLost()
+        self.assertIn(b"/sbin/init", ps_out)
+        self.assertNotIn(b"target-daemon", ps_out)
+        self.assertIn(7777, getattr(server, "killed_pids", set()))
+
+    def test_elf_emulated_event_reaches_output_sink_with_session(self) -> None:
+        """cowrie.elf.emulated must flow through the session event pipeline
+        so output plugins (e.g. cowrie.json) receive it with session context."""
+        import json
+        from unittest.mock import patch
+        from cowrie.core import eventids
+        from cowrie.core.events import EventDispatcher, EventLog
+        from cowrie.shell.protocol import HoneyPotExecProtocol
+
+        self.assertIn("cowrie.elf.emulated", eventids.ALL)
+
+        received: list[dict[str, object]] = []
+
+        class _Sink:
+            def write(self, event: dict[str, object]) -> None:
+                received.append(event)
+
+        msg = b"ok\n"
+        code = (
+            b"\xb8\x01\x00\x00\x00"
+            b"\xbf\x01\x00\x00\x00"
+            b"\x48\x8d\x35\x13\x00\x00\x00"
+            + struct.pack("<BI", 0xBA, len(msg))
+            + b"\x0f\x05"
+            b"\xb8\x3c\x00\x00\x00"
+            b"\xbf\x00\x00\x00\x00"
+            b"\x0f\x05"
+        )
+        elf = _make_elf64(code, msg)
+
+        def fake_via_socket(raw: bytes, **kw: object) -> elfemu.EmuResult:
+            return elfemu.emulate_elf(
+                raw,
+                argv=list(kw["argv"]),  # type: ignore[arg-type]
+                hostname=str(kw["hostname"]),
+                cwd=str(kw["cwd"]),
+            )
+
+        dispatcher = EventDispatcher([_Sink()])
+        avatar = FakeAvatar(FakeServer())
+        proto = HoneyPotInteractiveProtocol(avatar)
+        tr = FakeTransport("", "31337")
+        proto.makeConnection(tr)
+        proto.events = EventLog(
+            dispatcher, session="sess-elf-1", src_ip="198.51.100.10"
+        )
+        proto.fs._ensure_private_fs()
+        proto.fs.mkfile("/tmp/evprobe", 0, 0, len(elf), stat.S_IFREG | 0o755)
+        node = proto.fs.getfile("/tmp/evprobe")
+        assert node is not None
+        node[fsmod.A_CONTENTS] = elf
+        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket):
+            proto.lineReceived(b"/tmp/evprobe\n")
+        proto.connectionLost()
+
+        elf_events = [e for e in received if e.get("eventid") == "cowrie.elf.emulated"]
+        self.assertEqual(len(elf_events), 1)
+        ev = elf_events[0]
+        self.assertEqual(ev["session"], "sess-elf-1")
+        self.assertEqual(ev["src_ip"], "198.51.100.10")
+        self.assertEqual(ev["status"], "ok")
+        self.assertEqual(ev["exit_code"], 0)
+        # Must be cleanly JSON-serialisable for cowrie.json
+        json.dumps(ev)
+
+
+if __name__ == "__main__":
+    unittest.main()

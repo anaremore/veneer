@@ -1,0 +1,6 @@
+Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+tcp   LISTEN 0      128          0.0.0.0:22         0.0.0.0:*    users:(("sshd",pid=1690,fd=3))
+tcp   LISTEN 0      4096       127.0.0.1:5555       0.0.0.0:*    users:(("nv-hostengine",pid=1542,fd=7))
+tcp   LISTEN 0      2048       127.0.0.1:8000       0.0.0.0:*    users:(("python3",pid=18420,fd=19))
+tcp   LISTEN 0      4096       127.0.0.1:9400       0.0.0.0:*    users:(("dcgm-exporter",pid=2184,fd=6))
+tcp   LISTEN 0      128             [::]:22            [::]:*    users:(("sshd",pid=1690,fd=4))

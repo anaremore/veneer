@@ -1,0 +1,14 @@
+[Unit]
+Description=AutoSSH Reverse Ingress Relay for On-Prem DGX H100 Cluster
+After=network-online.target wg-quick@wg-wan0.service
+Wants=network-online.target
+
+[Service]
+User=mladmin
+Environment="AUTOSSH_GATETIME=0"
+ExecStart=/usr/bin/autossh -M 0 -N -o "ServerAliveInterval=30" -o "ServerAliveCountMax=3" -o "ExitOnForwardFailure=yes" -R 0.0.0.0:22:127.0.0.1:22 -i /home/mladmin/.ssh/id_ed25519_ingress relay@edge-ingress-us-east.ml-infra.internal
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

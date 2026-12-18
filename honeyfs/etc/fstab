@@ -1,0 +1,6 @@
+# /etc/fstab: static file system information for dgx-h100-01
+UUID=a4f92c1e-8b3d-4e71-9a20-1c5f8d4e9012 /               ext4    errors=remount-ro 0 1
+UUID=7E41-9B0C                            /boot/efi       vfat    umask=0077        0 1
+UUID=e812c409-3f6a-4b11-8d9e-4a7b2c6d1098 /raid           xfs     defaults,noatime  0 2
+10.24.0.10:/lustre/ai-datasets            /mnt/datasets   nfs4    rw,relatime,proto=rdma,port=20049 0 0
+/swap.img                                 none            swap    sw                0 0

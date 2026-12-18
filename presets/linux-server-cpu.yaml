@@ -1,0 +1,67 @@
+# Generic Non-GPU Production Linux Server (Debian 12, SSH + optional Docker)
+preset: linux-server-cpu
+seed: auto
+os_profile: debian-12
+
+identity:
+  hostname: auto
+  domain: auto
+  admin_user: auto
+  subnet_prefix: auto
+  timezone: UTC
+
+hardware:
+  platform_name: ProLiant DL380 Gen10
+  manufacturer: HPE
+  ram_gb: 64
+  disk_gb: 1000
+  raid_tb: 0
+  cpu:
+    model: Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz
+    vendor: GenuineIntel
+    sockets: 1
+    cores_per_socket: 16
+    threads_per_core: 2
+    mhz: 2400.0
+  gpu:
+    enabled: false
+    model: ""
+    short_name: ""
+    count: 0
+    memory_mib: 0
+    driver_version: ""
+    cuda_version: ""
+    tdp_watts: 0
+
+services:
+  ssh:
+    enabled: true
+    listen_port: 2222
+    public_port: 22
+    auth_mode: random
+    auth_min_failures: 2
+    auth_max_failures: 4
+    auth_cache_size: 20
+    share_instance_scope: subnet24
+  docker:
+    enabled: false
+    port: 2375
+  vllm:
+    enabled: false
+    port: 8000
+  ray:
+    enabled: false
+    port: 8265
+  jupyter:
+    enabled: false
+    port: 8888
+  dcgm:
+    enabled: false
+    port: 9400
+  ollama:
+    enabled: false
+    port: 11434
+  mcp:
+    enabled: false
+    port: 8080
+  elf_emulation: true

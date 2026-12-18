@@ -1,0 +1,18 @@
+127.0.0.1	localhost
+127.0.1.1	dgx-h100-01.ai.internal	dgx-h100-01
+
+# AI Cluster Management & InfiniBand Fabric
+10.24.0.10	lustre-mds01.ai.internal	lustre-mds01
+10.24.0.11	slurm-ctrl01.ai.internal	slurm-ctrl01
+10.24.0.20	registry.ai.internal		registry
+10.24.1.101	dgx-h100-01.ai.internal		dgx-h100-01
+10.24.1.102	dgx-h100-02.ai.internal		dgx-h100-02
+10.24.1.103	dgx-h100-03.ai.internal		dgx-h100-03
+10.24.1.104	dgx-h100-04.ai.internal		dgx-h100-04
+
+# IPv6
+::1     ip6-localhost ip6-loopback
+fe00::0 ip6-localnet
+ff00::0 ip6-mcastprefix
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters

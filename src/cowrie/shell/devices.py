@@ -1,0 +1,257 @@
+# SPDX-FileCopyrightText: 2026 Michel Oosterhof <michel@oosterhof.net>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# ABOUTME: The /dev tree of the simulated DGX H100 host: device numbers
+# ABOUTME: for ls/stat/file, and the node list scripts/build_h100_fs.py writes.
+
+"""Device nodes of the simulated host.
+
+The filesystem pickle stores a device's type and mode but not its device
+number, so ls -l, stat and file look it up here by path.
+"""
+
+from __future__ import annotations
+
+import re
+import stat
+from typing import Any
+
+# Group ids from honeyfs/etc/group.
+ROOT, TTY, DISK, KMEM, DIALOUT, VIDEO, RENDER = 0, 5, 6, 15, 20, 44, 109
+
+# (path, kind, major, minor, mode, gid) for character ("c") and block ("b")
+# devices, as udev creates them on Ubuntu 22.04 on this hardware.
+_NODES: list[tuple[str, str, int, int, int, int]] = [
+    ("/dev/autofs", "c", 10, 235, 0o644, ROOT),
+    ("/dev/btrfs-control", "c", 10, 234, 0o600, ROOT),
+    ("/dev/console", "c", 5, 1, 0o600, ROOT),
+    ("/dev/cpu_dma_latency", "c", 10, 61, 0o600, ROOT),
+    ("/dev/cuse", "c", 10, 203, 0o600, ROOT),
+    ("/dev/ecryptfs", "c", 10, 62, 0o600, ROOT),
+    ("/dev/fb0", "c", 29, 0, 0o660, VIDEO),
+    ("/dev/full", "c", 1, 7, 0o666, ROOT),
+    ("/dev/fuse", "c", 10, 229, 0o666, ROOT),
+    ("/dev/hpet", "c", 10, 228, 0o600, ROOT),
+    ("/dev/hwrng", "c", 10, 183, 0o600, ROOT),
+    ("/dev/ipmi0", "c", 239, 0, 0o600, ROOT),
+    ("/dev/kmsg", "c", 1, 11, 0o644, ROOT),
+    ("/dev/loop-control", "c", 10, 237, 0o660, DISK),
+    ("/dev/mapper/control", "c", 10, 236, 0o600, ROOT),
+    ("/dev/mcelog", "c", 10, 227, 0o600, ROOT),
+    ("/dev/mem", "c", 1, 1, 0o640, KMEM),
+    ("/dev/net/tun", "c", 10, 200, 0o666, ROOT),
+    ("/dev/null", "c", 1, 3, 0o666, ROOT),
+    ("/dev/port", "c", 1, 4, 0o640, KMEM),
+    ("/dev/ppp", "c", 108, 0, 0o660, ROOT),
+    ("/dev/psaux", "c", 10, 1, 0o600, ROOT),
+    ("/dev/ptmx", "c", 5, 2, 0o666, TTY),
+    ("/dev/pts/ptmx", "c", 5, 2, 0o000, ROOT),
+    ("/dev/pts/0", "c", 136, 0, 0o620, TTY),
+    ("/dev/random", "c", 1, 8, 0o666, ROOT),
+    ("/dev/rtc0", "c", 248, 0, 0o600, ROOT),
+    ("/dev/snapshot", "c", 10, 231, 0o600, ROOT),
+    ("/dev/tty", "c", 5, 0, 0o666, TTY),
+    ("/dev/uhid", "c", 10, 239, 0o600, ROOT),
+    ("/dev/uinput", "c", 10, 223, 0o600, ROOT),
+    ("/dev/urandom", "c", 1, 9, 0o666, ROOT),
+    ("/dev/userfaultfd", "c", 10, 126, 0o600, ROOT),
+    ("/dev/userio", "c", 10, 240, 0o600, ROOT),
+    ("/dev/vcs", "c", 7, 0, 0o660, TTY),
+    ("/dev/vcsa", "c", 7, 128, 0o660, TTY),
+    ("/dev/vcsu", "c", 7, 64, 0o660, TTY),
+    ("/dev/vfio/vfio", "c", 10, 196, 0o666, ROOT),
+    ("/dev/vga_arbiter", "c", 10, 63, 0o660, ROOT),
+    ("/dev/watchdog", "c", 10, 130, 0o600, ROOT),
+    ("/dev/watchdog0", "c", 247, 0, 0o600, ROOT),
+    ("/dev/zero", "c", 1, 5, 0o666, ROOT),
+    ("/dev/dri/card0", "c", 226, 0, 0o660, VIDEO),
+    ("/dev/dri/renderD128", "c", 226, 128, 0o660, RENDER),
+    ("/dev/nvidiactl", "c", 195, 255, 0o666, ROOT),
+    ("/dev/nvidia-modeset", "c", 195, 254, 0o666, ROOT),
+    ("/dev/nvidia-uvm", "c", 508, 0, 0o666, ROOT),
+    ("/dev/nvidia-uvm-tools", "c", 508, 1, 0o666, ROOT),
+    ("/dev/nvidia-nvswitchctl", "c", 509, 255, 0o666, ROOT),
+    ("/dev/nvidia-caps/nvidia-cap1", "c", 511, 1, 0o400, ROOT),
+    ("/dev/nvidia-caps/nvidia-cap2", "c", 511, 2, 0o444, ROOT),
+    ("/dev/infiniband/rdma_cm", "c", 10, 58, 0o666, ROOT),
+    ("/dev/md0", "b", 9, 0, 0o660, DISK),
+    ("/dev/md127", "b", 9, 127, 0o660, DISK),
+]
+_NODES += [(f"/dev/nvidia{i}", "c", 195, i, 0o666, ROOT) for i in range(8)]
+_NODES += [(f"/dev/nvidia-nvswitch{i}", "c", 509, i, 0o666, ROOT) for i in range(4)]
+_NODES += [(f"/dev/infiniband/uverbs{i}", "c", 231, 192 + i, 0o666, ROOT) for i in range(8)]
+_NODES += [(f"/dev/infiniband/umad{i}", "c", 231, i, 0o600, ROOT) for i in range(8)]
+_NODES += [(f"/dev/infiniband/issm{i}", "c", 231, 64 + i, 0o600, ROOT) for i in range(8)]
+_NODES += [(f"/dev/loop{i}", "b", 7, i, 0o660, DISK) for i in range(8)]
+_NODES += [(f"/dev/tty{i}", "c", 4, i, 0o620, TTY) for i in range(64)]
+_NODES += [(f"/dev/ttyS{i}", "c", 4, 64 + i, 0o660, DIALOUT) for i in range(32)]
+_NODES += [(f"/dev/vcs{i}", "c", 7, i, 0o660, TTY) for i in range(1, 7)]
+_NODES += [(f"/dev/vcsa{i}", "c", 7, 128 + i, 0o660, TTY) for i in range(1, 7)]
+_NODES += [(f"/dev/vcsu{i}", "c", 7, 64 + i, 0o660, TTY) for i in range(1, 7)]
+# Two M.2 boot drives (EFI + RAID1 root) and eight U.2 data drives (RAID0
+# /raid), as /proc/mounts and dmesg describe them.
+_NODES += [(f"/dev/nvme{i}", "c", 240, i, 0o600, ROOT) for i in range(10)]
+_BLOCK_DEVICES: list[tuple[str, int]] = []
+_minor = 0
+for _drive in range(10):
+    _BLOCK_DEVICES.append((f"nvme{_drive}n1", _minor))
+    _minor += 1
+    if _drive < 2:
+        for _part in (1, 2):
+            _BLOCK_DEVICES.append((f"nvme{_drive}n1p{_part}", _minor))
+            _minor += 1
+_NODES += [(f"/dev/{name}", "b", 259, minor, 0o660, DISK) for name, minor in _BLOCK_DEVICES]
+
+# Symbolic links udev and systemd create under /dev.
+LINKS: dict[str, str] = {
+    "/dev/core": "/proc/kcore",
+    "/dev/fd": "/proc/self/fd",
+    "/dev/stdin": "/proc/self/fd/0",
+    "/dev/stdout": "/proc/self/fd/1",
+    "/dev/stderr": "/proc/self/fd/2",
+    "/dev/log": "/run/systemd/journal/dev-log",
+    "/dev/initctl": "/run/initctl",
+    "/dev/rtc": "rtc0",
+}
+
+# Directories under /dev and their modes; those not listed are 0755.
+DIRECTORIES: dict[str, int] = {
+    "/dev/shm": 0o1777,
+    "/dev/mqueue": 0o1777,
+    "/dev/hugepages": 0o755,
+    "/dev/pts": 0o755,
+}
+
+DEVICE_NUMBERS: dict[str, tuple[int, int]] = {
+    path: (major, minor) for path, _kind, major, minor, _mode, _gid in _NODES
+}
+
+# A session's own terminal, which devpts creates per login.
+_PTS = re.compile(r"^/dev/pts/(\d+)$")
+
+
+def nodes() -> list[tuple[str, int, int, int]]:
+    """(path, stat mode, uid, gid) of every device node, for the builder."""
+    out = []
+    for path, kind, _major, _minor, mode, gid in _NODES:
+        fmt = stat.S_IFCHR if kind == "c" else stat.S_IFBLK
+        out.append((path, fmt | mode, 0, gid))
+    return out
+
+
+def device_number(path: str) -> tuple[int, int] | None:
+    """The (major, minor) of the device node at ``path``, if it is one."""
+    if path in DEVICE_NUMBERS:
+        return DEVICE_NUMBERS[path]
+    match = _PTS.match(path)
+    if match:
+        return 136, int(match.group(1))
+    return None
+
+
+def block_devices() -> list[tuple[str, int, int, int, str | None]]:
+    """(name, major, minor, size in 1 KiB blocks, parent disk) of every block
+    device with media, in /proc/partitions order. Partitions name their disk;
+    whole disks and md arrays have no parent. Empty loop devices are left out,
+    as the kernel leaves them out of /proc/partitions."""
+    sizes = {
+        "nvme0n1": 1875374424,
+        "nvme0n1p1": 524288,
+        "nvme0n1p2": 1874848768,
+    }
+    sizes["nvme1n1"], sizes["nvme1n1p1"], sizes["nvme1n1p2"] = (
+        sizes["nvme0n1"],
+        sizes["nvme0n1p1"],
+        sizes["nvme0n1p2"],
+    )
+    out: list[tuple[str, int, int, int, str | None]] = []
+    for name, minor in _BLOCK_DEVICES:
+        parent = name.rpartition("p")[0] if re.fullmatch(r"nvme\d+n\d+p\d+", name) else None
+        out.append((name, 259, minor, sizes.get(name, 3662109440), parent))
+    out.append(("md0", 9, 0, 1874716672, None))
+    out.append(("md127", 9, 127, 29296875008, None))
+    return out
+
+
+def partitions_text() -> str:
+    """/proc/partitions for the drives above."""
+    lines = ["major minor  #blocks  name", ""]
+    for name, major, minor, blocks, _parent in block_devices():
+        lines.append(f"{major:4d}  {minor:7d} {blocks:10d} {name}")
+    return "\n".join(lines) + "\n"
+
+
+# The trees the kernel itself creates: (path, seconds after boot). procfs and
+# sysfs exist from the first second; sysfs entries for devices and modules
+# probed later (GPUs, NVMe, InfiniBand) appear while the machine boots.
+_KERNEL_TREES = (("/proc", 1), ("/sys", 1))
+_LATE_SYSFS = ("nvidia", "nvme", "mlx5", "ib_", "infiniband", "0000:")
+
+# Trees already dated, by id, with the boot time they were dated for. The
+# shared base tree is dated once per process; a session's private copy is
+# made from it, so it is already dated too.
+_dated: dict[int, int] = {}
+
+
+def stamp_boot_times(fs: Any, boot: float) -> None:
+    """Date /dev the way devtmpfs does: udev creates it in the first seconds
+    after boot, so its entries carry the boot time, not an install date.
+    /proc and /sys are dated the same way (see stamp_kernel_trees)."""
+    from cowrie.shell import fs as fsmod
+
+    if boot < 946684800:
+        # No real start time (a test harness): keep the stored dates.
+        return
+    stamp_kernel_trees(fs, boot)
+    try:
+        root = fs.get_path("/dev")
+    except Exception:
+        return
+
+    def walk(entries: list[Any], depth: int) -> None:
+        for entry in entries:
+            name = str(entry[fsmod.A_NAME])
+            # Firmware-backed nodes appear later than the console and ttys.
+            late = name.startswith(("nvidia", "infiniband", "nvme", "md"))
+            entry[fsmod.A_CTIME] = int(boot) + (24 if late else 3) + depth
+            if entry[fsmod.A_TYPE] == fsmod.T_DIR:
+                walk(entry[fsmod.A_CONTENTS], depth + 1)
+
+    walk(root, 0)
+    node = fs.getfile("/dev")
+    if node is not None:
+        node[fsmod.A_CTIME] = int(boot) + 24
+
+
+def stamp_kernel_trees(fs: Any, boot: float) -> None:
+    """Date /proc and /sys from the emulated boot. The kernel creates their
+    inodes at boot, or as devices are probed and modules loaded in the
+    following seconds; dates from the machine the filesystem was captured
+    on (or the image build date) give the honeypot away."""
+    from cowrie.shell import fs as fsmod
+
+    tree = getattr(fs, "fs", None)
+    if tree is None or boot < 946684800:
+        return
+    start = int(boot)
+    if _dated.get(id(tree)) == start:
+        return
+
+    def walk(entries: list[Any], when: int, depth: int) -> None:
+        for entry in entries:
+            name = str(entry[fsmod.A_NAME])
+            at = when
+            if name.startswith(_LATE_SYSFS):
+                at = max(when, start + 21)
+            entry[fsmod.A_CTIME] = at + (1 if depth > 2 else 0)
+            if entry[fsmod.A_TYPE] == fsmod.T_DIR:
+                walk(entry[fsmod.A_CONTENTS], at, depth + 1)
+
+    for path, offset in _KERNEL_TREES:
+        node = fs.getfile(path, follow_symlinks=False)
+        if node is None or node[fsmod.A_TYPE] != fsmod.T_DIR:
+            continue
+        node[fsmod.A_CTIME] = start
+        walk(node[fsmod.A_CONTENTS], start + offset, 0)
+    _dated[id(tree)] = start

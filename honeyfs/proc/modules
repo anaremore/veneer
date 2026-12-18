@@ -1,0 +1,18 @@
+nvidia_uvm 1597440 8 - Live 0x0000000000000000 (POE)
+nvidia_drm 94208 0 - Live 0x0000000000000000 (POE)
+nvidia_modeset 1355776 1 nvidia_drm, Live 0x0000000000000000 (POE)
+nv_peer_mem 20480 0 - Live 0x0000000000000000 (OE)
+nvidia 60719104 412 nvidia_uvm,nvidia_modeset,nv_peer_mem, Live 0x0000000000000000 (POE)
+nvidia_fs 249856 0 - Live 0x0000000000000000 (OE)
+mlx5_ib 446464 0 - Live 0x0000000000000000
+ib_uverbs 163840 2 mlx5_ib,rdma_ucm, Live 0x0000000000000000
+ib_core 430080 8 rdma_cm,ib_ipoib,mlx5_ib,ib_uverbs,ib_umad,rdma_ucm,ib_cm,iw_cm, Live 0x0000000000000000
+mlx5_core 2056192 1 mlx5_ib, Live 0x0000000000000000
+mlxfw 32768 1 mlx5_core, Live 0x0000000000000000
+pci_hyperv_intf 16384 1 mlx5_core, Live 0x0000000000000000
+tls 114688 1 mlx5_core, Live 0x0000000000000000
+psample 20480 1 mlx5_core, Live 0x0000000000000000
+raid0 24576 1 - Live 0x0000000000000000
+raid1 49152 1 - Live 0x0000000000000000
+nvme 49152 10 - Live 0x0000000000000000
+nvme_core 135168 11 nvme, Live 0x0000000000000000

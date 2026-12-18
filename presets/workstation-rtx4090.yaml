@@ -1,0 +1,71 @@
+# Lab / Research Workstation (2x RTX 4090, Ollama + Jupyter, Ubuntu 24.04)
+preset: workstation-rtx4090
+seed: auto
+os_profile: ubuntu-24.04
+
+identity:
+  hostname: auto
+  domain: auto
+  admin_user: auto
+  subnet_prefix: auto
+  timezone: UTC
+
+hardware:
+  platform_name: ThinkStation P620
+  manufacturer: LENOVO
+  ram_gb: 256
+  disk_gb: 4000
+  raid_tb: 0
+  cpu:
+    model: AMD Ryzen Threadripper PRO 5975WX 32-Cores
+    vendor: AuthenticAMD
+    sockets: 1
+    cores_per_socket: 32
+    threads_per_core: 2
+    mhz: 3600.0
+  gpu:
+    enabled: true
+    model: NVIDIA GeForce RTX 4090
+    short_name: RTX 4090
+    count: 2
+    memory_mib: 24564
+    driver_version: "560.35.03"
+    cuda_version: "12.6"
+    tdp_watts: 450
+
+services:
+  ssh:
+    enabled: true
+    listen_port: 2222
+    public_port: 22
+    auth_mode: random
+    auth_min_failures: 2
+    auth_max_failures: 4
+    auth_cache_size: 20
+    share_instance_scope: subnet24
+  ollama:
+    enabled: true
+    port: 11434
+  jupyter:
+    enabled: true
+    port: 8888
+  vllm:
+    enabled: false
+    port: 8000
+    container_name: auto
+    primary_model: deepseek-ai/DeepSeek-R1-Distill-Llama-70B
+    secondary_model: qwen2.5-coder-32b
+    model_path: /opt/models/qwen2.5-coder-32b
+  docker:
+    enabled: false
+    port: 2375
+  ray:
+    enabled: false
+    port: 8265
+  dcgm:
+    enabled: false
+    port: 9400
+  mcp:
+    enabled: false
+    port: 8080
+  elf_emulation: true

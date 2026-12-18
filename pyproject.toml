@@ -7,7 +7,7 @@ name = "veneer"
 version = "0.1.0"
 description = "Procedural, anti-fingerprinting multi-protocol SSH & AI infrastructure honeypot."
 readme = "README.md"
-license = { text = "BSD-3-Clause" }
+license = "BSD-3-Clause"
 requires-python = ">=3.11"
 keywords = ["honeypot", "deception", "ssh", "security", "threat-intelligence"]
 dependencies = [

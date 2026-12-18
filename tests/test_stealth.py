@@ -720,3 +720,21 @@ def test_ps_and_docker_follow_generated_process_table(tmp_path: Path) -> None:
         assert "Llama-3.1-70B-Instruct" not in logs
     inspect = json.loads(out[f"docker inspect {container}"])
     assert inspect[0]["State"]["Pid"] == int(api["PID"])
+
+
+_PLUGIN_HARNESS = """
+import json
+import twisted.plugins
+from twisted.application.service import IServiceMaker
+from twisted.plugin import getPlugins
+
+names = sorted(p.tapname for p in getPlugins(IServiceMaker, twisted.plugins))
+print("@@JSON@@" + json.dumps({"tapnames": names}))
+"""
+
+
+def test_twistd_discovers_cowrie_plugin(tmp_path: Path) -> None:
+    """Ensure twistd discovers the cowrie plugin even without optional backend_pool."""
+    out = _run_cowrie(None, tmp_path, _PLUGIN_HARNESS)
+    assert "cowrie" in out["tapnames"]
+

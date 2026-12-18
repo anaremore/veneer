@@ -22,7 +22,6 @@ import cowrie.llm.realm
 import cowrie.shell.realm
 import cowrie.ssh.factory
 import cowrie.telnet.factory
-from backend_pool.pool_server import PoolServerFactory
 from cowrie import __version__ as __cowrie_version__
 from cowrie.core import checkers, uuid
 from cowrie.core.artifact import abort_open_artifacts, store_leftover_artifacts
@@ -189,7 +188,9 @@ Makes a Cowrie SSH/Telnet honeypot.
             pool_port: int = CowrieConfig.getint("proxy", "pool_port", fallback=6415)
 
             if local_pool or self.pool_only:
-                # start a pool locally
+                # start a pool locally (optional backend_pool package)
+                from backend_pool.pool_server import PoolServerFactory
+
                 f = PoolServerFactory()
                 f.tac = self  # type: ignore[assignment]
 

@@ -1,7 +1,7 @@
 # Compiled per-deployment runtime artifacts (NEVER commit)
-runtime/
-data/
-var/
+/runtime/
+/data/
+/var/
 persona.yaml
 .env
 *.env

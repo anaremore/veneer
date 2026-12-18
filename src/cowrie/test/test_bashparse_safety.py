@@ -21,7 +21,7 @@ from cowrie.shell.bashparse import (
     gc_collect_threshold,
     parse_timeout_seconds,
 )
-from cowrie.test.test_bashparse import FakeContext
+from cowrie.test.fake_bash import FakeContext
 
 
 class ShellParseSafetyConfigTests(unittest.TestCase):

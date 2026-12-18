@@ -59,7 +59,7 @@ Every runtime service in `docker/docker-compose.yml` (`ssh`, `beacon`, `elf-emu`
 
 ### 1. Prepare the Host & Move Admin SSH
 
-Before redirecting port `22`, move your real administrative `sshd` to an alternate port (e.g. `22022`), enforce SSH key-only authentication, and verify access in a second terminal. See [Port-22 Redirection Without Self-Lockout](ANTI_FINGERPRINTING.md#6-port-22-redirection-without-self-lockout).
+Before redirecting port `22`, **open the alternate port in your host firewall first** (e.g. `sudo ufw allow 22022/tcp` on Ubuntu/Debian VPS images where `ufw` is enabled by default), move your real administrative `sshd` to that port, enforce SSH key-only authentication, and verify access in a second terminal before closing your existing session. See [Port-22 Redirection Without Self-Lockout](ANTI_FINGERPRINTING.md#6-port-22-redirection-without-self-lockout).
 
 ### 2. Generate `persona.yaml`
 

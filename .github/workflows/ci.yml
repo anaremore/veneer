@@ -63,19 +63,15 @@ jobs:
         run: ruff check src/veneer tests scripts/run_cowrie.py scripts/fleet_digest.py docker .github/scripts
 
       - name: Pytest
-        run: pytest -v tests/
+        run: pytest -v tests/ scripts/test_gpu_ai_beacon.py
 
-      - name: Compile & verify all presets
+      - name: Compile & verify CLI smoke check
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
-          for preset in dgx-h100-8x gpu-infer-a100-4x workstation-rtx4090 linux-server-cpu; do
-            echo "::group::$preset"
-            veneer init --preset "$preset" -o "$work/$preset.yaml" --force
-            veneer build -c "$work/$preset.yaml" -o "$work/$preset/runtime" --data "$work/$preset/data"
-            veneer verify -r "$work/$preset/runtime"
-            echo "::endgroup::"
-          done
+          veneer init --preset dgx-h100-8x -o "$work/persona.yaml" --force
+          veneer build -c "$work/persona.yaml" -o "$work/runtime" --data "$work/data"
+          veneer verify -r "$work/runtime"
 
   docker:
     name: Docker build & compose config

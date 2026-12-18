@@ -295,7 +295,9 @@ def beacon(tmp_path: Path) -> Any:
 def _serve(handler: type) -> tuple[ThreadingHTTPServer, int]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
     return srv, srv.server_address[1]
 
 
@@ -718,3 +720,18 @@ def test_ps_and_docker_follow_generated_process_table(tmp_path: Path) -> None:
         assert "Llama-3.1-70B-Instruct" not in logs
     inspect = json.loads(out[f"docker inspect {container}"])
     assert inspect[0]["State"]["Pid"] == int(api["PID"])
+
+
+_PLUGIN_HARNESS = """
+import json
+import twisted.plugins.cowrie_plugin as cp
+
+print("@@JSON@@" + json.dumps({"tapname": cp.serviceMaker.tapname}))
+"""
+
+
+def test_twistd_discovers_cowrie_plugin(tmp_path: Path) -> None:
+    """Ensure cowrie_plugin imports cleanly without optional backend_pool."""
+    out = _run_cowrie(None, tmp_path, _PLUGIN_HARNESS)
+    assert out["tapname"] == "cowrie"
+

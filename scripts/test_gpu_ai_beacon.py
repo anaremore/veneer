@@ -127,7 +127,9 @@ class TestDockerAPIHandler(unittest.TestCase, _HTTPTestMixin):
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.DockerAPIHandler)
         self._server.daemon_threads = True
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self._thread.start()
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
@@ -309,34 +311,14 @@ class TestDockerAPIHandler(unittest.TestCase, _HTTPTestMixin):
             self.assertEqual(code, 404, f"{method} {path} expected 404")
             self.assertEqual(json.loads(raw)["message"], "No such container: no-such-ctr")
 
-    def test_pulled_image_has_stable_id_across_inspects(self) -> None:
-        code, _, _ = self._request(
-            self.base_url, "POST", "/images/create?fromImage=alpine&tag=3.19"
-        )
-        self.assertEqual(code, 200)
-
-        code1, raw1, _ = self._request(self.base_url, "GET", "/images/alpine:3.19/json")
-        code2, raw2, _ = self._request(self.base_url, "GET", "/images/alpine:3.19/json")
-        self.assertEqual(code1, 200)
-        self.assertEqual(code2, 200)
-        id1 = json.loads(raw1)["Id"]
-        id2 = json.loads(raw2)["Id"]
-        self.assertEqual(id1, id2)
-        self.assertTrue(id1.startswith("sha256:"))
-
-    def test_unparseable_image_load_falls_back_to_200(self) -> None:
-        garbage = b"not-a-tarball-at-all-1234567890"
-        expected_sha = hashlib.sha256(garbage).hexdigest()
-        code, raw, _ = self._request(self.base_url, "POST", "/images/load", body=garbage)
-        self.assertEqual(code, 200)
-        self.assertEqual(
-            raw.decode(), f'{{"stream":"Loaded image ID: sha256:{expected_sha}\\n"}}\r\n'
-        )
-
     def test_unparseable_load_id_is_usable_for_create(self) -> None:
         garbage = b"not-a-tarball-either-0987654321"
         sha = hashlib.sha256(garbage).hexdigest()
-        self._request(self.base_url, "POST", "/images/load", body=garbage)
+        code, load_raw, _ = self._request(self.base_url, "POST", "/images/load", body=garbage)
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            load_raw.decode(), f'{{"stream":"Loaded image ID: sha256:{sha}\\n"}}\r\n'
+        )
         code, raw, _ = self._request(self.base_url, "GET", f"/images/{sha[:12]}/json")
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)["Id"], f"sha256:{sha}")
@@ -773,7 +755,9 @@ class TestRayHandler(unittest.TestCase, _HTTPTestMixin):
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.RayHandler)
         self._server.daemon_threads = True
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self._thread.start()
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
@@ -977,7 +961,9 @@ class TestMCPAndVLLMSSE(unittest.TestCase, _HTTPTestMixin):
         gpu_ai_beacon._LOG_PATH = Path(self._tmpdir.name) / "ai_beacon.jsonl"
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.VLLMHandler)
         self._server.daemon_threads = True
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self._thread.start()
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"

@@ -40,6 +40,16 @@ If you add or modify a preset under `presets/`, run `veneer init`, `veneer build
 
 ---
 
+## Testing Philosophy
+
+Veneer favors **fast, high-signal tests** over sheer test count:
+
+- **Test real invariants, not trivia**: Focus on anti-fingerprinting guarantees, cross-surface consistency (SSH/VFS/beacons agreeing on hardware and services), SSRF/DoS/path-traversal guards, payload capture, and real protocol parity.
+- **Avoid low-signal bloat**: Do not add tests that merely confirm Python/type behavior, mirror mock return values, duplicate existing coverage across multiple files, or exhaustively test stock POSIX/coreutils minutiae that Veneer does not customize.
+- **Keep CI fast**: Never rely on real wall-clock `sleep()` timers or default `0.5s` `serve_forever()` shutdown polls (`poll_interval=0.02` in HTTP test servers), and share read-only compiled fixtures (`scope="module"`) where safe.
+
+---
+
 ## OpSec Rules for Contributors (Strict)
 
 Because Veneer is a security deception platform, **never commit sensitive operational data** to any branch, commit message, test fixture, or pull request:

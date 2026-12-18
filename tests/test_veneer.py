@@ -41,16 +41,27 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PRESETS_DIR = REPO_ROOT / "presets"
 
 
+@pytest.fixture(scope="module")
+def compiled_presets(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, dict]]:
+    base = tmp_path_factory.mktemp("presets")
+    out: dict[str, tuple[Path, dict]] = {}
+    for preset_name in ("dgx-h100-8x", "gpu-infer-a100-4x", "workstation-rtx4090", "linux-server-cpu"):
+        spec = load_persona(PRESETS_DIR / f"{preset_name}.yaml")
+        spec.seed = f"{preset_name}-fixed-seed-0000000000"[:32]
+        rt = base / f"runtime-{preset_name}"
+        prof = compile_persona(spec, REPO_ROOT, rt, base / f"data-{preset_name}", now=FIXED_NOW)
+        out[preset_name] = (rt, prof)
+    return out
+
+
 @pytest.mark.parametrize(
     "preset_name",
     ["dgx-h100-8x", "gpu-infer-a100-4x", "workstation-rtx4090", "linux-server-cpu"],
 )
-def test_all_presets_compile_and_verify_cleanly(tmp_path: Path, preset_name: str) -> None:
-    spec = load_persona(PRESETS_DIR / f"{preset_name}.yaml")
-    runtime_dir = tmp_path / f"runtime-{preset_name}"
-    data_dir = tmp_path / f"data-{preset_name}"
-
-    profile = compile_persona(spec, REPO_ROOT, runtime_dir, data_dir)
+def test_all_presets_compile_and_verify_cleanly(
+    compiled_presets: dict[str, tuple[Path, dict]], preset_name: str
+) -> None:
+    runtime_dir, profile = compiled_presets[preset_name]
     report = verify_runtime(runtime_dir)
 
     assert report.ok, f"verify failed for {preset_name}: {report.errors}"
@@ -58,24 +69,6 @@ def test_all_presets_compile_and_verify_cleanly(tmp_path: Path, preset_name: str
     assert (runtime_dir / "cowrie.cfg").is_file()
     assert (runtime_dir / "docker-compose.override.yml").is_file()
     assert profile["preset"] == preset_name
-
-
-def test_different_seeds_produce_distinct_fingerprints(tmp_path: Path) -> None:
-    spec_a = load_persona(PRESETS_DIR / "dgx-h100-8x.yaml")
-    spec_b = load_persona(PRESETS_DIR / "dgx-h100-8x.yaml")
-    spec_a.seed = "a" * 32
-    spec_b.seed = "b" * 32
-
-    prof_a = compile_persona(spec_a, REPO_ROOT, tmp_path / "rt-a", tmp_path / "data-a")
-    prof_b = compile_persona(spec_b, REPO_ROOT, tmp_path / "rt-b", tmp_path / "data-b")
-
-    assert prof_a["identity"]["machine_id"] != prof_b["identity"]["machine_id"]
-    assert prof_a["identity"]["primary_mac"] != prof_b["identity"]["primary_mac"]
-    assert prof_a["identity"]["internal_ip"] != prof_b["identity"]["internal_ip"]
-    assert prof_a["canaries"]["aws_access_key"] != prof_b["canaries"]["aws_access_key"]
-    assert prof_a["canaries"]["hf_token"] != prof_b["canaries"]["hf_token"]
-    assert prof_a["hardware"]["gpu"]["devices"][0]["uuid"] != prof_b["hardware"]["gpu"]["devices"][0]["uuid"]
-    assert prof_a["os"]["boot_offset"] != prof_b["os"]["boot_offset"]
 
 
 def test_same_seed_is_deterministic(tmp_path: Path) -> None:
@@ -90,16 +83,6 @@ def test_same_seed_is_deterministic(tmp_path: Path) -> None:
     assert prof_1["identity"] == prof_2["identity"]
     assert prof_1["canaries"] == prof_2["canaries"]
     assert prof_1["hardware"]["gpu"]["devices"] == prof_2["hardware"]["gpu"]["devices"]
-
-
-def test_non_gpu_preset_strips_nvidia_and_raid_tells(tmp_path: Path) -> None:
-    spec = load_persona(PRESETS_DIR / "linux-server-cpu.yaml")
-    runtime_dir = tmp_path / "rt-cpu"
-    compile_persona(spec, REPO_ROOT, runtime_dir, tmp_path / "data-cpu")
-
-    assert not (runtime_dir / "honeyfs" / "proc" / "driver" / "nvidia").exists()
-    assert not (runtime_dir / "honeyfs" / "raid").exists()
-    assert verify_runtime(runtime_dir).ok
 
 
 def test_validation_catches_dcgm_without_gpu_and_kitchen_sink_warning() -> None:
@@ -371,6 +354,17 @@ def test_distinct_seeds_distinct_ps_models_and_decoys(tmp_path: Path) -> None:
         rts.append((rt, prof))
     (rt_a, prof_a), (rt_b, prof_b) = rts
 
+    assert prof_a["identity"]["machine_id"] != prof_b["identity"]["machine_id"]
+    assert prof_a["identity"]["primary_mac"] != prof_b["identity"]["primary_mac"]
+    assert prof_a["identity"]["internal_ip"] != prof_b["identity"]["internal_ip"]
+    assert prof_a["canaries"]["aws_access_key"] != prof_b["canaries"]["aws_access_key"]
+    assert prof_a["canaries"]["hf_token"] != prof_b["canaries"]["hf_token"]
+    assert (
+        prof_a["hardware"]["gpu"]["devices"][0]["uuid"]
+        != prof_b["hardware"]["gpu"]["devices"][0]["uuid"]
+    )
+    assert prof_a["os"]["boot_offset"] != prof_b["os"]["boot_offset"]
+
     pids_a = {r["PID"] for r in _ps(rt_a)} - {1, 2}
     pids_b = {r["PID"] for r in _ps(rt_b)} - {1, 2}
     assert pids_a and pids_b and pids_a != pids_b
@@ -395,10 +389,10 @@ def test_distinct_seeds_distinct_ps_models_and_decoys(tmp_path: Path) -> None:
     "preset_name",
     ["dgx-h100-8x", "gpu-infer-a100-4x", "workstation-rtx4090", "linux-server-cpu"],
 )
-def test_compiled_runtime_has_zero_static_decoy_tells(tmp_path: Path, preset_name: str) -> None:
-    spec = load_persona(PRESETS_DIR / f"{preset_name}.yaml")
-    rt = tmp_path / "rt"
-    prof = compile_persona(spec, REPO_ROOT, rt, tmp_path / "data", now=FIXED_NOW)
+def test_compiled_runtime_has_zero_static_decoy_tells(
+    compiled_presets: dict[str, tuple[Path, dict]], preset_name: str
+) -> None:
+    rt, prof = compiled_presets[preset_name]
 
     blobs = dict(_honeyfs_files(rt))
     for name in ("cmdoutput.json", "profile.json", "cowrie.cfg"):

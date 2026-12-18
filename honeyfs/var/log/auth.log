@@ -1,0 +1,24 @@
+Dec  9 02:14:07 dgx-h100-01 sshd[18412]: Accepted publickey for mladmin from 10.24.0.50 port 51842 ssh2: ED25519 SHA256:9xK2pL7vQ4mN8rT1wY6bC3dF5gH0jK2lM4nP6qR8sT0
+Dec  9 02:14:07 dgx-h100-01 sshd[18412]: pam_unix(sshd:session): session opened for user mladmin(uid=1000) by (uid=0)
+Dec  9 02:14:07 dgx-h100-01 systemd-logind[1104]: New session 412 of user mladmin.
+Dec  9 02:19:33 dgx-h100-01 sudo:  mladmin : TTY=pts/0 ; PWD=/raid/training ; USER=root ; COMMAND=/usr/bin/dcgmi diag -r 1
+Dec  9 02:19:33 dgx-h100-01 sudo: pam_unix(sudo:session): session opened for user root(uid=0) by mladmin(uid=1000)
+Dec  9 02:20:01 dgx-h100-01 sudo: pam_unix(sudo:session): session closed for user root
+Dec  9 03:00:01 dgx-h100-01 CRON[19104]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+Dec  9 03:00:02 dgx-h100-01 CRON[19104]: pam_unix(cron:session): session closed for user root
+Dec  9 03:32:18 dgx-h100-01 sshd[18412]: pam_unix(sshd:session): session closed for user mladmin
+Dec  9 03:32:18 dgx-h100-01 systemd-logind[1104]: Session 412 logged out. Waiting for processes to exit.
+Dec  9 14:05:44 dgx-h100-01 sshd[22891]: Accepted publickey for ubuntu from 10.24.0.12 port 44120 ssh2: ED25519 SHA256:4aB8cD2eF6gH0iJ4kL8mN2oP6qR0sT4uV8wX2yZ6aB0
+Dec  9 14:05:44 dgx-h100-01 sshd[22891]: pam_unix(sshd:session): session opened for user ubuntu(uid=1001) by (uid=0)
+Dec  9 14:37:52 dgx-h100-01 sshd[22891]: pam_unix(sshd:session): session closed for user ubuntu
+Dec 10 08:41:19 dgx-h100-01 sshd[31044]: Accepted publickey for root from 10.24.0.50 port 59314 ssh2: ED25519 SHA256:7mP3qR9sT5uV1wX7yZ3aB9cD5eF1gH7iJ3kL9mN5oP1
+Dec 10 08:41:19 dgx-h100-01 sshd[31044]: pam_unix(sshd:session): session opened for user root(uid=0) by (uid=0)
+Dec 10 08:55:21 dgx-h100-01 sshd[31044]: pam_unix(sshd:session): session closed for user root
+Dec 10 18:12:04 dgx-h100-01 sshd[40129]: Accepted publickey for mladmin from 10.24.0.50 port 47208 ssh2: ED25519 SHA256:9xK2pL7vQ4mN8rT1wY6bC3dF5gH0jK2lM4nP6qR8sT0
+Dec 10 18:12:04 dgx-h100-01 sshd[40129]: pam_unix(sshd:session): session opened for user mladmin(uid=1000) by (uid=0)
+Dec 10 18:17:40 dgx-h100-01 sudo:  mladmin : TTY=pts/1 ; PWD=/home/mladmin ; USER=root ; COMMAND=/usr/bin/systemctl status docker.service
+Dec 10 18:17:40 dgx-h100-01 sudo: pam_unix(sudo:session): session opened for user root(uid=0) by mladmin(uid=1000)
+Dec 10 18:17:41 dgx-h100-01 sudo: pam_unix(sudo:session): session closed for user root
+Dec 10 18:57:11 dgx-h100-01 sshd[40129]: pam_unix(sshd:session): session closed for user mladmin
+Dec 10 21:00:01 dgx-h100-01 CRON[44210]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+Dec 10 21:00:02 dgx-h100-01 CRON[44210]: pam_unix(cron:session): session closed for user root

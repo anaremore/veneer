@@ -16,6 +16,9 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from veneer.entropy import home_dir
+from veneer.hostmodel import flat_block_devices, root_fs_type
+
 A_NAME, A_TYPE, A_UID, A_GID, A_SIZE, A_MODE, A_CTIME, A_CONTENTS, A_TARGET, A_REALFILE = range(10)
 T_LINK, T_DIR, T_FILE, T_BLK, T_CHR, T_SOCK, T_FIFO = range(7)
 
@@ -69,10 +72,6 @@ _CORE_DEVICES: list[tuple[str, str, int, int]] = [
     ("/dev/tty", "c", 0o666, _TTY),
     ("/dev/urandom", "c", 0o666, 0),
     ("/dev/zero", "c", 0o666, 0),
-    ("/dev/nvme0", "c", 0o600, 0),
-    ("/dev/nvme0n1", "b", 0o660, _DISK),
-    ("/dev/nvme0n1p1", "b", 0o660, _DISK),
-    ("/dev/nvme0n1p2", "b", 0o660, _DISK),
 ]
 _CORE_DEVICES += [(f"/dev/loop{i}", "b", 0o660, _DISK) for i in range(8)]
 _CORE_DEVICES += [(f"/dev/tty{i}", "c", 0o620, _TTY) for i in range(64)]
@@ -243,9 +242,11 @@ def _parse_passwd(honeyfs: Path) -> dict[str, tuple[int, int]]:
     return owners
 
 
-def _file_mode(rel: str, name: str) -> tuple[int, tuple[int, int] | None]:
-    if name == "shadow":
-        return stat.S_IFREG | 0o640, (0, 42)
+def _file_mode(rel: str, name: str, rhel: bool) -> tuple[int, tuple[int, int] | None]:
+    if name == "shadow":  # root:root 0000 on RHEL, root:shadow 0640 on Debian/Ubuntu
+        return (stat.S_IFREG, (0, 0)) if rhel else (stat.S_IFREG | 0o640, (0, 42))
+    if rel == "/var/log/secure":
+        return stat.S_IFREG | 0o600, (0, 0)
     if name.endswith(".sh") or "/bin/" in rel:
         return stat.S_IFREG | 0o755, None
     if name in _SECRET_NAMES or rel.startswith(_SECRET_DIRS) or (name == "config" and "/.ssh/" in rel):
@@ -272,11 +273,19 @@ def gpu_information(dev: dict[str, Any]) -> str:
     )
 
 
-def gpu_driver_version(gpu: dict[str, Any]) -> str:
+_GCC_VERSIONS = {
+    "ubuntu-22.04": "11.4.0 (Ubuntu 11.4.0-1ubuntu1~22.04)",
+    "ubuntu-24.04": "13.2.0 (Ubuntu 13.2.0-23ubuntu4)",
+    "debian-12": "12.2.0 (Debian 12.2.0-14)",
+    "rocky-9": "11.4.1 20231218 (Red Hat 11.4.1-3) (GCC)",
+}
+
+
+def gpu_driver_version(gpu: dict[str, Any], os_profile: str) -> str:
     drv = gpu.get("driver_version") or "550.127.05"
     return (
         f"NVRM version: NVIDIA UNIX x86_64 Kernel Module  {drv}  Tue Oct  1 16:15:02 UTC 2024\n"
-        "GCC version:  gcc version 11.4.0 (Ubuntu 11.4.0-1ubuntu1~22.04) \n"
+        f"GCC version:  gcc version {_GCC_VERSIONS[os_profile]} \n"
     )
 
 
@@ -338,7 +347,12 @@ def build_fs_pickle(
 
     # Skeleton directories
     admin = profile["identity"]["admin_user"]
-    for d in ("/root", f"/home/{admin}", "/tmp", "/var/log", "/etc", "/proc", "/sys"):
+    rhel = root_fs_type(profile) == "xfs"
+    if rhel:  # the base tree is Debian-flavoured: gid 42 is not a RHEL group
+        for node in b.resolve_dir("/etc")[A_CONTENTS]:
+            if node[A_NAME] in ("gshadow", "gshadow-", "shadow-"):
+                node[A_GID], node[A_MODE] = 0, stat.S_IFREG
+    for d in ("/root", "/home", home_dir(admin), "/tmp", "/var/log", "/etc", "/proc", "/sys"):
         b.resolve_dir(d)
 
     # /dev as udev populates it on bare metal (never the container's /dev)
@@ -349,6 +363,10 @@ def build_fs_pickle(
     for dpath, kind, dmode, dgid in _CORE_DEVICES:
         fmt = stat.S_IFCHR if kind == "c" else stat.S_IFBLK
         b.put(dpath, T_CHR if kind == "c" else T_BLK, fmt | dmode, b"", size=0, uid=0, gid=dgid)
+    for blk in flat_block_devices(profile):
+        b.put(f"/dev/{blk.name}", T_BLK, stat.S_IFBLK | 0o660, b"", size=0, uid=0, gid=_DISK)
+        if blk.kind == "disk":
+            b.put(f"/dev/{blk.name[:-2]}", T_CHR, stat.S_IFCHR | 0o600, b"", size=0, uid=0, gid=0)
     for lpath, ltarget in _DEV_LINKS.items():
         b.put(lpath, T_LINK, stat.S_IFLNK | 0o777, [], size=len(ltarget), uid=0, gid=0,
               target=ltarget)
@@ -366,7 +384,7 @@ def build_fs_pickle(
             raw = item.read_bytes()
             if b"\x00" not in raw:
                 raw = raw.replace(b"\r\n", b"\n")
-            mode, forced = _file_mode(rel, item.name)
+            mode, forced = _file_mode(rel, item.name, rhel)
             uid, gid = forced if forced else b.owner_for(rel)
             b.put(rel, T_FILE, mode, raw, size=len(raw), uid=uid, gid=gid)
             files += 1
@@ -386,7 +404,7 @@ def build_fs_pickle(
     gpu_count = 0
     if gpu_enabled:
         b.put("/proc/driver/nvidia/version", T_FILE, stat.S_IFREG | 0o444,
-              gpu_driver_version(gpu).encode(), size=0, uid=0, gid=0)
+              gpu_driver_version(gpu, profile["os"]["profile"]).encode(), size=0, uid=0, gid=0)
         b.put("/dev/nvidiactl", T_CHR, stat.S_IFCHR | 0o666, b"", size=0, uid=0, gid=0)
         b.put("/dev/nvidia-uvm", T_CHR, stat.S_IFCHR | 0o666, b"", size=0, uid=0, gid=0)
         b.put("/dev/nvidia-uvm-tools", T_CHR, stat.S_IFCHR | 0o666, b"", size=0, uid=0, gid=0)

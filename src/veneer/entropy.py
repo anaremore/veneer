@@ -16,7 +16,7 @@ import string
 import time
 from typing import Any
 
-from veneer.schema import PersonaSpec
+from veneer.schema import MAX_GPUS, PersonaSpec, normalize_seed
 
 # Realistic OS profiles with matched kernel + OpenSSH versions & cipher suites.
 OS_PROFILES: dict[str, dict[str, Any]] = {
@@ -164,7 +164,9 @@ _HOST_LAYOUTS = (
     "{prefix}{num:03d}-{region}",
 )
 _OUI_PREFIXES = ("b8:ce:f6", "0c:42:a1", "3c:fd:fe", "a4:bf:01", "f4:52:14")
-_PCI_BUS_SLOTS = ("1b", "2a", "43", "52", "61", "89", "9d", "b4", "c3", "d1", "df", "e6")
+_PCI_BUS_SLOTS = ("1b", "2a", "43", "52", "61", "89", "9d", "b4", "c3", "d1", "df", "e6",
+                  "ec", "f2", "f7", "fb")
+assert len(set(_PCI_BUS_SLOTS)) >= MAX_GPUS
 
 
 def _llama_cfg(hidden: int, inter: int, layers: int, heads: int, kv: int, eos: Any = 128009,
@@ -388,6 +390,11 @@ def rng_for(seed: str, domain: str) -> random.Random:
     return _rng_for(seed, domain)
 
 
+def home_dir(user: str) -> str:
+    """Absolute home directory of an account (root lives in /root, never /home/root)."""
+    return "/root" if user == "root" else f"/home/{user}"
+
+
 def _rand_hex(rng: random.Random, length: int) -> str:
     return "".join(rng.choice("0123456789abcdef") for _ in range(length))
 
@@ -430,7 +437,7 @@ def _resolve_models(
         if spec.hardware.raid_tb > 0:
             roots = ("/raid/models", "/raid/models", "/raid/hf", "/raid/llm/weights", "/raid/checkpoints/base")
         else:
-            roots = ("/opt/models", "/data/models", "/srv/models", f"/home/{admin_user}/models", "/models")
+            roots = ("/opt/models", "/data/models", "/srv/models", f"{home_dir(admin_user)}/models", "/models")
         model_path = f"{rng.choice(roots)}/{primary.rstrip('/').split('/')[-1]}"
     else:
         model_path = vllm.model_path
@@ -484,7 +491,9 @@ def _ollama_models(seed: str, has_gpu: bool, spec: PersonaSpec) -> list[str]:
 
 def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
     """Compile a PersonaSpec into a fully resolved, zero-static-tell profile dict."""
-    seed = generate_seed() if spec.seed == "auto" else spec.seed
+    seed = normalize_seed(spec.seed)
+    if seed == "auto":
+        seed = generate_seed()
     rng_id = _rng_for(seed, "identity")
     rng_hw = _rng_for(seed, "hardware")
     rng_os = _rng_for(seed, "os")
@@ -550,9 +559,9 @@ def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
 
     gpus: list[dict[str, Any]] = []
     if has_gpu:
-        bus_choices = list(_PCI_BUS_SLOTS[: max(spec.hardware.gpu.count, 1)])
-        for idx in range(spec.hardware.gpu.count):
-            bus = bus_choices[idx % len(bus_choices)]
+        # validate() caps the count at MAX_GPUS; strict zip refuses to reuse a bus.
+        count = spec.hardware.gpu.count
+        for idx, bus in zip(range(count), _PCI_BUS_SLOTS[:count], strict=True):
             gpus.append(
                 {
                     "index": idx,

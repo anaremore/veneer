@@ -191,6 +191,7 @@ class TestVersionStringCap(unittest.TestCase):
     def _transport(self) -> ssh_transport.HoneyPotSSHTransport:
         t = ssh_transport.HoneyPotSSHTransport()
         t.transport = MagicMock()
+        t.transport.disconnecting = False
         t._log = MagicMock()
         t.buf = b""
         return t
@@ -199,9 +200,12 @@ class TestVersionStringCap(unittest.TestCase):
         t = self._transport()
 
         with patch.object(t, "sendPacket") as send_packet:
-            t.dataReceived(b"A" * 4097)
+            t.dataReceived(b"A" * 8193)
 
-        self.assertEqual(send_packet.call_args.args[0], MSG_DISCONNECT)
+        # OpenSSH writes plain-text "Invalid SSH identification string.\r\n" and closes
+        # without an SSH_MSG_DISCONNECT packet.
+        send_packet.assert_not_called()
+        t.transport.write.assert_called_with(b"Invalid SSH identification string.\r\n")
         t.transport.loseConnection.assert_called_once()
 
 

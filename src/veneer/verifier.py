@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from veneer.decoys import ssh_fingerprint
+from veneer.entropy import home_dir
+from veneer.hostmodel import cpu_identity, data_mountpoints, is_amd, lsblk_size
 from veneer.vfs import (
     A_CONTENTS,
     A_TYPE,
@@ -99,6 +102,23 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
     # PCI dirs are only checked on POSIX since NTFS cannot hold ':' filenames)
     _check_gpu_topology(runtime_dir, honeyfs_dir, hw, report)
 
+    # 4b. Surfaces that describe the same fact must agree with each other
+    for ok_msg, problems in (
+        ("Storage layout consistent (lsblk, df, /proc/partitions, mounts)",
+         _storage_problems(profile, honeyfs_dir, txtcmds_dir)),
+        ("Root filesystem UUID consistent (fstab, cmdline)", _root_uuid_problems(honeyfs_dir)),
+        ("NFS mounts consistent (fstab, mounts)", _nfs_problems(honeyfs_dir)),
+        ("SSH login fingerprints match authorized_keys", _fingerprint_problems(honeyfs_dir)),
+        ("CPU identity consistent (vendor, family, microcode)", _cpu_problems(hw["cpu"], cpuinfo)),
+        ("Memory counters page-aligned and plausible", _meminfo_problems(hw, honeyfs_dir)),
+        ("TCP listeners consistent (ss, /proc/net/tcp)",
+         _listener_problems(honeyfs_dir, txtcmds_dir)),
+    ):
+        if problems:
+            report.errors.extend(problems)
+        else:
+            report.passed.append(ok_msg)
+
     # 5. Zero unrendered placeholders & zero banned static public canaries
     unrendered: list[str] = []
     leaked_canaries: list[str] = []
@@ -139,6 +159,124 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
     return report
 
 
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+
+
+def _size_kib(text: str) -> float:
+    unit = "KMGTP".find(text[-1:])
+    return float(text[:-1]) * 1024**unit if unit >= 0 else float(text) / 1024
+
+
+def _storage_problems(profile: dict, honeyfs: Path, txtcmds: Path) -> list[str]:
+    problems: list[str] = []
+    parts = {f[3]: int(f[2]) for f in map(str.split, _read(honeyfs / "proc/partitions").splitlines())
+             if len(f) == 4 and f[2].isdigit()}
+    lsblk: dict[str, tuple[str, str]] = {}
+    for line in _read(txtcmds / "usr/bin/lsblk").splitlines()[1:]:
+        f = line.lstrip("├└─│ ").split()
+        lsblk[f[0]] = (f[3], f[6] if len(f) > 6 else "")
+    if {n: lsblk_size(kib) for n, kib in parts.items()} != {n: s for n, (s, _) in lsblk.items()}:
+        problems.append(f"lsblk devices {sorted(lsblk)} do not match /proc/partitions {sorted(parts)}")
+
+    df = {f[5]: (f[0], f[1]) for f in map(str.split, _read(txtcmds / "bin/df").splitlines()[1:])}
+    mounts = {f[1]: f[0] for f in map(str.split, _read(honeyfs / "proc/mounts").splitlines())}
+    on_lsblk = {mnt: f"/dev/{name}" for name, (_, mnt) in lsblk.items() if mnt}
+    for label, table in (("df", {m: dev for m, (dev, _) in df.items()}), ("/proc/mounts", mounts)):
+        on_table = {m: dev for m, dev in table.items() if dev.startswith("/dev/")}
+        if on_table != on_lsblk:
+            problems.append(f"{label} block mounts {on_table} != lsblk {on_lsblk}")
+    for mnt, (dev, size) in df.items():
+        kib = parts.get(dev.removeprefix("/dev/"))
+        if kib and not 0.9 <= _size_kib(size) / kib <= 1.12:
+            problems.append(f"df size {size} of {mnt} does not fit {dev} ({lsblk_size(kib)})")
+
+    if ("/raid" in on_lsblk) != (int(profile["hardware"]["raid_tb"]) > 0):
+        problems.append("lsblk /raid array does not match profile raid_tb")
+    missing = [m for m in data_mountpoints(profile) if not (honeyfs / m.lstrip("/")).is_dir()]
+    if missing:
+        problems.append(f"mountpoint directories missing from honeyfs: {', '.join(missing)}")
+    return problems
+
+
+def _root_uuid_problems(honeyfs: Path) -> list[str]:
+    fstab = re.search(r"^UUID=(\S+)\s+/\s", _read(honeyfs / "etc/fstab"), re.M)
+    cmdline = re.search(r"\broot=UUID=(\S+)", _read(honeyfs / "proc/cmdline"))
+    if fstab and cmdline and fstab[1] != cmdline[1]:
+        return [f"root UUID differs: /etc/fstab {fstab[1]} vs /proc/cmdline {cmdline[1]}"]
+    return []
+
+
+def _nfs_problems(honeyfs: Path) -> list[str]:
+    fstab, mounts = (
+        {(f[0], f[1]) for f in map(str.split, _read(honeyfs / rel).splitlines())
+         if len(f) > 2 and f[2].startswith("nfs") and not f[0].startswith("#")}
+        for rel in ("etc/fstab", "proc/mounts")
+    )
+    if fstab != mounts:
+        return [f"NFS mounts differ: /etc/fstab {sorted(fstab)} vs /proc/mounts {sorted(mounts)}"]
+    return [f"NFS mountpoint {m} missing from honeyfs" for _, m in sorted(mounts)
+            if not (honeyfs / m.lstrip("/")).is_dir()]
+
+
+def _fingerprint_problems(honeyfs: Path) -> list[str]:
+    logins = {
+        m.groups()
+        for log in ("auth.log", "secure")
+        for m in re.finditer(r"Accepted publickey for (\S+) .*(SHA256:\S+)",
+                             _read(honeyfs / "var/log" / log))
+    }
+    problems = []
+    for user, fp in sorted(logins):
+        home = honeyfs / home_dir(user).lstrip("/")
+        keys = re.findall(r"^(?:ssh|ecdsa|sk)-\S+ \S+", _read(home / ".ssh/authorized_keys"), re.M)
+        if fp not in map(ssh_fingerprint, keys):
+            problems.append(f"auth log key {fp} for {user} is not in their authorized_keys")
+    return problems
+
+
+def _cpu_problems(cpu: dict, cpuinfo: str) -> list[str]:
+    def values(key: str) -> set[str]:
+        return set(re.findall(rf"^{key}\s*: (.*)$", cpuinfo, re.M))
+
+    want = cpu_identity(cpu)
+    problems = [
+        f"/proc/cpuinfo {key} {sorted(values(key))} is wrong for {cpu['model']} (expected {expected})"
+        for key, expected in (
+            ("vendor_id", cpu["vendor"]), ("model name", cpu["model"]), ("cpu family", want.family),
+            ("model", want.model), ("stepping", want.stepping), ("microcode", want.microcode),
+            ("address sizes", want.address_sizes),
+        )
+        if values(key) != {str(expected)}
+    ]
+    # Independent of the identity table: Intel server parts are family 6, AMD ones are not.
+    if any((fam == "6") == is_amd(cpu) for fam in values("cpu family")):
+        problems.append(f"/proc/cpuinfo family does not fit vendor {cpu['vendor']}")
+    return problems
+
+
+def _meminfo_problems(hw: dict, honeyfs: Path) -> list[str]:
+    mem = {k: int(v) for k, v in
+           re.findall(r"^(\w+):\s+(\d+) kB$", _read(honeyfs / "proc/meminfo"), re.M)}
+    total = mem.get("MemTotal", 0)
+    problems = [f"/proc/meminfo {k} ({v} kB) is not a multiple of 4 kB" for k, v in mem.items() if v % 4]
+    if not 0 < total < int(hw["ram_gb"]) * 1024 * 1024:
+        problems.append(f"/proc/meminfo MemTotal ({total} kB) lacks the kernel reservation")
+    if not mem.get("MemFree", 0) <= mem.get("MemAvailable", 0) <= total:
+        problems.append("/proc/meminfo MemFree <= MemAvailable <= MemTotal does not hold")
+    return problems
+
+
+def _listener_problems(honeyfs: Path, txtcmds: Path) -> list[str]:
+    ss = {f[3].replace("%lo", "") for f in map(str.split, _read(txtcmds / "usr/bin/ss").splitlines())
+          if f and f[0] == "LISTEN"}
+    tcp = set()
+    for ip, port in re.findall(r"^\s*\d+: ([0-9A-F]{8}):([0-9A-F]{4}) \S+ 0A ",
+                               _read(honeyfs / "proc/net/tcp"), re.M):
+        tcp.add(".".join(str(b) for b in reversed(bytes.fromhex(ip))) + f":{int(port, 16)}")
+    return [] if ss == tcp else [f"listeners differ: ss {sorted(ss)} vs /proc/net/tcp {sorted(tcp)}"]
+
+
 def _check_gpu_topology(
     runtime_dir: Path, honeyfs_dir: Path, hw: dict, report: VerifyReport
 ) -> None:
@@ -154,7 +292,7 @@ def _check_gpu_topology(
         leaks: list[str] = []
         if nvidia_proc.exists():
             leaks.append("honeyfs /proc/driver/nvidia/")
-        if (honeyfs_dir / "raid").exists():
+        if int(hw["raid_tb"]) == 0 and (honeyfs_dir / "raid").exists():
             leaks.append("honeyfs /raid/")
         if manifest_path.exists():
             leaks.append(GPU_MANIFEST_NAME)

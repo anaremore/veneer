@@ -359,9 +359,9 @@ def test_beacon_errors_never_leak_python_html(beacon: Any, handler_name: str) ->
 
 def test_beacon_error_bodies_are_framework_shaped(beacon: Any) -> None:
     cases = {
-        "VLLMHandler": (b"PATCH /v1/models HTTP/1.1\r\nHost: x\r\n\r\n", b'{"detail": "Method Not Allowed"}'),
+        "VLLMHandler": (b"PATCH /v1/models HTTP/1.1\r\nHost: x\r\n\r\n", b'{"detail":"Method Not Allowed"}'),
         "RayHandler": (b"PATCH /api/version HTTP/1.1\r\nHost: x\r\n\r\n", b"405: Method Not Allowed"),
-        "DockerAPIHandler": (b"PATCH /info HTTP/1.1\r\nHost: x\r\n\r\n", b'{"message": "page not found"}'),
+        "DockerAPIHandler": (b"PATCH /info HTTP/1.1\r\nHost: x\r\n\r\n", b'{"message":"page not found"}'),
         "DCGMHandler": (b"GARBAGE\r\n\r\n", b"400 Bad Request"),
     }
     for name, (payload, expected) in cases.items():
@@ -448,6 +448,80 @@ def test_beacon_renders_profile_hardware(beacon: Any, tmp_path: Path) -> None:
     assert smi.count("GPU ") == 4 and "H100" not in smi and gpus[2]["uuid"] in smi
 
 
+@pytest.mark.parametrize("preset", ["dgx-h100-8x", "gpu-infer-a100-4x", "workstation-rtx4090"])
+def test_beacon_nvidia_smi_on_compiled_profiles(beacon: Any, tmp_path: Path, preset: str) -> None:
+    path, prof = _write_profile(tmp_path, preset, "7" * 32)
+    beacon.load_profile_file(path)
+    gpus = prof["hardware"]["gpu"]["devices"]
+    total = gpus[0]["memory_mib"]
+
+    rows = beacon._synthesize_nvidia_smi(
+        ["--query-gpu=memory.used,memory.total,power.draw", "--format=csv,noheader,nounits"]
+    )
+    assert len(rows) == len(gpus)
+    for row in rows:
+        used, mem_total, watts = (float(x) for x in row.split(","))
+        assert 0 < used < mem_total == total
+        assert watts <= gpus[0]["tdp_watts"]
+    apps = beacon._synthesize_nvidia_smi(["--query-compute-apps=used_memory", "--format=csv,noheader,nounits"])
+    assert apps and all(0 < int(a) < total for a in apps)
+    table = "\n".join(beacon._synthesize_nvidia_smi([]))
+    assert table.count("Default |") == len(gpus) and f"/ {total}MiB" in table
+    assert any("FB Memory Usage" in ln for ln in beacon._synthesize_nvidia_smi(["-q"]))
+
+    # The rest of the host identity follows the profile too.
+    assert beacon._synthesize_shell_reply("uname -r").strip() == prof["os"]["kernel_version"]
+    environ = beacon._synthesize_shell_reply("env")
+    assert prof["canaries"]["vllm_api_key"] in environ
+    assert f"CUDA_VISIBLE_DEVICES={','.join(str(g['index']) for g in gpus)}\n" in environ
+
+
+def test_beacon_listeners_follow_profile_services(beacon: Any, tmp_path: Path) -> None:
+    path, prof = _write_profile(tmp_path, "gpu-infer-a100-4x", "8" * 32)
+    services = prof["services"]
+    services["vllm"].update(enabled=True, port=8080)  # takes the disabled MCP server's default
+    services["mcp"].update(enabled=False, port=8080)
+    services["ray"].update(enabled=True, port=18265)
+    path.write_text(json.dumps(prof), encoding="utf-8")
+    specs = {port: handler for port, handler, _ in beacon._listener_specs(beacon.load_profile_file(path))}
+    assert specs[8080] is beacon.VLLMHandler and specs[18265] is beacon.RayHandler
+    assert 8000 not in specs and 8265 not in specs
+
+    services["mcp"].update(enabled=True, port=9001)
+    path.write_text(json.dumps(prof), encoding="utf-8")
+    specs = {port: handler for port, handler, _ in beacon._listener_specs(beacon.load_profile_file(path))}
+    assert specs[9001] is beacon.MCPHandler
+    legacy = {port for port, _, _ in beacon._listener_specs(beacon.PROFILES["dgx-h100-01"])}
+    assert legacy == {9400, 8265, 8000, 11434, 2375, 8888, 8080}
+
+
+def test_beacon_head_ping_and_compact_json(beacon: Any) -> None:
+    def ask(handler: str, request: str) -> tuple[bytes, bytes]:
+        srv, port = _serve(getattr(beacon, handler))
+        try:
+            raw = _raw(port, f"{request} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head, body
+
+    for path in ("/_ping", "/v1.47/_ping"):
+        head, body = ask("DockerAPIHandler", f"HEAD {path}")
+        assert head.startswith(b"HTTP/1.1 200 ") and body == b""
+        for field in (b"Api-Version: 1.47", b"Ostype: linux", b"Docker-Experimental: false"):
+            assert field in head
+    assert ask("DockerAPIHandler", "GET /_ping")[1] == b"OK"
+    assert ask("DockerAPIHandler", "HEAD /info")[0].startswith(b"HTTP/1.1 404 ")
+    head, body = ask("OllamaHandler", "HEAD /")
+    assert head.startswith(b"HTTP/1.1 200 ") and b"Content-Length: 17" in head and body == b""
+    assert ask("VLLMHandler", "HEAD /v1/models")[0].startswith(b"HTTP/1.1 405 ")
+
+    for handler, path in (("DockerAPIHandler", "/version"), ("OllamaHandler", "/api/tags"), ("VLLMHandler", "/v1/models")):
+        text = ask(handler, f"GET {path}")[1].decode()
+        assert text.rstrip("\n") == json.dumps(json.loads(text), separators=(",", ":"), ensure_ascii=False)
+
+
 def test_beacon_cpu_profile_has_no_gpu_runtime(beacon: Any, tmp_path: Path) -> None:
     path, prof = _write_profile(tmp_path, "linux-server-cpu", "d" * 32)
     beacon.load_profile_file(path)
@@ -469,9 +543,9 @@ def test_beacon_cpu_profile_has_no_gpu_runtime(beacon: Any, tmp_path: Path) -> N
 
 # Runs inside a Twisted-capable interpreter; prints the server KEXINIT name-lists.
 _SSH_HARNESS = r'''
-import json, struct, sys
+import json, os, struct, sys, tempfile
 from twisted.conch.ssh import transport as conch
-from twisted.conch.ssh.common import getNS
+from twisted.conch.ssh.common import NS, getNS
 from twisted.internet.address import IPv4Address
 from twisted.internet.testing import StringTransport
 from cowrie.ssh.factory import CowrieSSHFactory
@@ -498,8 +572,52 @@ def kexinit(primes):
         "lists": [n.decode().split(",") if n else [] for n in names],
     }
 
+def talk(*chunks):
+    f = CowrieSSHFactory("shell", None)
+    f.privateKeys = {b"ssh-ed25519": None}
+    f.primes = None
+    f.ourVersionString = b"SSH-2.0-OpenSSH_8.9p1"
+    t = f.buildProtocol(IPv4Address("TCP", "198.51.100.7", 50022))
+    tr = StringTransport(peerAddress=IPv4Address("TCP", "198.51.100.7", 50022))
+    t.makeConnection(tr)
+    tr.clear()
+    for c in chunks:
+        t.dataReceived(c)
+    return {"out": tr.value().decode("latin-1"), "closed": tr.disconnecting}
+
+def packet(payload):
+    pad = 16 - (5 + len(payload)) % 8
+    return struct.pack(">IB", 1 + len(payload) + pad, pad) + payload + bytes(pad)
+
+no_common = b"\x14" + bytes(16) + b"".join(NS(x) for x in [b"nope-kex"] + [b"none"] * 7 + [b"", b""]) + bytes(5)
+
+def profile_error(text):
+    from cowrie.core.node_profile import node_hostname
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "profile.json")
+        if text is not None:
+            with open(path, "w") as fh:
+                fh.write(text)
+        os.environ["VENEER_PROFILE"] = path
+        try:
+            return node_hostname()
+        except Exception as exc:
+            return type(exc).__name__
+        finally:
+            del os.environ["VENEER_PROFILE"]
+
 S = conch.SSHServerTransport
 out = {
+    "ident": {
+        "garbage": talk(b"GET / HTTP/1.1\r\n", b"Host: x\r\n"),
+        "nul": talk(b"\x16\x03\x01\x00\x05"),
+        "old": talk(b"SSH-1.5-client\r\n"),
+        "max": talk(b"SSH-2.0-" + b"a" * 8184 + b"\r"),
+        "long": talk(b"SSH-2.0-" + b"a" * 8185),
+        "no_common_kex": talk(b"SSH-2.0-x\r\n" + packet(no_common)),
+        "kexinit_only": talk(b"SSH-2.0-x\r\n"),
+    },
+    "profile_errors": [profile_error(None), profile_error("{not json"), profile_error("[]")],
     "no_moduli": kexinit(None),
     "moduli": kexinit({2048: [(2, 0xFFFFFFFFFFFFFFC5)]}),
     "cls": {
@@ -614,6 +732,25 @@ def test_ssh_kexinit_is_openssh_aligned(ssh_kexinit: dict[str, Any]) -> None:
     assert cls["hostkeys"] == OPENSSH_HOSTKEYS
 
 
+def test_ssh_failures_match_openssh(ssh_kexinit: dict[str, Any]) -> None:
+    ident = ssh_kexinit["ident"]
+    invalid = {"out": "Invalid SSH identification string.\r\n", "closed": True}
+    assert ident["garbage"] == invalid  # answered once, later lines are ignored
+    assert ident["nul"] == invalid  # sshd does not wait for a newline after a NUL
+    assert ident["long"] == invalid
+    assert ident["max"] == {"out": "", "closed": False}  # 8192 bytes are still accepted
+    assert ident["old"] == {"out": "Protocol major versions differ.\r\n", "closed": True}
+    # A failed negotiation closes right after our KEXINIT, without a disconnect packet.
+    refused, normal = ident["no_common_kex"], ident["kexinit_only"]
+    assert refused["closed"] and not normal["closed"]
+    assert len(refused["out"]) == len(normal["out"]) > 0
+    assert "kex parts" not in refused["out"]
+
+
+def test_explicit_profile_must_load(ssh_kexinit: dict[str, Any]) -> None:
+    assert ssh_kexinit["profile_errors"] == ["FileNotFoundError", "RuntimeError", "RuntimeError"]
+
+
 # --------------------------------------------------------------------------
 # Served-model / process consistency (beacon, ps, docker)
 # --------------------------------------------------------------------------
@@ -685,7 +822,7 @@ print("@@JSON@@" + json.dumps({"commands": out}))
 """
 
 
-def test_ps_and_docker_follow_generated_process_table(tmp_path: Path) -> None:
+def test_ps_and_docker_follow_generated_process_table(beacon: Any, tmp_path: Path) -> None:
     from veneer.procs import render_cmdoutput
 
     path, prof = _write_profile(tmp_path, "dgx-h100-8x", "e" * 32)
@@ -699,7 +836,7 @@ def test_ps_and_docker_follow_generated_process_table(tmp_path: Path) -> None:
     init = next(p for p in table if int(p["PID"]) == 1)
 
     container = vllm["container_name"]
-    cmds = ["ps -ef", f"docker logs {container}", f"docker inspect {container}"]
+    cmds = ["ps -ef", f"docker logs {container}", f"docker inspect {container}", "docker ps", "docker images"]
     out = _run_cowrie(path, tmp_path, _PS_HARNESS, [str(cmd_path), json.dumps(cmds)])["commands"]
 
     rows = [ln.split(None, 7) for ln in out["ps -ef"].splitlines()[1:] if ln.strip()]
@@ -720,6 +857,21 @@ def test_ps_and_docker_follow_generated_process_table(tmp_path: Path) -> None:
         assert "Llama-3.1-70B-Instruct" not in logs
     inspect = json.loads(out[f"docker inspect {container}"])
     assert inspect[0]["State"]["Pid"] == int(api["PID"])
+
+    # The Docker API reports the same objects as the CLI, and no fleet-wide constants.
+    beacon.load_profile_file(path)
+    api_ctrs = {c["Names"][0]: c["Id"] for c in _serve_get_json(beacon, "DockerAPIHandler", "/containers/json")}
+    assert inspect[0]["Id"] == api_ctrs[f"/{container}"]
+    assert all(cid[:12] in out["docker ps"] for cid in api_ctrs.values())
+    for img in _serve_get_json(beacon, "DockerAPIHandler", "/images/json"):
+        assert img["Id"].removeprefix("sha256:")[:12] in out["docker images"]
+    kernel = _serve_get_json(beacon, "JupyterHandler", "/api/kernels")[0]["id"]
+    token = beacon._canary_token("mcp")
+    other, _ = _write_profile(tmp_path, "dgx-h100-8x", "f" * 32)
+    beacon.load_profile_file(other)
+    assert not set(api_ctrs.values()) & {c["Id"] for c in beacon._builtin_containers()}
+    assert kernel != _serve_get_json(beacon, "JupyterHandler", "/api/kernels")[0]["id"]
+    assert token.rsplit("_", 1)[1] != beacon._canary_token("mcp").rsplit("_", 1)[1]
 
 
 _PLUGIN_HARNESS = """

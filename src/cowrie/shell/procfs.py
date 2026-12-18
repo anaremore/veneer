@@ -632,10 +632,10 @@ def _meminfo_base(protocol: Any) -> bytes:
     base_free = vals.get("MemFree", total_kb // 2)
     base_cached = vals.get("Cached", total_kb // 7)
     base_buf = vals.get("Buffers", 5_242_880)
-    new_free = max(64_000_000, min(total_kb - 300_000_000, base_free + free_delta))
-    new_cached = max(64_000_000, min(total_kb // 3, base_cached + cache_delta))
-    new_buf = max(1_048_576, base_buf + buf_delta)
-    new_avail = min(total_kb - 128_000_000, new_free + int(new_cached * 0.92) + new_buf)
+    new_free = max(64_000_000, min(total_kb - 300_000_000, base_free + free_delta)) & ~3
+    new_cached = max(64_000_000, min(total_kb // 3, base_cached + cache_delta)) & ~3
+    new_buf = max(1_048_576, base_buf + buf_delta) & ~3
+    new_avail = min(total_kb - 128_000_000, new_free + int(new_cached * 0.92) + new_buf) & ~3
 
     updates: dict[bytes, int] = {
         b"MemFree": new_free,

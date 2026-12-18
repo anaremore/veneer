@@ -9,7 +9,7 @@ from pathlib import Path
 from veneer.auditor import audit_logs
 from veneer.compiler import compile_persona
 from veneer.entropy import generate_seed
-from veneer.schema import load_persona, save_persona
+from veneer.schema import load_persona, normalize_seed, save_persona
 from veneer.verifier import verify_runtime
 
 
@@ -53,7 +53,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 1
 
     spec = load_persona(preset_file)
-    spec.seed = args.seed or generate_seed()
+    seed = normalize_seed(args.seed)
+    spec.seed = generate_seed() if seed == "auto" else seed
     save_persona(spec, out)
     print(f"Initialized {out} from preset '{args.preset}' with unique seed {spec.seed}.")
     print(f"Next: edit {out} if desired, then run `veneer build -c {out}`.")
@@ -125,7 +126,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print("Top failed commands (potential tells):")
         for cmd, count in summary.failed_commands.most_common(10):
             print(f"  {count:>5}  {cmd}")
-    return 0
+    for path in summary.missing_paths:
+        print(f"[WARN] audit input not found, results are incomplete: {path}", file=sys.stderr)
+    return 1 if summary.missing_paths else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -163,7 +166,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_audit = sub.add_parser("audit", help="Audit JSONL logs for tells and canary hits.")
     p_audit.add_argument("--log", nargs="+", required=True, help="Path(s) to JSONL log files.")
-    p_audit.add_argument("--canaries", default="runtime/canaries.json", help="Canary manifest path.")
+    p_audit.add_argument("--canaries", default="runtime/canaries.json",
+                         help="Canary manifest path (pass '' to skip canary matching).")
     p_audit.set_defaults(func=cmd_audit)
 
     return parser
@@ -172,7 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except ValueError as exc:  # invalid persona, paths or JSON: user error, not a crash
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +11,20 @@ import yaml
 
 _HOSTNAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-_SUBNET_PREFIX_RE = re.compile(r"^(10\.\d{1,3}|172\.(1[6-9]|2\d|3[01])|192\.168)$")
+_SUBNET_PREFIX_RE = re.compile(r"^(10\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])|172\.(1[6-9]|2\d|3[01])|192\.168)$")
+
+_CUDA_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}$")
+
+# One distinct PCI bus slot per GPU; no shipping server exposes more.
+MAX_GPUS = 16
 
 SUPPORTED_OS_PROFILES = ("ubuntu-22.04", "ubuntu-24.04", "debian-12", "rocky-9")
+
+
+def normalize_seed(seed: Any) -> str:
+    """Null and blank seeds mean "auto"; anything else is used verbatim as a string."""
+    text = "" if seed is None else str(seed)
+    return text if text.strip() else "auto"
 
 
 @dataclass
@@ -132,19 +143,20 @@ class PersonaSpec:
     def validate(self) -> list[str]:
         """Validate schema and return non-fatal stealth warnings. Raises ValueError on errors."""
         warnings: list[str] = []
+        _check_types(self)
 
         if self.os_profile not in SUPPORTED_OS_PROFILES:
             raise ValueError(
                 f"Unsupported os_profile {self.os_profile!r}; choose from {SUPPORTED_OS_PROFILES}"
             )
 
-        if self.identity.hostname != "auto" and not _HOSTNAME_RE.match(self.identity.hostname):
+        if self.identity.hostname != "auto" and not _HOSTNAME_RE.fullmatch(self.identity.hostname):
             raise ValueError(f"Invalid hostname: {self.identity.hostname!r}")
 
-        if self.identity.admin_user != "auto" and not _USERNAME_RE.match(self.identity.admin_user):
+        if self.identity.admin_user != "auto" and not _USERNAME_RE.fullmatch(self.identity.admin_user):
             raise ValueError(f"Invalid admin_user: {self.identity.admin_user!r}")
 
-        if self.identity.subnet_prefix != "auto" and not _SUBNET_PREFIX_RE.match(
+        if self.identity.subnet_prefix != "auto" and not _SUBNET_PREFIX_RE.fullmatch(
             self.identity.subnet_prefix
         ):
             raise ValueError(
@@ -154,16 +166,31 @@ class PersonaSpec:
         vllm = self.services.vllm
         if vllm.model_path != "auto" and not vllm.model_path.startswith("/"):
             raise ValueError(f"services.vllm.model_path must be absolute or 'auto': {vllm.model_path!r}")
-        if vllm.container_name != "auto" and not re.match(r"^[A-Za-z0-9][\w.-]{0,127}$",
-                                                           vllm.container_name):
+        # These values become honeyfs path components.
+        cuda = self.hardware.gpu.cuda_version
+        for name, value in (("services.vllm.model_path", vllm.model_path),
+                            ("services.vllm.secondary_model", vllm.secondary_model),
+                            ("hardware.gpu.cuda_version", cuda)):
+            if ".." in re.split(r"[/\\]", value) or "\0" in value:
+                raise ValueError(f"{name} must not contain '..' path segments: {value!r}")
+        if cuda and not _CUDA_VERSION_RE.fullmatch(cuda):
+            raise ValueError(f"Invalid hardware.gpu.cuda_version {cuda!r} (expected e.g. '12.4')")
+        if vllm.container_name != "auto" and not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,127}",
+                                                              vllm.container_name):
             raise ValueError(f"Invalid services.vllm.container_name: {vllm.container_name!r}")
 
         if self.hardware.ram_gb < 1:
             raise ValueError("hardware.ram_gb must be >= 1")
+        if self.hardware.disk_gb < 1:
+            raise ValueError("hardware.disk_gb must be >= 1")
+        if self.hardware.raid_tb < 0:
+            raise ValueError("hardware.raid_tb must be >= 0")
         if self.hardware.total_vcpus < 1:
             raise ValueError("hardware.cpu must provide at least 1 vCPU")
         if self.hardware.gpu.enabled and self.hardware.gpu.count < 1:
             raise ValueError("hardware.gpu.count must be >= 1 when gpu.enabled is true")
+        if self.hardware.gpu.count > MAX_GPUS:
+            raise ValueError(f"hardware.gpu.count must be <= {MAX_GPUS}")
         if not self.hardware.gpu.enabled and self.services.dcgm.enabled:
             raise ValueError("services.dcgm cannot be enabled on a non-GPU persona")
         if not self.hardware.gpu.enabled and self.services.vllm.enabled:
@@ -208,29 +235,60 @@ class PersonaSpec:
         return warnings
 
 
-def _merge_dataclass(cls: type[Any], data: dict[str, Any] | None) -> Any:
-    if not data:
-        return cls()
-    kwargs: dict[str, Any] = {}
-    for key, value in data.items():
+_SCALAR_TYPES: dict[str, tuple[type, ...]] = {
+    "str": (str,), "int": (int,), "float": (int, float), "bool": (bool,),
+}
+
+
+def _check_types(obj: Any, prefix: str = "") -> None:
+    """Reject wrongly typed scalars (unquoted ``10.40`` is the float 10.4, not a subnet)."""
+    for f in fields(obj):
+        value, name = getattr(obj, f.name), f"{prefix}{f.name}"
+        if is_dataclass(value):
+            _check_types(value, f"{name}.")
+            continue
+        allowed = _SCALAR_TYPES.get(str(f.type))
+        if allowed is None or name == "seed":  # any scalar seed is fine, see normalize_seed
+            continue
+        if not isinstance(value, allowed) or (isinstance(value, bool) and f.type != "bool"):
+            hint = " (quote it in YAML)" if f.type == "str" else ""
+            raise ValueError(f"{name} must be of type {f.type}{hint}, got {value!r}")
+
+
+def _mapping(data: Any, name: str) -> dict[str, Any]:
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{name} must be a mapping, got {data!r}")
+    return dict(data)
+
+
+def _merge_dataclass(cls: type[Any], data: Any) -> Any:
+    kwargs = _mapping(data, cls.__name__)
+    for key in kwargs:
         if key not in cls.__dataclass_fields__:
             raise ValueError(f"Unknown field {key!r} for {cls.__name__}")
-        kwargs[key] = value
     return cls(**kwargs)
 
 
 def load_persona(path: Path) -> PersonaSpec:
     """Load and validate a persona.yaml file."""
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"Expected YAML mapping in {path}")
+    unknown = sorted(str(k) for k in raw if k not in PersonaSpec.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"Unknown top-level keys in {path}: {unknown}")
 
-    hw_raw = dict(raw.get("hardware") or {})
-    cpu = _merge_dataclass(CpuSpec, hw_raw.pop("cpu", None))
-    gpu = _merge_dataclass(GpuSpec, hw_raw.pop("gpu", None))
-    hardware = HardwareSpec(cpu=cpu, gpu=gpu, **hw_raw)
+    hw_raw = _mapping(raw.get("hardware"), "hardware")
+    hw_raw["cpu"] = _merge_dataclass(CpuSpec, hw_raw.get("cpu"))
+    hw_raw["gpu"] = _merge_dataclass(GpuSpec, hw_raw.get("gpu"))
+    hardware = _merge_dataclass(HardwareSpec, hw_raw)
 
-    svc_raw = dict(raw.get("services") or {})
+    svc_raw = _mapping(raw.get("services"), "services")
     services = ServicesSpec(
         ssh=_merge_dataclass(SshServiceSpec, svc_raw.pop("ssh", None)),
         vllm=_merge_dataclass(VllmServiceSpec, svc_raw.pop("vllm", None)),
@@ -240,16 +298,16 @@ def load_persona(path: Path) -> PersonaSpec:
         dcgm=_merge_dataclass(BeaconEndpointSpec, svc_raw.pop("dcgm", None)),
         ollama=_merge_dataclass(BeaconEndpointSpec, svc_raw.pop("ollama", None)),
         mcp=_merge_dataclass(BeaconEndpointSpec, svc_raw.pop("mcp", None)),
-        elf_emulation=bool(svc_raw.pop("elf_emulation", True)),
+        elf_emulation=svc_raw.pop("elf_emulation", True),
     )
     if svc_raw:
-        raise ValueError(f"Unknown services keys: {sorted(svc_raw)}")
+        raise ValueError(f"Unknown services keys: {sorted(map(str, svc_raw))}")
 
     identity = _merge_dataclass(IdentitySpec, raw.get("identity"))
 
     spec = PersonaSpec(
         preset=str(raw.get("preset", "custom")),
-        seed=str(raw.get("seed", "auto")),
+        seed=normalize_seed(raw.get("seed")),
         os_profile=str(raw.get("os_profile", "ubuntu-22.04")),
         identity=identity,
         hardware=hardware,

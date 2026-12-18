@@ -8,10 +8,12 @@ are listed.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from datetime import UTC, datetime, tzinfo
 from typing import Any
 
+from veneer.entropy import home_dir
 from veneer.entropy import rng_for as _rng_for
 
 
@@ -70,10 +72,10 @@ def persistenced_user(profile: dict[str, Any]) -> str:
 
 def python_bin(profile: dict[str, Any]) -> str:
     rng = _rng_for(profile["seed"], "python-bin")
-    admin = profile["identity"]["admin_user"]
+    home = home_dir(profile["identity"]["admin_user"])
     return rng.choice(
-        ("/opt/conda/bin/python3", "/usr/bin/python3", f"/home/{admin}/.venv/bin/python3",
-         f"/home/{admin}/miniconda3/envs/serve/bin/python", "/opt/venv/bin/python3")
+        ("/opt/conda/bin/python3", "/usr/bin/python3", f"{home}/.venv/bin/python3",
+         f"{home}/miniconda3/envs/serve/bin/python", "/opt/venv/bin/python3")
     )
 
 
@@ -212,7 +214,8 @@ def build_process_table(profile: dict[str, Any], now: float | None = None) -> li
             f"--host 0.0.0.0 --port {vllm['port']}"
         )
         if in_docker:
-            cid = "".join(rng.choice("0123456789abcdef") for _ in range(64))
+            seed = str(profile.get("seed", "0"))
+            cid = hashlib.sha256(f"veneer:{seed}:container:vllm".encode()).hexdigest()
             add("root", f"/usr/bin/containerd-shim-runc-v2 -namespace moby -id {cid} "
                 "-address /run/containerd/containerd.sock", "Sl", 720000, 12500, 0.0, started - 2)
             user, py = "root", "python3"

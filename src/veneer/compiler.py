@@ -591,7 +591,7 @@ def compile_persona(
     (out_txtcmds / "usr" / "bin" / "lsblk").write_text(render_lsblk(profile), encoding="utf-8")
     (out_txtcmds / "bin" / "df").write_text(render_df(profile), encoding="utf-8")
 
-    # 4. Procedural cmdoutput.json (ps table); cowrie.cfg + docker-compose.override.yml
+    # 4. Procedural cmdoutput.json (ps table); ssh.cfg + docker-compose.override.yml
     (runtime_dir / "cmdoutput.json").write_text(
         json.dumps(cmdoutput, indent=2) + "\n", encoding="utf-8"
     )
@@ -616,7 +616,7 @@ def compile_persona(
     # 7. Per-deployment SSH host keys (kept across rebuilds; never shared)
     ensure_host_keys(runtime_dir, comment=f"root@{ident['hostname']}")
 
-    (runtime_dir / "cowrie.cfg").write_text(
+    (runtime_dir / "ssh.cfg").write_text(
         _render_cowrie_cfg(profile, runtime_dir, data_dir), encoding="utf-8"
     )
     (runtime_dir / "docker-compose.override.yml").write_text(

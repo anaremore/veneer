@@ -4,11 +4,12 @@
 Configuration is driven entirely by environment variables so the same script
 works under Docker, systemd, and a local dev checkout:
 
-  COWRIE_CFG          Path to the compiled ``runtime/cowrie.cfg``
-                      (default: ``<repo>/runtime/cowrie.cfg`` if present).
+  VENEER_SSH_CFG      Path to the compiled ``runtime/ssh.cfg``
+                      (default: ``<repo>/runtime/ssh.cfg`` if present; legacy
+                      ``COWRIE_CFG`` is also supported as a fallback).
   VENEER_PROFILE      Path to the compiled ``runtime/profile.json``
-                      (default: ``profile.json`` next to ``COWRIE_CFG``).
-  VENEER_RUNTIME_DIR  Optional. Re-root all runtime paths in cowrie.cfg here
+                      (default: ``profile.json`` next to ``VENEER_SSH_CFG``).
+  VENEER_RUNTIME_DIR  Optional. Re-root all runtime paths in ssh.cfg here
                       (used in containers, where host paths baked in by
                       ``veneer build`` do not exist).
   VENEER_DATA_DIR     Optional. Re-root all log/download/tty/state paths here.
@@ -38,17 +39,21 @@ def _env_path(name: str) -> Path | None:
 
 
 def _resolve_cfg() -> Path | None:
-    cfg = _env_path("COWRIE_CFG")
-    if cfg is not None:
-        if not cfg.is_file():
-            sys.exit(f"[veneer] COWRIE_CFG points to a missing file: {cfg}")
-        return cfg
-    default = ROOT / "runtime" / "cowrie.cfg"
-    return default if default.is_file() else None
+    for var in ("VENEER_SSH_CFG", "COWRIE_CFG"):
+        cfg = _env_path(var)
+        if cfg is not None:
+            if not cfg.is_file():
+                sys.exit(f"[veneer] {var} points to a missing file: {cfg}")
+            return cfg
+    for name in ("ssh.cfg", "cowrie.cfg"):
+        default = ROOT / "runtime" / name
+        if default.is_file():
+            return default
+    return None
 
 
 def _apply_config(cfg_path: Path | None) -> list[Path]:
-    """Overlay the compiled cowrie.cfg onto the shared CowrieConfig object.
+    """Overlay the compiled ssh.cfg onto the shared CowrieConfig object.
 
     Cowrie modules import ``CowrieConfig`` by reference, so mutating it here,
     before twistd loads the plugin, is sufficient. Returns data dirs to create.

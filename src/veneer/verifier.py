@@ -48,7 +48,7 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
     runtime_dir = runtime_dir.resolve()
 
     profile_path = runtime_dir / "profile.json"
-    cfg_path = runtime_dir / "cowrie.cfg"
+    cfg_path = runtime_dir / "ssh.cfg"
     honeyfs_dir = runtime_dir / "honeyfs"
     txtcmds_dir = runtime_dir / "txtcmds"
     canaries_path = runtime_dir / "canaries.json"
@@ -66,14 +66,14 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
     services = profile["services"]
     cfg_text = cfg_path.read_text(encoding="utf-8")
 
-    # 1. Hostname consistency across profile, cowrie.cfg, /etc/hostname, /etc/hosts
+    # 1. Hostname consistency across profile, ssh.cfg, /etc/hostname, /etc/hosts
     etc_hostname = (honeyfs_dir / "etc" / "hostname").read_text(encoding="utf-8").strip()
     if etc_hostname != ident["hostname"]:
         report.errors.append(
             f"/etc/hostname ({etc_hostname!r}) != profile hostname ({ident['hostname']!r})"
         )
     elif f"hostname = {ident['hostname']}" not in cfg_text:
-        report.errors.append("cowrie.cfg hostname does not match profile.json")
+        report.errors.append("ssh.cfg hostname does not match profile.json")
     else:
         report.passed.append(f"Hostname consistent across all layers ({ident['hostname']})")
 
@@ -82,7 +82,7 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
     if os_info["pretty_name"] not in os_release:
         report.errors.append("/etc/os-release does not match compiled OS profile")
     elif f"version = {os_info['ssh_banner']}" not in cfg_text:
-        report.errors.append("cowrie.cfg SSH banner does not match compiled OS profile")
+        report.errors.append("ssh.cfg SSH banner does not match compiled OS profile")
     else:
         report.passed.append(f"OS & OpenSSH banner consistent ({os_info['profile']})")
 

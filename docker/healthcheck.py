@@ -44,7 +44,11 @@ def _profile() -> dict:
 
 
 def _ssh_ports() -> set[int]:
-    cfg_path = Path(os.environ.get("COWRIE_CFG", RUNTIME / "cowrie.cfg"))
+    cfg_path = Path(
+        os.environ.get("VENEER_SSH_CFG")
+        or os.environ.get("COWRIE_CFG")
+        or (RUNTIME / "ssh.cfg")
+    )
     parser = configparser.ConfigParser(interpolation=None)
     parser.read(cfg_path, encoding="utf-8")
     endpoints = parser.get("ssh", "listen_endpoints", fallback="")

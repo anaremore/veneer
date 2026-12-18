@@ -23,7 +23,7 @@ Threat actors, botnet operators, and internet scanners like Shodan and Censys ha
 **Veneer breaks this cycle with a procedural persona compiler:**
 
 - **One `persona.yaml`, infinite unique sensors**: Each deployment starts with `veneer init`, which mints a unique 128-bit hex seed. SHA-256 domain-separated RNG streams deterministically derive the sensor's hostname, internal RFC1918 subnet, bastion IPs, admin username, `/etc/machine-id`, MAC address, chassis serial, GPU UUIDs, PCI bus topology, jittered boot uptime, filesystem timestamps, and private canary tokens.
-- **Cross-surface parity**: The compiled `runtime/profile.json` drives *every* protocol surface simultaneously—SSH/SFTP (`cowrie.cfg`, `/etc/*`, `/proc/*`, `txtcmds/*`) and all enabled HTTP beacons (vLLM, Docker Engine, Ray, JupyterLab, Ollama, NVIDIA DCGM Exporter, MCP). An attacker who enumerates Docker on `:2375` or vLLM on `:8000` sees the exact same hostname, GPU UUIDs, container name, and model paths when they pivot into SSH.
+- **Cross-surface parity**: The compiled `runtime/profile.json` drives *every* protocol surface simultaneously—SSH/SFTP (`ssh.cfg`, `/etc/*`, `/proc/*`, `txtcmds/*`) and all enabled HTTP beacons (vLLM, Docker Engine, Ray, JupyterLab, Ollama, NVIDIA DCGM Exporter, MCP). An attacker who enumerates Docker on `:2375` or vLLM on `:8000` sees the exact same hostname, GPU UUIDs, container name, and model paths when they pivot into SSH.
 - **Built-in pre-flight & post-deployment auditing**: `veneer verify` catches cross-surface mismatches, unrendered placeholders, leaked public canaries, and "kitchen sink" port signatures *before* a sensor touches the internet. `veneer audit` analyzes live JSONL telemetry for `command not found` tells and canary exfiltration.
 
 ---
@@ -143,7 +143,7 @@ Flags: `--preset NAME` (default `dgx-h100-8x`), `-o/--output PATH` (default `per
 
 ### `veneer build`
 
-Compiles `persona.yaml` into a self-contained `runtime/` bundle (`profile.json`, `canaries.json`, `cowrie.cfg`, `honeyfs/`, `txtcmds/`, `docker-compose.override.yml`).
+Compiles `persona.yaml` into a self-contained `runtime/` bundle (`profile.json`, `canaries.json`, `ssh.cfg`, `honeyfs/`, `txtcmds/`, `docker-compose.override.yml`).
 
 ```console
 $ veneer build -c persona.yaml -o runtime

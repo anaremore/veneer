@@ -295,7 +295,9 @@ def beacon(tmp_path: Path) -> Any:
 def _serve(handler: type) -> tuple[ThreadingHTTPServer, int]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
     return srv, srv.server_address[1]
 
 

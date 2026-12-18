@@ -20,6 +20,21 @@ _LEGACY_VLLM = {
 }
 
 
+def seeded_hex(label: str) -> str:
+    """
+    64 hex digits unique to this deployment. scripts/gpu_ai_beacon.py derives
+    its Docker object ids the same way, so `docker ps` over SSH and the Docker
+    API report the same containers and images.
+    """
+    seed = veneer_profile().get("seed") or f"legacy:{node_hostname()}"
+    return hashlib.sha256(f"veneer:{seed}:{label}".encode()).hexdigest()
+
+
+def _service_port(name: str, default: int) -> int:
+    svc = veneer_profile().get("services", {}).get(name) or {}
+    return int(svc.get("port") or default)
+
+
 def _vllm_row(server: Any) -> dict[str, Any] | None:
     """The vLLM api_server entry of the host's process list (cmdoutput.json)."""
     for p in getattr(server, "process", None) or []:
@@ -109,6 +124,8 @@ class Command_docker(HoneyPotCommand):
             return
 
         sub = self.args[0]
+        vllm_id = seeded_hex("container:vllm")
+        dcgm_id = seeded_hex("container:dcgm")
         if sub in ("-v", "--version", "version"):
             self.write("Docker version 27.3.1, build ce12230\n")
             return
@@ -119,18 +136,22 @@ class Command_docker(HoneyPotCommand):
                     "CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES\n"
                 )
                 return
+            vllm_port = vllm_runtime(self.protocol.user.server)["port"]
+            dcgm_port = _service_port("dcgm", 9400)
+            vllm_map = f"127.0.0.1:{vllm_port}->{vllm_port}/tcp"
+            dcgm_map = f"127.0.0.1:{dcgm_port}->{dcgm_port}/tcp"
             self.write(
                 "CONTAINER ID   IMAGE                                        COMMAND                  CREATED       STATUS       PORTS                       NAMES\n"
-                f"7c91e4a2b810   nvcr.io/nvidia/vllm:24.09-py3                \"python3 -m vllm.ent…\"   3 days ago    Up 3 days    127.0.0.1:8000->8000/tcp    {node_vllm_container()}\n"
-                "3a44d10f9e22   nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8       \"/usr/bin/dcgm-expor…\"   5 weeks ago   Up 5 weeks   127.0.0.1:9400->9400/tcp    dcgm-exporter\n"
+                f"{vllm_id[:12]}   nvcr.io/nvidia/vllm:24.09-py3                \"python3 -m vllm.ent…\"   3 days ago    Up 3 days    {vllm_map:<27} {node_vllm_container()}\n"
+                f"{dcgm_id[:12]}   nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8       \"/usr/bin/dcgm-expor…\"   5 weeks ago   Up 5 weeks   {dcgm_map:<27} dcgm-exporter\n"
             )
             return
 
         if sub == "logs":
             target = self.args[-1] if len(self.args) > 1 else ""
-            if gpu_host and (target == node_vllm_container() or "vllm" in target or target.startswith("7c91")):
+            if gpu_host and (target == node_vllm_container() or "vllm" in target or (target and vllm_id.startswith(target))):
                 self.write(_vllm_log(vllm_runtime(self.protocol.user.server)))
-            elif gpu_host and ("dcgm" in target or target.startswith("3a44")):
+            elif gpu_host and ("dcgm" in target or (target and dcgm_id.startswith(target))):
                 self.write(
                     "time=\"2026-11-02T09:15:02Z\" level=info msg=\"Starting dcgm-exporter\"\n"
                     "time=\"2026-11-02T09:15:03Z\" level=info msg=\"DCGM successfully initialized!\"\n"
@@ -149,7 +170,7 @@ class Command_docker(HoneyPotCommand):
                 self.exit_code = 1
                 return
             self.write(
-                f'[{{"Id":"7c91e4a2b810f3c91a2e","Name":"/{node_vllm_container()}","State":{{"Status":"running","Running":true,"Pid":{vllm_runtime(self.protocol.user.server)["pid"]}}},"HostConfig":{{"Runtime":"nvidia"}}}}]\n'
+                f'[{{"Id":"{vllm_id}","Name":"/{node_vllm_container()}","State":{{"Status":"running","Running":true,"Pid":{vllm_runtime(self.protocol.user.server)["pid"]}}},"HostConfig":{{"Runtime":"nvidia"}}}}]\n'
             )
             return
 
@@ -159,9 +180,9 @@ class Command_docker(HoneyPotCommand):
                 return
             self.write(
                 "REPOSITORY                           TAG         IMAGE ID       CREATED        SIZE\n"
-                "nvcr.io/nvidia/vllm                  24.09-py3   9b42c81f0a11   5 weeks ago    18.4GB\n"
-                "nvcr.io/nvidia/pytorch               24.09-py3   4e19a72b3d04   6 weeks ago    21.8GB\n"
-                "nvcr.io/nvidia/k8s/dcgm-exporter     3.3.8       1f88e30c6a92   2 months ago   642MB\n"
+                f"nvcr.io/nvidia/vllm                  24.09-py3   {seeded_hex('image:vllm')[:12]}   5 weeks ago    18.4GB\n"
+                f"nvcr.io/nvidia/pytorch               24.09-py3   {seeded_hex('image:pytorch')[:12]}   6 weeks ago    21.8GB\n"
+                f"nvcr.io/nvidia/k8s/dcgm-exporter     3.3.8       {seeded_hex('image:dcgm')[:12]}   2 months ago   642MB\n"
             )
             return
 

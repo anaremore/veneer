@@ -11,8 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from veneer.decoys import generate_decoys, peer_hostnames, purge_static_decoys, write_tree
-from veneer.entropy import resolve_profile
+from veneer.entropy import home_dir, resolve_profile
 from veneer.hostkeys import HOST_KEY_TYPES, ensure_host_keys, host_key_paths
+from veneer.hostmodel import (
+    cpu_identity,
+    data_mountpoints,
+    is_amd,
+    render_df,
+    render_lsblk,
+    render_meminfo,
+    render_ss,
+)
 from veneer.procs import render_cmdoutput
 from veneer.schema import PersonaSpec
 from veneer.vfs import (
@@ -65,85 +74,87 @@ def _render_os_release(os_info: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _cpu_flags(cpu: dict[str, Any]) -> str:
+    if is_amd(cpu):
+        return _CPU_FLAGS_AMD
+    absent = {106: {"avx512_bf16"}, 85: {"avx512_bf16", "avx512ifma", "sha_ni"}}
+    drop = absent.get(cpu_identity(cpu).model, set())
+    return " ".join(f for f in _CPU_FLAGS_INTEL.split() if f not in drop)
+
+
 def _render_cpuinfo(hw: dict[str, Any]) -> str:
     cpu = hw["cpu"]
     total = int(cpu["total_vcpus"])
-    cores_per_socket = int(cpu["cores_per_socket"])
-    threads_per_core = int(cpu["threads_per_core"])
-    vendor = cpu["vendor"]
-    model = cpu["model"]
+    cores = int(cpu["cores_per_socket"])
+    threads = int(cpu["threads_per_core"])
+    phys_total = cores * int(cpu["sockets"])
+    siblings = cores * threads
     mhz = float(cpu["mhz"])
-    flags = _CPU_FLAGS_AMD if "AMD" in vendor else _CPU_FLAGS_INTEL
-    siblings = cores_per_socket * threads_per_core
+    amd = is_amd(cpu)
+    cid = cpu_identity(cpu)
+    flags = _cpu_flags(cpu)
+    # Linux reports the per-core L2 as "cache size" on AMD and the shared L3 on Intel.
+    cache_kb = cid.l2_kb if amd else cid.l3_kb_per_core * cores
+    apic_shift = (siblings - 1).bit_length()
 
     blocks: list[str] = []
     for i in range(total):
-        phys_id = i // siblings
-        core_id = (i % siblings) % cores_per_socket
+        # Linux enumerates the first thread of every core, then the SMT siblings.
+        thread, core = divmod(i, phys_total)
+        phys_id, core_id = divmod(core, cores)
+        apicid = (phys_id << apic_shift) | (core_id * threads + thread)
         blocks.append(
             f"processor\t: {i}\n"
-            f"vendor_id\t: {vendor}\n"
-            f"cpu family\t: {'25' if 'AMD' in vendor else '6'}\n"
-            f"model\t\t: {'1' if 'AMD' in vendor else '143'}\n"
-            f"model name\t: {model}\n"
-            f"stepping\t: 8\n"
-            f"microcode\t: 0x2b0005c0\n"
+            f"vendor_id\t: {cpu['vendor']}\n"
+            f"cpu family\t: {cid.family}\n"
+            f"model\t\t: {cid.model}\n"
+            f"model name\t: {cpu['model']}\n"
+            f"stepping\t: {cid.stepping}\n"
+            f"microcode\t: {cid.microcode}\n"
             f"cpu MHz\t\t: {mhz:.3f}\n"
-            f"cache size\t: 107520 KB\n"
+            f"cache size\t: {cache_kb} KB\n"
             f"physical id\t: {phys_id}\n"
             f"siblings\t: {siblings}\n"
             f"core id\t\t: {core_id}\n"
-            f"cpu cores\t: {cores_per_socket}\n"
-            f"apicid\t\t: {i}\n"
-            f"initial apicid\t: {i}\n"
+            f"cpu cores\t: {cores}\n"
+            f"apicid\t\t: {apicid}\n"
+            f"initial apicid\t: {apicid}\n"
             f"fpu\t\t: yes\n"
             f"fpu_exception\t: yes\n"
-            f"cpuid level\t: 32\n"
+            f"cpuid level\t: {cid.cpuid_level}\n"
             f"wp\t\t: yes\n"
             f"flags\t\t: {flags}\n"
             f"bogomips\t: {mhz * 2:.2f}\n"
-            f"clflush size\t: 64\n"
+            + ("TLB size\t: 2560 4K pages\n" if amd else "")
+            + f"clflush size\t: 64\n"
             f"cache_alignment\t: 64\n"
-            f"address sizes\t: 46 bits physical, 57 bits virtual\n"
-            f"power management:\n"
+            f"address sizes\t: {cid.address_sizes}\n"
+            f"power management:{' ts ttp tm hwpstate cpb eff_freq_ro [13] [14]' if amd else ''}\n"
         )
     return "\n".join(blocks) + "\n"
-
-
-def _render_meminfo(ram_gb: int) -> str:
-    total_kb = ram_gb * 1024 * 1024
-    free_kb = int(total_kb * 0.62)
-    avail_kb = int(total_kb * 0.84)
-    cached_kb = int(total_kb * 0.20)
-    buffers_kb = int(total_kb * 0.02)
-    return (
-        f"MemTotal:       {total_kb} kB\n"
-        f"MemFree:        {free_kb} kB\n"
-        f"MemAvailable:   {avail_kb} kB\n"
-        f"Buffers:        {buffers_kb} kB\n"
-        f"Cached:         {cached_kb} kB\n"
-        f"SwapCached:            0 kB\n"
-        f"SwapTotal:       8388604 kB\n"
-        f"SwapFree:        8388604 kB\n"
-    )
 
 
 def _render_lscpu(hw: dict[str, Any]) -> str:
     cpu = hw["cpu"]
     total = int(cpu["total_vcpus"])
+    cid = cpu_identity(cpu)
     return (
         "Architecture:            x86_64\n"
         "  CPU op-mode(s):        32-bit, 64-bit\n"
-        "  Address sizes:         46 bits physical, 57 bits virtual\n"
+        f"  Address sizes:         {cid.address_sizes}\n"
         "  Byte Order:            Little Endian\n"
         f"CPU(s):                  {total}\n"
         f"  On-line CPU(s) list:   0-{total - 1}\n"
         f"Vendor ID:               {cpu['vendor']}\n"
         f"  Model name:            {cpu['model']}\n"
+        f"    CPU family:          {cid.family}\n"
+        f"    Model:               {cid.model}\n"
         f"    Thread(s) per core:  {cpu['threads_per_core']}\n"
         f"    Core(s) per socket:  {cpu['cores_per_socket']}\n"
         f"    Socket(s):           {cpu['sockets']}\n"
+        f"    Stepping:            {cid.stepping}\n"
         f"    CPU max MHz:         {cpu['mhz']:.4f}\n"
+        f"    BogoMIPS:            {cpu['mhz'] * 2:.2f}\n"
         f"NUMA node(s):            {cpu['sockets']}\n"
     )
 
@@ -162,36 +173,6 @@ def _render_dmidecode(hw: dict[str, Any]) -> str:
         "\tWake-up Type: Power Switch\n"
         "\tFamily: Server\n"
     )
-
-
-def _render_ss(profile: dict[str, Any]) -> str:
-    lines = ["State      Recv-Q Send-Q Local Address:Port   Peer Address:Port  Process"]
-    ssh = profile["services"]["ssh"]
-    if ssh["enabled"]:
-        lines.append(f"LISTEN     0      128          0.0.0.0:{ssh['public_port']:<6} 0.0.0.0:*")
-    for port in profile["services"]["beacon_ports"]:
-        lines.append(f"LISTEN     0      128          0.0.0.0:{port:<6} 0.0.0.0:*")
-    return "\n".join(lines) + "\n"
-
-
-def _render_df(hw: dict[str, Any]) -> str:
-    disk_gb = int(hw["disk_gb"])
-    used_gb = max(12, int(disk_gb * 0.24))
-    avail_gb = max(1, disk_gb - used_gb)
-    pct = int((used_gb / disk_gb) * 100)
-    lines = [
-        "Filesystem      Size  Used Avail Use% Mounted on",
-        "tmpfs            16G  3.2M   16G   1% /run",
-        f"/dev/nvme0n1p2  {disk_gb}G  {used_gb}G  {avail_gb}G  {pct}% /",
-        "tmpfs            32G     0   32G   0% /dev/shm",
-    ]
-    raid_tb = int(hw.get("raid_tb", 0))
-    if raid_tb > 0:
-        raid_used = max(1, int(raid_tb * 0.42))
-        raid_avail = raid_tb - raid_used
-        raid_pct = int((raid_used / raid_tb) * 100)
-        lines.append(f"/dev/md127      {raid_tb}T  {raid_used}T  {raid_avail}T  {raid_pct}% /raid")
-    return "\n".join(lines) + "\n"
 
 
 def _render_cowrie_cfg(profile: dict[str, Any], runtime_dir: Path, data_dir: Path) -> str:
@@ -336,6 +317,9 @@ def template_tokens(profile: dict[str, Any]) -> dict[str, str]:
 
 
 def _render_tokens(data: bytes, tokens: dict[str, str]) -> bytes:
+    # "home/{{ADMIN_USER}}" is the admin home, which is /root when the admin is root.
+    home = home_dir(tokens["ADMIN_USER"]).lstrip("/").encode()
+    data = data.replace(b"home/{{ADMIN_USER}}", home)
     for key, value in tokens.items():
         marker = b"{{" + key.encode() + b"}}"
         if marker in data:
@@ -379,6 +363,28 @@ def overlay_decoys(src: Path, honeyfs: Path, profile: dict[str, Any]) -> int:
     return count
 
 
+# Repo inputs (and the checkout itself) that a build must never write into or delete.
+_REPO_INPUT_DIRS = (".git", ".github", "deploy", "docker", "docs", "etc", "honeyfs", "presets",
+                    "scripts", "src", "tests", "txtcmds")
+
+
+def _check_runtime_dir(runtime_dir: Path, repo_root: Path, decoys_dir: Path | None) -> None:
+    """Refuse output locations whose rebuild would wipe the build's own inputs.
+
+    ``<repo>/runtime`` is the documented default, so a fresh subdirectory of the repo is
+    fine; the repo root, its parents, and its source directories are not.
+    """
+    if repo_root.is_relative_to(runtime_dir):
+        raise ValueError(f"runtime directory {runtime_dir} would overwrite the repo root {repo_root}")
+    for name in _REPO_INPUT_DIRS:
+        if runtime_dir.is_relative_to(repo_root / name):
+            raise ValueError(f"runtime directory {runtime_dir} overlaps repo source directory {name}/")
+    if decoys_dir is not None and (
+        runtime_dir.is_relative_to(decoys_dir) or decoys_dir.is_relative_to(runtime_dir)
+    ):
+        raise ValueError(f"runtime directory {runtime_dir} overlaps --decoys directory {decoys_dir}")
+
+
 def compile_persona(
     spec: PersonaSpec,
     repo_root: Path,
@@ -395,10 +401,12 @@ def compile_persona(
     spec.validate()
     if decoys_dir is not None and not Path(decoys_dir).is_dir():
         raise ValueError(f"--decoys directory not found: {decoys_dir}")
+    repo_root = Path(repo_root).resolve()
+    runtime_dir = Path(runtime_dir).resolve()
+    _check_runtime_dir(runtime_dir, repo_root, Path(decoys_dir).resolve() if decoys_dir else None)
     profile = resolve_profile(spec)
     now = time.time() if now is None else float(now)
 
-    runtime_dir = runtime_dir.resolve()
     data_dir = (data_dir or (runtime_dir.parent / "data")).resolve()
     runtime_dir.mkdir(parents=True, exist_ok=True)
     for sub in ("log", "downloads", "tty"):
@@ -436,10 +444,11 @@ def compile_persona(
     ident = profile["identity"]
     hw = profile["hardware"]
     admin = ident["admin_user"]
+    admin_home = home_dir(admin).lstrip("/")
 
     # Rename default admin home dir
     old_home = out_honeyfs / "home" / "mladmin"
-    new_home = out_honeyfs / ("root" if admin == "root" else f"home/{admin}")
+    new_home = out_honeyfs / admin_home
     if old_home.is_dir() and admin != "mladmin":
         if admin == "root":
             shutil.rmtree(old_home)
@@ -449,15 +458,15 @@ def compile_persona(
             old_home.rename(new_home)
 
     # Substitute placeholders & legacy identifiers across the remaining base files
+    tokens = template_tokens(profile)
     replacements: list[tuple[bytes, bytes]] = [
-        (b"{{" + k.encode() + b"}}", v.encode()) for k, v in template_tokens(profile).items()
-    ] + [
         (b"dgx-h100-01", ident["hostname"].encode()),
         (b"10.24.1.101", ident["internal_ip"].encode()),
         (b"10.24.0.50", ident["bastion_ip"].encode()),
         (b"10.24.0.12", ident["bastion_ip2"].encode()),
         (b"10.24.", (ident["subnet_prefix"] + ".").encode()),
     ]
+    admin_home_pattern = re.compile(rb"\bhome/mladmin\b")
     admin_pattern = re.compile(rb"\bmladmin\b")
 
     for path in sorted(out_honeyfs.rglob("*")):
@@ -466,10 +475,11 @@ def compile_persona(
         raw = path.read_bytes()
         if b"\x00" in raw:
             continue
-        updated = raw
+        updated = _render_tokens(raw, tokens)
         for old_b, new_b in replacements:
             if old_b in updated:
                 updated = updated.replace(old_b, new_b)
+        updated = admin_home_pattern.sub(admin_home.encode(), updated)
         if admin != "mladmin" and admin_pattern.search(updated):
             updated = admin_pattern.sub(admin.encode(), updated)
         if updated != raw:
@@ -487,6 +497,8 @@ def compile_persona(
                 (new_home / name).write_bytes(data)
     cmdoutput = render_cmdoutput(profile, now)
     write_tree(out_honeyfs, generate_decoys(profile, cmdoutput["command"]["ps"], now, skel))
+    for mountpoint in data_mountpoints(profile):
+        (out_honeyfs / mountpoint.lstrip("/")).mkdir(parents=True, exist_ok=True)
 
     # Write synthesized OS & hardware files into runtime/honeyfs
     (out_honeyfs / "etc").mkdir(parents=True, exist_ok=True)
@@ -514,15 +526,17 @@ def compile_persona(
         encoding="utf-8",
     )
     (out_honeyfs / "proc" / "cpuinfo").write_text(_render_cpuinfo(hw), encoding="utf-8")
-    (out_honeyfs / "proc" / "meminfo").write_text(_render_meminfo(hw["ram_gb"]), encoding="utf-8")
+    (out_honeyfs / "proc" / "meminfo").write_text(render_meminfo(profile), encoding="utf-8")
 
-    # Handle NVIDIA /proc and /raid files consistently with GPU presence
+    # Handle NVIDIA /proc files consistently with GPU presence
     nvidia_proc = out_honeyfs / "proc" / "driver" / "nvidia"
     if nvidia_proc.exists():
         shutil.rmtree(nvidia_proc)
     if hw["gpu"]["enabled"]:
         nvidia_proc.mkdir(parents=True, exist_ok=True)
-        (nvidia_proc / "version").write_text(gpu_driver_version(hw["gpu"]), encoding="utf-8")
+        (nvidia_proc / "version").write_text(
+            gpu_driver_version(hw["gpu"], profile["os"]["profile"]), encoding="utf-8"
+        )
         if COLON_PATHS_ON_DISK:
             gpus_dir = nvidia_proc / "gpus"
             for dev in hw["gpu"]["devices"]:
@@ -531,12 +545,14 @@ def compile_persona(
                 (d / "information").write_text(gpu_information(dev), encoding="utf-8")
     else:
         # Remove GPU/AI-specific decoy dirs on non-GPU personas so they never leak tells
-        for gpu_only in (
-            out_honeyfs / "raid",
-            out_honeyfs / "home" / admin / ".cache" / "huggingface",
+        gpu_only_paths = [
+            new_home / ".cache" / "huggingface",
             out_honeyfs / "usr" / "local" / "cuda-12.4",
             out_honeyfs / "etc" / "dgx-release",
-        ):
+        ]
+        if int(hw["raid_tb"]) == 0:
+            gpu_only_paths.append(out_honeyfs / "raid")
+        for gpu_only in gpu_only_paths:
             if gpu_only.is_dir():
                 shutil.rmtree(gpu_only)
             elif gpu_only.exists():
@@ -571,8 +587,9 @@ def compile_persona(
     (out_txtcmds / "usr" / "sbin" / "dmidecode").write_text(
         _render_dmidecode(hw), encoding="utf-8"
     )
-    (out_txtcmds / "usr" / "bin" / "ss").write_text(_render_ss(profile), encoding="utf-8")
-    (out_txtcmds / "bin" / "df").write_text(_render_df(hw), encoding="utf-8")
+    (out_txtcmds / "usr" / "bin" / "ss").write_text(render_ss(profile), encoding="utf-8")
+    (out_txtcmds / "usr" / "bin" / "lsblk").write_text(render_lsblk(profile), encoding="utf-8")
+    (out_txtcmds / "bin" / "df").write_text(render_df(profile), encoding="utf-8")
 
     # 4. Procedural cmdoutput.json (ps table); cowrie.cfg + docker-compose.override.yml
     (runtime_dir / "cmdoutput.json").write_text(

@@ -34,26 +34,69 @@ backend() {
   fi
 }
 
-# Ports the *real* OpenSSH daemon listens on (process sshd, or systemd ssh.socket activation).
+# host:port -> port, dropping loopback binds: ssh -X / ssh -R forwards are sshd-owned
+# loopback listeners and cannot be used to administer the host from outside.
+public_ports() {
+  awk '$1 !~ /^(127\.|\[::1\]|::1:|\[::ffff:127\.|localhost:)/ && $1 !~ /%lo\]?:[0-9]+$/' \
+    | sed -nE 's/^.*:([0-9]+)$/\1/p' | sort -un
+}
+
+# Ports on which a process named sshd has a non-loopback listener right now.
+sshd_listening() {
+  ss -Hltnp 2>/dev/null | awk '/users:\(.*\("sshd"/ {print $4}' | public_ports || true
+}
+
+# Ports sshd is configured for. The listenaddress lines are authoritative; the bare
+# port lines ignore ListenAddress, so use them only when no listenaddress is printed.
+sshd_configured() {
+  local bin cfg
+  bin="$(command -v sshd || true)"
+  [[ -n "$bin" ]] || bin=/usr/sbin/sshd
+  [[ -x "$bin" ]] || return 0
+  cfg="$("$bin" -T 2>/dev/null || true)"
+  if grep -q '^listenaddress ' <<<"$cfg"; then
+    awk '$1 == "listenaddress" {print $2}' <<<"$cfg" | public_ports || true
+  else
+    awk '$1 == "port" {print $2}' <<<"$cfg" | sort -un || true
+  fi
+}
+
+# Ports owned by systemd socket activation (ssh.socket / sshd.socket).
+socket_ports() {
+  local unit
+  for unit in ssh.socket sshd.socket; do
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+      systemctl show "$unit" -p Listen --value 2>/dev/null \
+        | grep -oE '[^ =]+ \(Stream\)' | awk '{print $1}' | public_ports || true
+    fi
+  done
+}
+
+# Ports the *real* OpenSSH daemon accepts admin logins on: configured AND listening (an
+# edited sshd_config does nothing until sshd restarts), plus active socket units.
 sshd_ports() {
   {
+    socket_ports
     if command -v ss >/dev/null 2>&1; then
-      ss -Hltnp 2>/dev/null | awk '/users:\(\("sshd"/ {print $4}' | sed -E 's/.*:([0-9]+)$/\1/'
+      comm -12 <(sshd_configured | sort) <(sshd_listening | sort)
+    else
+      sshd_configured
     fi
-    local unit
-    for unit in ssh.socket sshd.socket; do
-      if systemctl is-active --quiet "$unit" 2>/dev/null; then
-        systemctl show "$unit" -p Listen --value 2>/dev/null \
-          | grep -oE '[0-9]+ \(Stream\)' | awk '{print $1}'
-      fi
-    done
-  } | grep -E '^[0-9]+$' | sort -un
+  } | sort -un
 }
 
 check() {
-  local ports
-  ports="$(sshd_ports | tr '\n' ' ' | sed 's/ *$//')"
+  local ports listening=""
+  ports="$(sshd_ports | tr '\n' ' ' | sed 's/ *$//' || true)"
   if [[ -z "$ports" ]]; then
+    if command -v ss >/dev/null 2>&1; then
+      listening="$(sshd_listening | tr '\n' ' ' | sed 's/ *$//' || true)"
+    fi
+    if [[ -n "$listening" ]]; then
+      die "sshd is listening on port(s) $listening, but 'sshd -T' does not confirm any of them
+       (restart pending, or an unreadable config?). Fix or restart sshd, then re-run.
+       Override at your own risk: VENEER_REDIRECT_FORCE=1"
+    fi
     log "WARNING: no listening OpenSSH daemon detected. Make sure you have console/out-of-band"
     log "         access before redirecting :22, or you may be unable to administer this host."
     return 0

@@ -44,10 +44,10 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import io
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import urllib.request
@@ -69,11 +69,12 @@ DEFAULT_SERVICES = [
     if s.strip()
 ]
 
-# Remote Python snippet piped over SSH (zero temp files on the VPS)
+# Remote Python snippet piped over SSH (zero temp files on the VPS). _remote_script()
+# prepends the PAYLOAD assignment, so nothing variable-length goes on a command line.
 _REMOTE_PY = r'''
-import collections, glob, json, os, re, subprocess, sys
+import collections, datetime, glob, json, os, re, subprocess
 
-cfg = json.loads(sys.argv[1])
+cfg = json.loads(PAYLOAD)
 SINCE = cfg["since"]
 SKIP_IPS = set(cfg["skip_ips"])
 KNOWN_SHAS = set(cfg["known_shas"])
@@ -81,6 +82,25 @@ LOG_DIR = cfg["log_dir"].rstrip("/")
 SERVICES = list(cfg["services"])
 NOISE_IPS = set(cfg.get("noise_ips") or [])
 NOISE_CREDS = set(cfg.get("noise_creds") or [])
+
+# Fixed before any log is read and used as the next watermark for both logs. Events past
+# it are left for the next run, so one log can never advance the watermark past events
+# the other has not been read for. The 2s margin covers lines still being written.
+UTC = datetime.timezone.utc
+CUTOFF = (datetime.datetime.now(UTC) - datetime.timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+def utc_ts(ts):
+    """Rewrite a non-UTC offset (cowrie without TZ=UTC) so string comparison is valid."""
+    m = re.search(r"([+-]\d\d):?(\d\d)$", ts)
+    if not m or m.group(1)[1:] + m.group(2) == "0000":
+        return ts
+    try:
+        dt = datetime.datetime.strptime(ts[:m.start()][:26], "%Y-%m-%dT%H:%M:%S.%f")
+    except ValueError:
+        return ts
+    off = datetime.timedelta(hours=int(m.group(1)[1:]), minutes=int(m.group(2)))
+    dt = dt + off if m.group(1)[0] == "-" else dt - off
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 def run_out(cmd):
     try:
@@ -114,7 +134,6 @@ cmds_by_ip = collections.defaultdict(list)
 new_files = []
 all_files = []
 elf_emus = []
-latest_ts = SINCE
 
 BOT_SESSION_RE = re.compile(
     r"check_[0-9a-f]{32}|_filter_|/sys/class/dmi/id/sys_vendor|chattr -ia \.ssh|"
@@ -131,11 +150,9 @@ for cf in cfiles:
                 e = json.loads(line)
             except Exception:
                 continue
-            ts = e.get("timestamp", "")
-            if ts <= SINCE:
+            ts = utc_ts(e.get("timestamp", ""))
+            if ts <= SINCE or ts > CUTOFF:
                 continue
-            if ts > latest_ts:
-                latest_ts = ts
             ip = e.get("src_ip", "")
             if ip in SKIP_IPS:
                 continue
@@ -202,12 +219,12 @@ if os.path.exists(blog):
             except Exception:
                 continue
             ts = e.get("timestamp", "") or e.get("ts", "")
-            if ts <= SINCE:
+            if ts <= SINCE or ts > CUTOFF:
                 continue
-            if ts > latest_ts:
-                latest_ts = ts
             ip = e.get("src_ip", "") or e.get("ip", "")
             if ip in SKIP_IPS:
+                continue
+            if e.get("event") == "http_raw_request":
                 continue
             beacon_total += 1
             beacon_ips.add(ip)
@@ -230,7 +247,7 @@ if os.path.exists(blog):
                 cred_hunts[m.group(1).lower()] += 1
 
 print(json.dumps({
-    "latest_ts": latest_ts,
+    "latest_ts": max(SINCE, CUTOFF),
     "health": {
         "services": svcs,
         "mem_total_mb": int(mem_line[0]) if len(mem_line) >= 3 else 0,
@@ -303,6 +320,11 @@ def _remote_payload(since: str, skip_ips: list[str], known_shas: list[str], opts
     )
 
 
+def _remote_script(payload: str) -> str:
+    """Sensor script with its JSON payload embedded, to be fed to ``python3 -`` on stdin."""
+    return f"PAYLOAD = {payload!r}\n{_REMOTE_PY}"
+
+
 def _query_node(
     node: dict[str, Any],
     ssh_key: str,
@@ -316,7 +338,6 @@ def _query_node(
     name = node["name"]
     host = node["ssh_host"]
     payload = _remote_payload(since, skip_ips, known_shas, opts)
-    remote_cmd = f"tr -d '\\r' | python3 - {shlex.quote(payload)}"
     cmd = [
         "ssh",
         "-i", os.path.expanduser(ssh_key),
@@ -324,13 +345,14 @@ def _query_node(
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
         f"{ssh_user}@{host}",
-        remote_cmd,
+        "tr -d '\\r' | python3 -",
     ]
     try:
         proc = subprocess.run(
             cmd,
-            input=_REMOTE_PY,
-            text=True,
+            input=_remote_script(payload),
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=25,
             check=False,
@@ -353,8 +375,10 @@ def _query_local(
     payload = _remote_payload(since, skip_ips, known_shas, opts)
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", _REMOTE_PY, payload],
-            text=True,
+            [sys.executable, "-"],
+            input=_remote_script(payload),
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=25,
             check=False,
@@ -565,7 +589,42 @@ def _post_discord(
             raise RuntimeError(f"Discord HTTP {resp.status}")
 
 
+def _save_state(
+    state_path: Path,
+    state: dict[str, Any],
+    ordered: dict[str, dict[str, Any]],
+    known_shas: set[str],
+    *,
+    accumulate: bool,
+) -> None:
+    """Advance watermarks, known SHAs and (for --since last) the cumulative rollup."""
+    watermarks = state.setdefault("watermarks", {})
+    cum = state.setdefault("cumulative", {"ssh_logins": 0, "ssh_failed": 0, "beacon_reqs": 0, "elf_emus": 0, "docker_loads": 0, "canary_hits": 0})
+    for name, data in ordered.items():
+        if "error" in data:
+            continue
+        if data.get("latest_ts"):
+            watermarks[name] = data["latest_ts"]
+        for f in data["ssh"]["new_files"]:
+            if f.get("sha"):
+                known_shas.add(f["sha"])
+        if accumulate:
+            cum["ssh_logins"] += data["ssh"]["logins"]
+            cum["ssh_failed"] += data["ssh"]["failed"]
+            cum["beacon_reqs"] += data["beacon"]["total"]
+            cum["elf_emus"] += len(data["ssh"]["elf_emus"])
+            cum["docker_loads"] += len(data["beacon"]["docker_loads"])
+            cum["canary_hits"] += len(data["beacon"]["canary_hits"])
+    state["known_shas"] = sorted(known_shas)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
 def main() -> None:
+    # Attacker-controlled text must never crash a cp1252 console or a C-locale cron job.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+
     parser = argparse.ArgumentParser(description="Parallel stateful Veneer honeypot fleet digest")
     parser.add_argument("--nodes", default=str(DEFAULT_NODES_FILE))
     parser.add_argument("--state", default=str(DEFAULT_STATE_FILE))
@@ -663,28 +722,6 @@ def main() -> None:
 
     print(_format_console(ordered, since_map, redact_ips))
 
-    # Update watermark, known SHAs, and cumulative rollup
-    if not args.no_save:
-        cum = state.setdefault("cumulative", {"ssh_logins": 0, "ssh_failed": 0, "beacon_reqs": 0, "elf_emus": 0, "docker_loads": 0, "canary_hits": 0})
-        for name, data in ordered.items():
-            if "error" in data:
-                continue
-            if data.get("latest_ts"):
-                watermarks[name] = data["latest_ts"]
-            for f in data["ssh"]["new_files"]:
-                if f.get("sha"):
-                    known_shas.add(f["sha"])
-            if args.since == "last":
-                cum["ssh_logins"] += data["ssh"]["logins"]
-                cum["ssh_failed"] += data["ssh"]["failed"]
-                cum["beacon_reqs"] += data["beacon"]["total"]
-                cum["elf_emus"] += len(data["ssh"]["elf_emus"])
-                cum["docker_loads"] += len(data["beacon"]["docker_loads"])
-                cum["canary_hits"] += len(data["beacon"]["canary_hits"])
-        state["known_shas"] = sorted(known_shas)
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
     if args.discord:
         webhook_path = Path(args.webhook_file)
         webhook = (
@@ -701,8 +738,15 @@ def main() -> None:
             print("\n[Discord] Skipped (--skip-empty and 0 activity, all healthy).")
         else:
             wlabel = "since last check" if args.since == "last" else f"last {args.since}"
-            _post_discord(webhook, ordered, redact_ips, window_label=wlabel)
+            try:
+                _post_discord(webhook, ordered, redact_ips, window_label=wlabel)
+            except (OSError, RuntimeError) as exc:
+                sys.exit(f"Discord post failed: {exc}. State not saved; the next run will retry this window.")
             print("\n[Discord] Digest posted.")
+
+    # Only reached once any requested Discord post succeeded (or was deliberately skipped).
+    if not args.no_save:
+        _save_state(state_path, state, ordered, known_shas, accumulate=args.since == "last")
 
 
 if __name__ == "__main__":

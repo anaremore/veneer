@@ -8,8 +8,8 @@
 #
 # Installs to $VENEER_DIR (default /opt/veneer), compiles persona.yaml -> runtime/,
 # verifies it, and registers hardened veneer-ssh, veneer-beacon and veneer-elf-emu
-# units. Upgrades back up persona.yaml + runtime/, never touch data/ (logs, captured
-# payloads, SSH host keys), and roll back runtime/ if `veneer verify` fails.
+# units. Upgrades never touch data/ (logs, captured payloads). If any step fails, persona,
+# runtime/ (incl. SSH host keys), code, venv and units are restored and units restarted.
 #
 # Environment:
 #   VENEER_DIR=/opt/veneer        install prefix
@@ -54,18 +54,46 @@ done
 
 [[ $EUID -eq 0 ]] || die "run as root: sudo $0 $*"
 
-# Guard every rm -rf below against a bad prefix.
+# Guard every rm -rf below against a bad prefix. Normalize first, so that "/opt/", "/opt/."
+# "/opt/x/.." and symlinks cannot slip past the list. /home and /root are useless anyway:
+# the units run with ProtectHome=true.
+[[ "$INSTALL_DIR" == /* ]] || die "VENEER_DIR must be an absolute path (got $INSTALL_DIR)"
+INSTALL_DIR="$(realpath -m -- "$INSTALL_DIR")"
 case "$INSTALL_DIR" in
-  /|/bin|/boot|/dev|/etc|/home|/lib*|/proc|/root|/run|/sbin|/sys|/tmp|/usr|/var|"")
-    die "refusing unsafe VENEER_DIR=$INSTALL_DIR" ;;
-  /*) ;;
-  *) die "VENEER_DIR must be an absolute path (got $INSTALL_DIR)" ;;
+  /usr/local/?*/?*|/usr/local/veneer*) ;;
+  /|/opt|/srv|/mnt|/media|/tmp|/home|/home/*|/root|/root/*|/var|/var/*|/etc|/etc/*|/usr|/usr/*|\
+  /bin|/bin/*|/sbin|/sbin/*|/lib*|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/run|/run/*|/sys|/sys/*)
+    die "refusing unsafe VENEER_DIR=$INSTALL_DIR (use a dedicated directory such as /opt/veneer)" ;;
 esac
+MARKER="$INSTALL_DIR/.veneer-installed"
+
+# True if INSTALL_DIR is recognizably ours. pyproject.toml covers installs predating MARKER.
+is_veneer_dir() {
+  [[ -f "$MARKER" ]] || grep -qs '^name = "veneer"' "$INSTALL_DIR/pyproject.toml"
+}
+
+ACTIVE_UNITS=()
+record_active_units() {
+  local u
+  ACTIVE_UNITS=()
+  # Sensors first, so the :22 redirect only comes back once its target is listening.
+  for u in "${UNITS[@]}" "$REDIRECT_UNIT"; do
+    if systemctl is-active --quiet "$u"; then ACTIVE_UNITS+=("$u"); fi
+  done
+}
+
+was_active() {
+  local u
+  for u in ${ACTIVE_UNITS[@]+"${ACTIVE_UNITS[@]}"}; do
+    [[ "$u" == "$1" ]] && return 0
+  done
+  return 1
+}
 
 stop_units() {
   local u
   for u in "$REDIRECT_UNIT" "${UNITS[@]}"; do
-    if systemctl list-unit-files "$u" >/dev/null 2>&1 && systemctl is-active --quiet "$u"; then
+    if systemctl is-active --quiet "$u"; then
       systemctl stop "$u" || true
     fi
   done
@@ -73,6 +101,11 @@ stop_units() {
 
 # --------------------------------------------------------------------------- uninstall
 if [[ "$MODE" == uninstall ]]; then
+  if [[ -d "$INSTALL_DIR" ]]; then
+    is_veneer_dir || die "$INSTALL_DIR has no .veneer-installed marker or Veneer pyproject.toml;
+       refusing to delete anything there. Check VENEER_DIR, or remove it by hand."
+    touch "$MARKER"  # keeps a later --uninstall --purge possible once pyproject.toml is gone
+  fi
   log "Uninstalling Veneer from $INSTALL_DIR"
   stop_units
   if [[ -x "$INSTALL_DIR/deploy/veneer-redirect.sh" ]]; then
@@ -86,7 +119,7 @@ if [[ "$MODE" == uninstall ]]; then
   systemctl reset-failed "${UNITS[@]}" "$REDIRECT_UNIT" >/dev/null 2>&1 || true
 
   if [[ -d "$INSTALL_DIR" ]]; then
-    for item in "${CODE_ITEMS[@]}" .venv runtime runtime.prev; do
+    for item in "${CODE_ITEMS[@]}" .venv runtime runtime.prev .rollback; do
       rm -rf "${INSTALL_DIR:?}/$item"
     done
   fi
@@ -137,6 +170,12 @@ if [[ "$REDIRECT_PORT_22" == 1 && "${VENEER_REDIRECT_FORCE:-0}" != 1 ]]; then
   bash "$REPO_ROOT/deploy/veneer-redirect.sh" check
 fi
 
+# The marker written below authorizes --purge, so never adopt someone else's directory.
+if [[ -d "$INSTALL_DIR" && "$UPGRADE" == 0 ]] && ! is_veneer_dir; then
+  foreign="$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name data ! -name backups ! -name lost+found -print -quit)"
+  [[ -z "$foreign" ]] || die "$INSTALL_DIR is not empty and is not a Veneer install (found $foreign)"
+fi
+
 # --------------------------------------------------------------------------- user + layout
 if ! getent group veneer >/dev/null 2>&1; then
   groupadd --system veneer
@@ -149,6 +188,83 @@ fi
 mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/backups"
 chmod 0755 "$INSTALL_DIR"
 chmod 0700 "$INSTALL_DIR/backups"
+touch "$MARKER"
+
+# --------------------------------------------------------------------------- rollback
+ROLLBACK_DIR="$INSTALL_DIR/.rollback"
+HAD_RUNTIME=0
+[[ -d "$INSTALL_DIR/runtime" ]] && HAD_RUNTIME=1
+RUNTIME_STAGE=0  # 1 once any stale runtime.prev is gone and runtime/ may be replaced
+UNITS_STAGE=0    # 1 once unit files may have been rewritten
+
+# runtime: readable by group veneer. canaries.json: root-only (audit/ops use).
+secure_runtime() {
+  chown -R root:veneer "$INSTALL_DIR/runtime"
+  find "$INSTALL_DIR/runtime" -type d -exec chmod 0750 {} +
+  find "$INSTALL_DIR/runtime" -type f -exec chmod 0640 {} +
+  chown root:root "$INSTALL_DIR/runtime/canaries.json"
+  chmod 0600 "$INSTALL_DIR/runtime/canaries.json"
+}
+
+# EXIT trap (covers set -e failures, die and signals), disarmed once the install is live.
+rollback() {
+  local rc=$? item u
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  [[ "$rc" -ne 0 ]] || rc=1
+  warn "install failed; restoring the previous state"
+  stop_units  # before the unit files and redirect script they use are swapped back
+
+  if [[ "$UPGRADE" == 1 ]]; then
+    cp -p "$INSTALL_DIR/backups/persona.yaml.$STAMP" "$INSTALL_DIR/persona.yaml"
+  else
+    rm -f "$INSTALL_DIR/persona.yaml"
+  fi
+  if [[ "$RUNTIME_STAGE" == 1 && -d "$INSTALL_DIR/runtime.prev" ]]; then
+    rm -rf "${INSTALL_DIR:?}/runtime"
+    mv "$INSTALL_DIR/runtime.prev" "$INSTALL_DIR/runtime"
+    secure_runtime
+  elif [[ "$HAD_RUNTIME" == 0 ]]; then
+    rm -rf "${INSTALL_DIR:?}/runtime"
+  fi
+  for item in "${CODE_ITEMS[@]}"; do
+    rm -rf "${INSTALL_DIR:?}/$item.new"
+    if [[ -e "$ROLLBACK_DIR/code/$item" ]]; then
+      rm -rf "${INSTALL_DIR:?}/$item"
+      mv "$ROLLBACK_DIR/code/$item" "$INSTALL_DIR/$item"
+    fi
+  done
+  if [[ -d "$ROLLBACK_DIR/venv" ]]; then
+    rm -rf "${VENV:?}"
+    mv "$ROLLBACK_DIR/venv" "$VENV"
+  fi
+  if [[ "$UNITS_STAGE" == 1 ]]; then
+    for u in "${UNITS[@]}" "$REDIRECT_UNIT"; do
+      if [[ -f "$ROLLBACK_DIR/units/$u" ]]; then
+        cp -p "$ROLLBACK_DIR/units/$u" "$SYSTEMD_DIR/$u"
+      elif [[ -f "$SYSTEMD_DIR/$u" ]]; then
+        systemctl disable "$u" >/dev/null 2>&1
+        rm -f "$SYSTEMD_DIR/$u"
+      fi
+    done
+    systemctl daemon-reload
+  fi
+  for u in ${ACTIVE_UNITS[@]+"${ACTIVE_UNITS[@]}"}; do
+    systemctl start "$u" || warn "could not restart $u -> journalctl -u $u -n 50"
+  done
+  rm -rf "${ROLLBACK_DIR:?}"
+  exit "$rc"
+}
+
+# Take every backup while the old sensor is still running.
+rm -rf "${ROLLBACK_DIR:?}"
+mkdir -m 0700 "$ROLLBACK_DIR"
+mkdir "$ROLLBACK_DIR/code" "$ROLLBACK_DIR/units"
+for u in "${UNITS[@]}" "$REDIRECT_UNIT"; do
+  if [[ -f "$SYSTEMD_DIR/$u" ]]; then cp -p "$SYSTEMD_DIR/$u" "$ROLLBACK_DIR/units/$u"; fi
+done
+if [[ -d "$VENV" ]]; then cp -a "$VENV" "$ROLLBACK_DIR/venv"; fi
 
 if [[ "$UPGRADE" == 1 ]]; then
   log "Existing install detected -> upgrading in place (data/ is preserved)."
@@ -157,21 +273,27 @@ if [[ "$UPGRADE" == 1 ]]; then
   if ! cmp -s "$PERSONA_SRC" "$INSTALL_DIR/persona.yaml"; then
     warn "persona changed: identity/seed/canaries will differ from the running sensor."
   fi
-  stop_units
 fi
+
+record_active_units
+trap rollback EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+stop_units
 
 # Replace code atomically per item (removes files deleted upstream; never touches data/).
 for item in "${CODE_ITEMS[@]}"; do
   [[ -e "$REPO_ROOT/$item" ]] || { [[ "$item" == README.md ]] && continue; die "missing $item in $REPO_ROOT"; }
   rm -rf "${INSTALL_DIR:?}/$item.new"
   cp -a "$REPO_ROOT/$item" "$INSTALL_DIR/$item.new"
-  rm -rf "${INSTALL_DIR:?}/$item"
+  if [[ -e "$INSTALL_DIR/$item" ]]; then mv "$INSTALL_DIR/$item" "$ROLLBACK_DIR/code/$item"; fi
   mv "$INSTALL_DIR/$item.new" "$INSTALL_DIR/$item"
 done
 find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o -type d -name __pycache__ -prune \
   -exec rm -rf {} + 2>/dev/null || true
 rm -f "$INSTALL_DIR/src/twisted/plugins/dropin.cache"
-[[ "$PERSONA_SRC" == "$INSTALL_DIR/persona.yaml" ]] || install -m 0600 -o root -g root "$PERSONA_SRC" "$INSTALL_DIR/persona.yaml"
+[[ "$PERSONA_SRC" -ef "$INSTALL_DIR/persona.yaml" ]] || install -m 0600 -o root -g root "$PERSONA_SRC" "$INSTALL_DIR/persona.yaml"
 
 mkdir -p "$INSTALL_DIR/data/log" "$INSTALL_DIR/data/downloads" "$INSTALL_DIR/data/tty"
 
@@ -188,8 +310,9 @@ fi
 PYTHONPATH="$INSTALL_DIR/src" "$VENV/bin/python" -c \
   "from twisted.plugin import IPlugin, getPlugins; list(getPlugins(IPlugin))" >/dev/null 2>&1 || true
 
-# --------------------------------------------------------------------------- runtime (with rollback)
+# --------------------------------------------------------------------------- runtime
 rm -rf "${INSTALL_DIR:?}/runtime.prev"
+RUNTIME_STAGE=1
 [[ -d "$INSTALL_DIR/runtime" ]] && mv "$INSTALL_DIR/runtime" "$INSTALL_DIR/runtime.prev"
 # Carry SSH host keys forward: the compiler keeps existing keys, so the sensor's host
 # fingerprint stays stable across upgrades (a changed key is itself a tell).
@@ -197,29 +320,17 @@ mkdir -p "$INSTALL_DIR/runtime"
 if compgen -G "$INSTALL_DIR/runtime.prev/ssh_host_*" >/dev/null; then
   cp -p "$INSTALL_DIR"/runtime.prev/ssh_host_* "$INSTALL_DIR/runtime/"
 fi
-rollback() {
-  warn "build/verify failed; restoring previous runtime/"
-  rm -rf "${INSTALL_DIR:?}/runtime"
-  [[ -d "$INSTALL_DIR/runtime.prev" ]] && mv "$INSTALL_DIR/runtime.prev" "$INSTALL_DIR/runtime"
-  if [[ "$UPGRADE" == 1 ]]; then
-    systemctl start "${UNITS[@]}" || true
-  fi
-  exit 1
-}
 (cd "$INSTALL_DIR" && "$VENV/bin/veneer" build -c "$INSTALL_DIR/persona.yaml" \
-  -o "$INSTALL_DIR/runtime" --data "$INSTALL_DIR/data") || rollback
-"$VENV/bin/veneer" verify -r "$INSTALL_DIR/runtime" || rollback
+  -o "$INSTALL_DIR/runtime" --data "$INSTALL_DIR/data")
+"$VENV/bin/veneer" verify -r "$INSTALL_DIR/runtime"
 
 # --------------------------------------------------------------------------- permissions
-# Code + venv: root-owned, read-only to the service. runtime: readable by group veneer.
-# data: the only writable tree. canaries.json + persona.yaml: root-only (audit/ops use).
+# Code + venv: root-owned, read-only to the service. data: the only writable tree.
+# persona.yaml: root-only.
 find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o -exec chown -h root:root {} +
 find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o ! -type l -exec chmod go-w {} +
-chown -R root:veneer "$INSTALL_DIR/runtime"
-find "$INSTALL_DIR/runtime" -type d -exec chmod 0750 {} +
-find "$INSTALL_DIR/runtime" -type f -exec chmod 0640 {} +
-chown root:root "$INSTALL_DIR/runtime/canaries.json"
-chmod 0600 "$INSTALL_DIR/runtime/canaries.json" "$INSTALL_DIR/persona.yaml"
+secure_runtime
+chmod 0600 "$INSTALL_DIR/persona.yaml"
 chown -R veneer:veneer "$INSTALL_DIR/data"
 chmod 0750 "$INSTALL_DIR/data"
 chmod 0700 "$INSTALL_DIR/backups"
@@ -248,6 +359,7 @@ SystemCallArchitectures=native
 UMask=0027
 EOF
 
+UNITS_STAGE=1
 cat > "$SYSTEMD_DIR/veneer-elf-emu.service" <<EOF
 [Unit]
 Description=Veneer isolated ELF emulator (Unicorn, no network)
@@ -346,7 +458,6 @@ chmod 0644 "$SYSTEMD_DIR"/veneer-*.service
 systemctl daemon-reload
 systemctl enable "${UNITS[@]}" >/dev/null
 systemctl restart "${UNITS[@]}"
-rm -rf "${INSTALL_DIR:?}/runtime.prev"
 
 # --------------------------------------------------------------------------- optional :22 redirect
 if [[ "$REDIRECT_PORT_22" == 1 ]]; then
@@ -373,8 +484,21 @@ EOF
   systemctl restart "$REDIRECT_UNIT"
   log "TCP :22 -> :$SSH_PORT redirect enabled ($REDIRECT_UNIT)."
 elif [[ -f "$SYSTEMD_DIR/$REDIRECT_UNIT" ]]; then
-  log "VENEER_REDIRECT_PORT_22 not set; leaving existing $REDIRECT_UNIT untouched."
+  # Not re-requested: keep the existing redirect, but follow the persona's SSH port.
+  sed -i -E "s/(veneer-redirect\.sh (up|down)) [0-9]+/\1 $SSH_PORT/; s/^(Description=.*-> :)[0-9]+/\1$SSH_PORT/" \
+    "$SYSTEMD_DIR/$REDIRECT_UNIT"
+  systemctl daemon-reload
+  if was_active "$REDIRECT_UNIT"; then
+    systemctl restart "$REDIRECT_UNIT"
+    log "Restarted existing $REDIRECT_UNIT (TCP :22 -> :$SSH_PORT)."
+  else
+    log "VENEER_REDIRECT_PORT_22 not set; existing $REDIRECT_UNIT left inactive."
+  fi
 fi
+
+# The new install is live: disarm the rollback and drop its backups.
+trap - EXIT HUP INT TERM
+rm -rf "${INSTALL_DIR:?}/runtime.prev" "${ROLLBACK_DIR:?}"
 
 sleep 2
 for u in "${UNITS[@]}"; do

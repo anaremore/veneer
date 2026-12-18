@@ -17,14 +17,21 @@ class AuditSummary:
     failed_commands: collections.Counter[str] = field(default_factory=collections.Counter)
     canary_hits: list[dict[str, Any]] = field(default_factory=list)
     captured_files: int = 0
+    missing_paths: list[Path] = field(default_factory=list)
 
 
 def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> AuditSummary:
-    """Parse Cowrie/Veneer JSONL logs and flag tells and canary token hits."""
+    """Parse Cowrie/Veneer JSONL logs and flag tells and canary token hits.
+
+    Requested files that do not exist are listed in ``missing_paths``, so an empty result
+    cannot be mistaken for a clean one.
+    """
     summary = AuditSummary()
 
     canary_tokens: dict[str, str] = {}
-    if canaries_path and canaries_path.is_file():
+    if canaries_path and not canaries_path.is_file():
+        summary.missing_paths.append(canaries_path)
+    elif canaries_path:
         data = json.loads(canaries_path.read_text(encoding="utf-8"))
         for name, token in (data.get("tokens") or {}).items():
             if isinstance(token, str) and token:
@@ -32,6 +39,7 @@ def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> Audi
 
     for path in log_paths:
         if not path.is_file():
+            summary.missing_paths.append(path)
             continue
         with path.open("r", encoding="utf-8", errors="ignore") as fh:
             for raw_line in fh:

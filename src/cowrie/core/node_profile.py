@@ -19,24 +19,35 @@ from cowrie.core.config import CowrieConfig
 
 @lru_cache(maxsize=4)
 def _load_profile_file(path_str: str) -> dict[str, Any]:
+    """Parse a compiled profile.json; raises when it is missing or unusable."""
     path = Path(path_str)
     if not path.is_file():
-        return {}
+        raise FileNotFoundError(f"Veneer profile not found: {path_str}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RuntimeError(f"Veneer profile is not readable JSON: {path_str}: {exc}") from exc
+    if not isinstance(data, dict) or not data:
+        raise RuntimeError(f"Veneer profile is not a non-empty JSON object: {path_str}")
+    return data
 
 
 def veneer_profile() -> dict[str, Any]:
-    """Return the compiled Veneer profile.json dict, or {} if not configured."""
-    path_str = os.environ.get("VENEER_PROFILE") or CowrieConfig.get(
-        "honeypot", "veneer_profile", fallback=""
-    )
+    """Return the compiled Veneer profile.json dict, or {} if not configured.
+
+    An explicit VENEER_PROFILE that cannot be loaded raises: silently serving
+    the stock fallback persona would give every such sensor the same identity.
+    """
+    env_path = os.environ.get("VENEER_PROFILE")
+    if env_path:
+        return _load_profile_file(env_path)
+    path_str = CowrieConfig.get("honeypot", "veneer_profile", fallback="")
     if not path_str:
         return {}
-    return _load_profile_file(path_str)
+    try:
+        return _load_profile_file(path_str)
+    except (FileNotFoundError, RuntimeError):
+        return {}
 
 
 def node_hostname() -> str:

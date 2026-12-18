@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -19,13 +21,16 @@ from cryptography.hazmat.primitives.serialization import (
 from veneer.auditor import audit_logs
 from veneer.cli import main as cli_main
 from veneer.compiler import compile_persona
+from veneer.decoys import generate_decoys, ssh_fingerprint, write_tree
 from veneer.entropy import MODEL_CATALOG, resolve_profile
+from veneer.hostmodel import nfs_mount, render_lsblk, render_meminfo, tcp_listeners
 from veneer.procs import ps_start
-from veneer.schema import load_persona, save_persona
+from veneer.schema import PersonaSpec, load_persona, save_persona
 from veneer.verifier import verify_runtime
 from veneer.vfs import (
     A_CONTENTS,
     A_CTIME,
+    A_GID,
     A_MODE,
     A_TYPE,
     GPU_MANIFEST_NAME,
@@ -515,3 +520,264 @@ def test_secondary_model_auto_internal_is_seed_derived() -> None:
         spec.seed = seed
         names.add(resolve_profile(spec)["services"]["vllm"]["secondary_model"])
     assert len(names) >= 3 and all(n and "/" not in n for n in names)
+
+
+# --- OCR hardening regressions (B1-B10, N1-N8) ------------------------------------------
+
+
+def _spec(preset: str, seed: str = "ocr", os_profile: str | None = None) -> PersonaSpec:
+    spec = load_persona(PRESETS_DIR / f"{preset}.yaml")
+    spec.seed = seed
+    spec.os_profile = os_profile or spec.os_profile
+    return spec
+
+
+@pytest.fixture(scope="module")
+def rocky_gpu(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict]:
+    """Rocky 9 GPU node with an NFS mount, 14 GPUs and ollama."""
+    base = tmp_path_factory.mktemp("rocky")
+    spec = _spec("dgx-h100-8x", os_profile="rocky-9")
+    spec.hardware.gpu.count = 14
+    spec.services.ollama.enabled = True
+    spec.seed = next(s for s in map(str, range(99))
+                     if nfs_mount(resolve_profile(_spec("dgx-h100-8x", s))))
+    return base / "rt", compile_persona(spec, REPO_ROOT, base / "rt", base / "data", now=FIXED_NOW)
+
+
+@pytest.fixture(scope="module")
+def root_cpu_raid(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict]:
+    """CPU-only Ubuntu server with a RAID array whose admin logs in as root."""
+    base = tmp_path_factory.mktemp("rootcpu")
+    spec = _spec("linux-server-cpu", os_profile="ubuntu-22.04")
+    spec.identity.admin_user = "root"
+    spec.hardware.raid_tb = 4
+    return base / "rt", compile_persona(spec, REPO_ROOT, base / "rt", base / "data", now=FIXED_NOW)
+
+
+def _text(runtime_dir: Path, rel: str) -> str:
+    return (runtime_dir / rel).read_text(encoding="utf-8")
+
+
+def test_lsblk_follows_persona_storage(compiled_presets, root_cpu_raid) -> None:  # B1
+    single = _text(compiled_presets["linux-server-cpu"][0], "txtcmds/usr/bin/lsblk")
+    assert "931.5G" in single and "nvme1n1" not in single and "md" not in single
+    rt, _ = root_cpu_raid
+    lsblk = _text(rt, "txtcmds/usr/bin/lsblk")
+    assert lsblk.count("raid0 /raid") == 2 and "nvme3n1" not in lsblk
+    assert "/dev/md127" in _text(rt, "txtcmds/bin/df")
+    tree = load_fs_pickle(rt / "fs.pickle")
+    assert vfs_get(tree, "/dev/md127") is not None and vfs_get(tree, "/dev/nvme2n1") is not None
+    tiny = _spec("linux-server-cpu")
+    tiny.hardware.disk_gb = 1
+    assert "-" not in render_lsblk(resolve_profile(tiny))
+
+
+def test_root_uuid_and_nfs_agree_between_fstab_and_proc(rocky_gpu) -> None:  # B2, B3
+    rt, profile = rocky_gpu
+    fstab = _text(rt, "honeyfs/etc/fstab")
+    uuid = re.search(r"^UUID=(\S+) / ", fstab, re.M)[1]
+    assert f"root=UUID={uuid} " in _text(rt, "honeyfs/proc/cmdline")
+    nfs = nfs_mount(profile)
+    for text in (fstab, _text(rt, "honeyfs/proc/mounts")):
+        assert f"{nfs.source} {nfs.mountpoint} nfs4 " in text
+    assert (rt / "honeyfs" / nfs.mountpoint.lstrip("/")).is_dir()
+
+
+def test_auth_log_fingerprints_and_timestamps(compiled_presets) -> None:  # B4, N4
+    # Published ssh-keygen test vector: github.com's ed25519 host key.
+    github = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    assert ssh_fingerprint(github) == "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+
+    rt, profile = compiled_presets["dgx-h100-8x"]
+    keys = _text(rt, f"honeyfs/home/{profile['identity']['admin_user']}/.ssh/authorized_keys")
+    logged = set(re.findall(r"SHA256:\S+", _text(rt, "honeyfs/var/log/auth.log")))
+    assert logged and logged <= {ssh_fingerprint(k) for k in keys.splitlines()}
+
+    # ISO timestamps (Ubuntu 24.04) compare as strings; FIXED_NOW is 2025-06-15T12:00Z.
+    for seed in map(str, range(25)):
+        noble = resolve_profile(_spec("linux-server-cpu", seed, "ubuntu-24.04"))
+        log = generate_decoys(noble, [], FIXED_NOW, {})["var/log/auth.log"].decode()
+        assert max(line.split()[0] for line in log.splitlines()) < "2025-06-15T12:00"
+
+
+@pytest.mark.parametrize(
+    ("preset_name", "family", "model", "stepping", "microcode", "cache", "sizes"),
+    [
+        ("dgx-h100-8x", 6, 143, 8, "0x2b0005c0", 107520, (46, 57)),
+        ("gpu-infer-a100-4x", 25, 1, 1, "0xa0011d5", 512, (48, 48)),
+        ("workstation-rtx4090", 25, 8, 2, "0xa008209", 512, (48, 48)),
+        ("linux-server-cpu", 6, 106, 6, "0xd0003e7", 24576, (46, 57)),
+    ],
+)
+def test_cpuinfo_matches_cpu_model(
+    compiled_presets, preset_name, family, model, stepping, microcode, cache, sizes
+) -> None:  # B5
+    rt, _ = compiled_presets[preset_name]
+    first = _text(rt, "honeyfs/proc/cpuinfo").split("\n\n")[0]
+    info = {k.strip(): v.strip() for k, v in (ln.split(":", 1) for ln in first.splitlines())}
+    address = f"{sizes[0]} bits physical, {sizes[1]} bits virtual"
+    assert (info["cpu family"], info["model"], info["stepping"]) == (
+        str(family), str(model), str(stepping))
+    assert (info["microcode"], info["cache size"]) == (microcode, f"{cache} KB")
+    assert info["address sizes"] == address
+    assert address in _text(rt, "txtcmds/usr/bin/lscpu")
+
+
+def test_meminfo_is_reserved_aligned_and_seeded() -> None:  # B6
+    ratios = set()
+    for seed in map(str, range(20)):
+        text = render_meminfo(resolve_profile(_spec("linux-server-cpu", seed)))
+        mem = {k: int(v) for k, v in re.findall(r"(\w+):\s+(\d+) kB", text)}
+        assert all(v % 4 == 0 for v in mem.values())
+        assert 0.95 < mem["MemTotal"] / (64 * 1024 * 1024) < 0.985
+        assert mem["MemFree"] < mem["MemAvailable"] < mem["MemTotal"]
+        ratios.add(round(mem["MemFree"] / mem["MemTotal"], 3))
+    assert len(ratios) > 10
+
+
+def test_paths_cannot_escape_honeyfs(tmp_path: Path) -> None:  # B7
+    with pytest.raises(ValueError, match="escapes"):
+        write_tree(tmp_path / "honeyfs", {"opt/../../evil": b"x"})
+    assert not (tmp_path / "evil").exists()
+    for section, name, value in (("vllm", "model_path", "/opt/../../x"),
+                                 ("vllm", "secondary_model", "../x"),
+                                 ("gpu", "cuda_version", "12.4/../../x")):
+        spec = _spec("dgx-h100-8x")
+        setattr(spec.services.vllm if section == "vllm" else spec.hardware.gpu, name, value)
+        with pytest.raises(ValueError, match=name):
+            spec.validate()
+
+
+@pytest.mark.parametrize("seed_line", ["seed:", "seed: null", "seed: ''", "seed: '  '", ""])
+def test_blank_seed_means_auto(tmp_path: Path, seed_line: str) -> None:  # B8
+    persona = tmp_path / "p.yaml"
+    persona.write_text(seed_line + "\npreset: x\n", encoding="utf-8")
+    spec = load_persona(persona)
+    assert spec.seed == "auto"
+    assert resolve_profile(spec)["seed"] != resolve_profile(spec)["seed"]
+
+
+def test_gpu_bus_ids_are_unique_up_to_the_cap(rocky_gpu) -> None:  # B9
+    rt, profile = rocky_gpu
+    assert len({d["pci_bus"] for d in profile["hardware"]["gpu"]["devices"]}) == 14
+    assert verify_runtime(rt).ok
+    spec = _spec("dgx-h100-8x")
+    spec.hardware.gpu.count = 16
+    assert len({d["pci_bus"] for d in resolve_profile(spec)["hardware"]["gpu"]["devices"]}) == 16
+    spec.hardware.gpu.count = 17
+    with pytest.raises(ValueError, match=r"gpu\.count"):
+        spec.validate()
+
+
+def test_cpu_persona_keeps_raid_and_root_home(root_cpu_raid) -> None:  # B10, N1
+    rt, profile = root_cpu_raid
+    report = verify_runtime(rt)
+    assert report.ok, report.errors
+    tree = load_fs_pickle(rt / "fs.pickle")
+    assert vfs_get(tree, "/raid") is not None
+    assert vfs_get(tree, "/home") is not None and vfs_get(tree, "/home/root") is None
+    assert not any(b"/home/root" in data for data in _honeyfs_files(rt).values())
+    assert {lst.user for lst in tcp_listeners(profile)} <= {"root", "systemd-resolve"}
+
+    shutil.rmtree(rt / "honeyfs" / "raid")
+    try:
+        assert any("/raid" in e for e in verify_runtime(rt).errors)
+    finally:
+        (rt / "honeyfs" / "raid").mkdir()
+
+
+def test_rocky_accounts_modes_and_gcc(rocky_gpu) -> None:  # N2, N3
+    rt, profile = rocky_gpu
+    tree = load_fs_pickle(rt / "fs.pickle")
+    shadow, secure = vfs_get(tree, "/etc/shadow"), vfs_get(tree, "/var/log/secure")
+    assert shadow[A_GID] == 0 and stat.S_IMODE(shadow[A_MODE]) == 0
+    assert stat.S_IMODE(secure[A_MODE]) == 0o600
+    gcc = vfs_get(tree, "/proc/driver/nvidia/version")[A_CONTENTS]
+    assert b"Red Hat" in gcc and b"Ubuntu" not in gcc
+
+    passwd = {f[0]: f for f in (ln.split(":") for ln in _text(rt, "honeyfs/etc/passwd").splitlines())}
+    port = profile["services"]["ollama"]["port"]
+    row = next(ln for ln in _text(rt, "honeyfs/proc/net/tcp").splitlines() if f":{port:04X} " in ln)
+    assert row.split()[7] == passwd["ollama"][2]
+
+
+@pytest.mark.parametrize("os_profile", ["ubuntu-22.04", "ubuntu-24.04", "debian-12", "rocky-9"])
+def test_uids_and_gids_never_collide(os_profile: str) -> None:  # N2
+    spec = _spec("dgx-h100-8x", os_profile=os_profile)
+    spec.services.ollama.enabled = True
+    files = generate_decoys(resolve_profile(spec), [], FIXED_NOW, {})
+    passwd = [ln.split(":") for ln in files["etc/passwd"].decode().splitlines()]
+    group = [ln.split(":") for ln in files["etc/group"].decode().splitlines()]
+    for ids in ([p[2] for p in passwd], [g[2] for g in group], [g[0] for g in group]):
+        assert len(ids) == len(set(ids))
+    assert {p[3] for p in passwd} <= {g[2] for g in group}
+
+
+def test_runtime_dir_must_not_overlap_inputs(tmp_path: Path) -> None:  # N5
+    repo, decoys = tmp_path / "repo", tmp_path / "decoys"
+    (repo / "honeyfs").mkdir(parents=True)
+    decoys.mkdir()
+    for runtime in (repo, tmp_path, repo / "honeyfs", repo / "src" / "x", decoys, decoys / "rt"):
+        with pytest.raises(ValueError, match="runtime directory"):
+            compile_persona(_spec("linux-server-cpu"), repo, runtime, decoys_dir=decoys)
+    assert (repo / "honeyfs").is_dir() and not any(decoys.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("yaml_text", "message"),
+    [
+        ("hardwre: {}", "hardwre"),
+        ("identity: {subnet_prefix: '10.256'}", "subnet_prefix"),
+        ("identity: {subnet_prefix: 10.42}", "subnet_prefix"),
+        ("hardware: {disk_gb: 0}", "disk_gb"),
+        ("hardware: {ram_gb: '64'}", "ram_gb"),
+        ("hardware: {bogus: 1}", "bogus"),
+        ("identity: [a]", "mapping"),
+        ("identity: {", "Invalid YAML"),
+    ],
+)
+def test_invalid_persona_exits_2_without_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], yaml_text: str, message: str
+) -> None:  # N6, N7
+    persona = tmp_path / "p.yaml"
+    persona.write_text(yaml_text + "\n", encoding="utf-8")
+    assert cli_main(["build", "-c", str(persona), "-o", str(tmp_path / "rt")]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and message in err
+    assert not (tmp_path / "rt").exists()
+
+
+def test_audit_reports_missing_inputs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:  # N8
+    log, canaries = tmp_path / "log.json", tmp_path / "canaries.json"
+    log.write_text("{}\n", encoding="utf-8")
+    canaries.write_text('{"tokens": {}}', encoding="utf-8")
+    missing = tmp_path / "nope.json"
+    assert cli_main(["audit", "--log", str(log), "--canaries", str(canaries)]) == 0
+    for args in (["--log", str(log), str(missing), "--canaries", str(canaries)],
+                 ["--log", str(log), "--canaries", str(missing)]):
+        assert cli_main(["audit", *args]) == 1
+        assert "nope.json" in capsys.readouterr().err
+
+
+def test_verifier_catches_cross_surface_drift(rocky_gpu, tmp_path: Path) -> None:
+    rt = tmp_path / "rt"
+    shutil.copytree(rocky_gpu[0], rt)
+    nfs = nfs_mount(rocky_gpu[1])
+
+    def corrupt(rel: str, pattern: str, replacement: str) -> None:
+        text, n = re.subn(pattern, replacement, _text(rt, rel), flags=re.M)
+        assert n, f"{pattern!r} not found in {rel}"
+        (rt / rel).write_text(text, encoding="utf-8")
+
+    shutil.copy(REPO_ROOT / "txtcmds/usr/bin/lsblk", rt / "txtcmds/usr/bin/lsblk")
+    corrupt("honeyfs/proc/cmdline", r"root=UUID=\S+", "root=UUID=0000")
+    corrupt("honeyfs/proc/mounts", re.escape(nfs.source), "192.0.2.1:/export/x")
+    corrupt("honeyfs/var/log/secure", r"SHA256:\S+", "SHA256:bogus")
+    corrupt("honeyfs/proc/cpuinfo", r"0x2b0005c0", "0xa0011d5")
+    corrupt("honeyfs/proc/meminfo", r"^MemFree:.*$", "MemFree: 1000001 kB")
+    corrupt("txtcmds/usr/bin/ss", r":8000 ", ":8001 ")
+
+    errors = "\n".join(verify_runtime(rt).errors)
+    for needle in ("lsblk devices", "root UUID differs", "NFS mounts differ", "SHA256:bogus",
+                   "microcode", "MemFree", "listeners differ"):
+        assert needle in errors

@@ -84,6 +84,16 @@ OPENSSH_MAC_ORDER: tuple[bytes, ...] = (
 # sshd's default "Compression yes" (delayed compression after auth).
 OPENSSH_COMPRESSION_ORDER: tuple[bytes, ...] = (b"none", b"zlib@openssh.com")
 
+# Longest client identification line sshd reads (kex.h SSH_MAX_BANNER_LEN).
+SSH_MAX_BANNER_LEN = 8192
+
+# Twisted failures sshd answers by just closing the connection. Sending their
+# text in an SSH_MSG_DISCONNECT identifies Twisted.
+SILENT_DISCONNECTS: tuple[bytes, ...] = (
+    b"bad packet length",
+    b"couldn't match all kex parts",
+)
+
 # What this Twisted Conch build can actually negotiate.
 IMPLEMENTED_KEX: frozenset[bytes] = frozenset(
     transport.SSHServerTransport.supportedKeyExchanges
@@ -252,7 +262,16 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
         """
         Change message to be like OpenSSH
         """
-        self.transport.write(b"Protocol major versions differ.\n")
+        self.transport.write(b"Protocol major versions differ.\r\n")
+        self.transport.loseConnection()
+
+    def _invalid_identification(self, line: bytes) -> None:
+        """
+        Answer a bad identification line the way sshd does: plain text, then
+        close. No SSH packet is sent before the version exchange completes.
+        """
+        self._log.info("Bad protocol version identification: {version!r}", version=line)
+        self.transport.write(b"Invalid SSH identification string.\r\n")
         self.transport.loseConnection()
 
     def dataReceived(self, data: bytes) -> None:
@@ -279,16 +298,18 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
 
         self.buf = self.buf + data
         if not self.gotVersion:
-            if len(self.buf) > 4096:
-                self.sendDisconnect(
-                    transport.DISCONNECT_CONNECTION_LOST,
-                    b"Peer version string longer than 4KB. "
-                    b"Preventing a denial of service attack.",
-                )
+            if self.transport.disconnecting:
+                return  # already refused; ignore what is still in flight
+            # sshd reads up to the newline and gives up on an over-long line or
+            # an embedded NUL/CR at once, without waiting for the newline.
+            line, newline, _ = self.buf.partition(b"\n")
+            line = line.rstrip(b"\r")
+            malformed = (
+                len(line) > SSH_MAX_BANNER_LEN or b"\0" in line or b"\r" in line
+            )
+            if not newline and not malformed:
                 return
-            if b"\n" not in self.buf:
-                return
-            self.otherVersionString: bytes = self.buf.split(b"\n")[0].strip()
+            self.otherVersionString: bytes = line[:SSH_MAX_BANNER_LEN].strip()
             if self.events:
                 self.events.dispatch(
                     "cowrie.client.version",
@@ -296,14 +317,8 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
                     version=escape_nonprintable(self.otherVersionString),
                 )
             m = re.match(rb"SSH-(\d+\.\d+)-(.*)", self.otherVersionString)
-            if m is None:
-                self._log.info(
-                    "Bad protocol version identification: {version!r}",
-                    version=self.otherVersionString,
-                )
-                # OpenSSH sending the same message
-                self.transport.write(b"Invalid SSH identification string.\n")
-                self.transport.loseConnection()
+            if m is None or malformed:
+                self._invalid_identification(self.otherVersionString)
                 return
             self.gotVersion = True
             remote_version = m.group(1)
@@ -455,8 +470,9 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
         http://kbyte.snowpenguin.org/portal/2013/04/30/kippo-protocol-mismatch-workaround/
         Workaround for the "bad packet length" error message: answering it
         with SSH_MSG_DISCONNECT (or "Packet corrupt") is used to detect Cowrie
-        behaviour, so that reason only drops the connection. Every reason is
-        logged as a single line.
+        behaviour, so that reason only drops the connection. So does a failed
+        algorithm negotiation, which sshd logs but never reports to the client.
+        Every reason is logged as a single line.
 
         @param reason: the reason for the disconnect.  Should be one of the
                        DISCONNECT_* values.
@@ -464,7 +480,7 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
         @param desc: a description of the reason for the disconnection.
         @type desc: C{str}
         """
-        if b"bad packet length" not in desc:
+        if not any(silent in desc for silent in SILENT_DISCONNECTS):
             self.sendPacket(
                 transport.MSG_DISCONNECT,
                 struct.pack(">L", reason) + NS(desc) + NS(b""),

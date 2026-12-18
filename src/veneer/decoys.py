@@ -10,6 +10,7 @@ and its seed, so no two deployments share decoy filenames, contents, or hashes.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import random
 import shutil
@@ -18,7 +19,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from veneer.entropy import _REGIONS, model_meta, model_slug, rng_for
+from veneer.entropy import _REGIONS, home_dir, model_meta, model_slug, rng_for
+from veneer.hostmodel import (
+    mem_total_kb,
+    nfs_mount,
+    render_partitions,
+    root_fs_type,
+    tcp_listeners,
+    team_name,
+)
 from veneer.procs import (
     _tz,
     docker_installed,
@@ -79,8 +88,6 @@ _FIRST = ("alex", "sam", "jordan", "priya", "wei", "maria", "omar", "lena", "raj
           "nina", "tomas", "ana", "li", "david", "sara", "ivan", "fatima", "chris", "mei")
 _LAST = ("chen", "kumar", "garcia", "patel", "kim", "nguyen", "wang", "mueller", "rossi",
          "silva", "novak", "tanaka", "okafor", "haddad", "larsen", "moreau", "singh", "ito")
-_TEAMS = ("ml", "ai", "research", "platform", "infra", "inference", "nlp", "search", "data",
-          "applied", "core", "vision", "llm", "rag", "eval")
 
 
 def purge_static_decoys(honeyfs: Path) -> None:
@@ -93,8 +100,12 @@ def purge_static_decoys(honeyfs: Path) -> None:
 
 
 def write_tree(honeyfs: Path, files: dict[str, bytes]) -> None:
+    """Write generated files below ``honeyfs``; any path resolving outside it is an error."""
+    root = honeyfs.resolve()
     for rel, data in files.items():
-        out = honeyfs / rel.lstrip("/")
+        out = (root / rel.lstrip("/")).resolve()
+        if not out.is_relative_to(root):
+            raise ValueError(f"decoy path escapes honeyfs root: {rel!r}")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
 
@@ -118,8 +129,10 @@ def _ed25519_pub(rng: random.Random, comment: str) -> str:
     return f"ssh-ed25519 {base64.b64encode(blob).decode()} {comment}".rstrip()
 
 
-def _sha256_fp(rng: random.Random) -> str:
-    return base64.b64encode(rng.randbytes(32)).decode().rstrip("=")
+def ssh_fingerprint(pubkey_line: str) -> str:
+    """``SHA256:...`` fingerprint of an OpenSSH public key line, as ``ssh-keygen -lf`` prints it."""
+    blob = base64.b64decode(pubkey_line.split()[1])
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
 
 
 def _yescrypt(rng: random.Random) -> str:
@@ -182,15 +195,19 @@ class _Ctx:
         self.peer_ips = _peer_ips(self.ident["internal_ip"])
         self.tz = _tz(self.ident.get("timezone", "UTC"))
         r = self.rng("org")
-        self.team = r.choice(_TEAMS)
+        self.team = team_name(profile)
         self.region = r.choice(_REGIONS)
         self.bucket = f"{self.team}-{r.choice(('artifacts', 'models', 'datasets', 'backups', 'ckpt', 'exports'))}-{_hex(r, 6)}"
-        self.home = "/root" if self.admin == "root" else f"/home/{self.admin}"
+        self.home = home_dir(self.admin)
+        self.root_uuid = _uuid(self.rng("root-uuid"))
+        self.nfs = nfs_mount(profile)
+        self.uids: dict[str, int] = {}  # filled by _accounts
+        self.admin_keys: list[str] = []  # filled by _ssh_material
         self.files: dict[str, bytes] = {}
         self.slug = model_slug(self.vllm["primary_model"])
         self.model_root = self.vllm["model_path"].rsplit("/", 1)[0] or "/opt/models"
         self.extra_users: list[str] = []
-        self.dataset_dir = ""
+        self.dataset_dir = self.nfs.mountpoint if self.nfs else ""
 
     def rng(self, domain: str) -> random.Random:
         return rng_for(self.seed, f"decoy:{domain}")
@@ -244,7 +261,7 @@ def _accounts(c: _Ctx, skel: dict[str, bytes]) -> None:
             ("chrony", 997, 994, "chrony system user", "/var/lib/chrony", nolog),
             ("sshd", 74, 74, "Privilege-separated SSH", "/usr/share/empty.sshd", nolog),
         ]
-        sys_next = 990
+        sys_next, sys_gid = 990, 990
     else:
         users = [
             ("root", 0, 0, "root", "/root", "/bin/bash"), ("daemon", 1, 1, "daemon", "/usr/sbin", nolog),
@@ -269,7 +286,7 @@ def _accounts(c: _Ctx, skel: dict[str, bytes]) -> None:
                 ("messagebus", 100, 107, "", "/nonexistent", nolog),
                 ("sshd", 101, 65534, "", "/run/sshd", nolog),
             ]
-            sys_next = 102
+            sys_next, sys_gid = 102, 109
         else:
             users += [
                 ("_apt", 100, 65534, "", "/nonexistent", nolog),
@@ -286,16 +303,14 @@ def _accounts(c: _Ctx, skel: dict[str, bytes]) -> None:
                 ("landscape", 111, 117, "", "/var/lib/landscape", nolog),
                 ("fwupd-refresh", 112, 118, "fwupd-refresh user,,,", "/run/systemd", nolog),
             ]
-            sys_next = 113
+            sys_next, sys_gid = 113, 119
     if c.has_gpu:
         pu = persistenced_user(c.p)
-        users.append((pu, sys_next, sys_next + 6, "NVIDIA Persistence Daemon,,,",
+        users.append((pu, sys_next, sys_gid, "NVIDIA Persistence Daemon,,,",
                       "/var/run/nvidia-persistenced", nolog))
-        sys_next += 1
         if c.svc["dcgm"]["enabled"]:
-            users.append(("nvidia-dcgm", sys_next, sys_next + 6, "NVIDIA DCGM Service,,,",
+            users.append(("nvidia-dcgm", sys_next + 1, sys_gid + 1, "NVIDIA DCGM Service,,,",
                           "/var/lib/nvidia-dcgm", nolog))
-            sys_next += 1
     if c.svc["ollama"]["enabled"]:
         ollama_id = 995 if c.fam == "rhel" else 996
         users.append(("ollama", ollama_id, ollama_id, "", "/usr/share/ollama", "/bin/false"))
@@ -319,6 +334,7 @@ def _accounts(c: _Ctx, skel: dict[str, bytes]) -> None:
         for fname, data in skel.items():
             c.put(f"home/{name}/{fname}", data)
 
+    c.uids = {u: uid for u, uid, *_ in users}
     c.put("etc/passwd", "".join(f"{u}:x:{uid}:{gid}:{g}:{h}:{s}\n" for u, uid, gid, g, h, s in users))
 
     # /etc/group: system groups, service groups, then per-user private groups.
@@ -342,6 +358,8 @@ def _accounts(c: _Ctx, skel: dict[str, bytes]) -> None:
                 ("sasl", 45), ("plugdev", 46), ("staff", 50), ("games", 60), ("users", 100),
                 ("nogroup", 65534)]
         if c.fam == "ubuntu":
+            if c.os["version_id"] == "22.04":
+                base.append(("gnats", 41))
             base += [("systemd-journal", 101), ("systemd-network", 102), ("systemd-resolve", 103),
                      ("messagebus", 104), ("systemd-timesync", 105), ("input", 106), ("sgx", 107),
                      ("kvm", 108), ("render", 109), ("lxd", 110), ("_ssh", 111), ("crontab", 112),
@@ -527,19 +545,16 @@ def _os_files(c: _Ctx) -> None:
               "permitted by applicable law.\n")
 
     # fstab
-    fs = "xfs" if c.fam == "rhel" else "ext4"
+    fs = root_fs_type(c.p)
     lines = ["# /etc/fstab: static file system information.",
-             f"UUID={_uuid(r)} / {fs} {'defaults' if c.fam == 'rhel' else 'errors=remount-ro'} 0 1",
+             f"UUID={c.root_uuid} / {fs} {'defaults' if c.fam == 'rhel' else 'errors=remount-ro'} 0 1",
              f"UUID={_hex(r, 4).upper()}-{_hex(r, 4).upper()} /boot/efi vfat umask=0077 0 1"]
     if c.hw.get("raid_tb", 0):
         lines.append(f"UUID={_uuid(r)} /raid xfs defaults,noatime 0 2")
     if c.fam == "ubuntu":
         lines.append("/swap.img\tnone\tswap\tsw\t0\t0")
-    nfs = c.has_gpu and r.random() < 0.5
-    if nfs:
-        c.dataset_dir = r.choice(("/mnt/datasets", "/mnt/shared", "/data/shared", "/mnt/nfs/data"))
-        lines.append(f"{c.ident['subnet_prefix']}.0.{r.randint(5, 40)}:/{r.choice(('export', 'tank', 'vol1', 'datasets'))}/"
-                     f"{c.team} {c.dataset_dir} nfs4 rw,relatime,hard,_netdev 0 0")
+    if c.nfs:
+        lines.append(f"{c.nfs.source} {c.nfs.mountpoint} nfs4 rw,relatime,hard,_netdev 0 0")
     c.put("etc/fstab", "\n".join(lines) + "\n")
 
     if c.has_gpu and c.gpu.get("cuda_version"):
@@ -559,7 +574,8 @@ def _os_files(c: _Ctx) -> None:
             if r.random() < 0.5:
                 daemon["default-runtime"] = "nvidia"
         if r.random() < 0.4:
-            daemon["data-root"] = r.choice(("/raid/docker", "/data/docker", "/var/lib/docker"))
+            daemon["data-root"] = r.choice(
+                ("/raid/docker" if c.hw.get("raid_tb") else "/srv/docker", "/data/docker", "/var/lib/docker"))
         c.put("etc/docker/daemon.json", _js(daemon))
 
     if c.svc["ollama"]["enabled"]:
@@ -610,43 +626,35 @@ def _proc_files(c: _Ctx) -> None:
     extra = " nvidia-drm.modeset=1" if c.has_gpu and r.random() < 0.6 else ""
     extra += r.choice(("", " iommu=pt", " intel_iommu=on iommu=pt", " quiet splash", " quiet"))
     if c.fam == "rhel":
-        c.put("proc/cmdline", f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-{kver} root=UUID={_uuid(r)} ro "
+        c.put("proc/cmdline", f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-{kver} root=UUID={c.root_uuid} ro "
               f"crashkernel=1G-4G:192M,4G-64G:256M,64G-:512M rhgb quiet{extra}\n")
     else:
-        c.put("proc/cmdline", f"BOOT_IMAGE=/boot/vmlinuz-{kver} root=UUID={_uuid(r)} ro{extra}\n")
+        c.put("proc/cmdline", f"BOOT_IMAGE=/boot/vmlinuz-{kver} root=UUID={c.root_uuid} ro{extra}\n")
 
-    ram_kb = int(c.hw["ram_gb"]) * 1024 * 1024
+    ram_kb = mem_total_kb(c.p)
+    half_kb = ram_kb // 2 & ~3
     mounts = [
         "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0",
         "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0",
-        f"udev /dev devtmpfs rw,nosuid,relatime,size={ram_kb // 2}k,nr_inodes={ram_kb // 8},mode=755,inode64 0 0",
+        f"udev /dev devtmpfs rw,nosuid,relatime,size={half_kb}k,nr_inodes={ram_kb // 8},mode=755,inode64 0 0",
         "devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0",
-        f"tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,size={ram_kb // 10}k,mode=755,inode64 0 0",
-        f"{root_part} / {'xfs' if c.fam == 'rhel' else 'ext4'} rw,relatime 0 0",
-        f"tmpfs /dev/shm tmpfs rw,nosuid,nodev,inode64,size={ram_kb // 2}k 0 0",
+        f"tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,size={ram_kb // 10 & ~3}k,mode=755,inode64 0 0",
+        f"{root_part} / {root_fs_type(c.p)} rw,relatime 0 0",
+        f"tmpfs /dev/shm tmpfs rw,nosuid,nodev,inode64,size={half_kb}k 0 0",
         "tmpfs /run/lock tmpfs rw,nosuid,nodev,noexec,relatime,size=5120k,inode64 0 0",
         "cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot 0 0",
         "/dev/nvme0n1p1 /boot/efi vfat rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=iso8859-1,"
         "shortname=mixed,errors=remount-ro 0 0",
     ]
-    parts = ["major minor  #blocks  name", ""]
-    disk_blocks = int(c.hw["disk_gb"]) * 976562
-    parts += [f" 259        0 {disk_blocks:>10} nvme0n1", f" 259        1 {1048576:>10} nvme0n1p1",
-              f" 259        2 {disk_blocks - 1050624:>10} nvme0n1p2"]
-    raid_tb = int(c.hw.get("raid_tb", 0))
-    if raid_tb:
-        n = r.choice((4, 8)) if raid_tb > 8 else 2
-        per = raid_tb * 976562500 // n
-        for i in range(n):
-            parts.append(f" 259 {3 + i:>8} {per:>10} nvme{i + 1}n1")
-        parts.append(f"   9      127 {raid_tb * 976562500:>10} md127")
+    if c.hw.get("raid_tb", 0):
         mounts.append("/dev/md127 /raid xfs rw,noatime,attr2,inode64,logbufs=8,logbsize=256k,noquota 0 0")
-    if c.dataset_dir:
-        mounts.append(f"{c.ident['subnet_prefix']}.0.{r.randint(5, 40)}:/export/{c.team} {c.dataset_dir} nfs4 "
+    if c.nfs:
+        mounts.append(f"{c.nfs.source} {c.nfs.mountpoint} nfs4 "
                       "rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,namlen=255,hard,proto=tcp,"
-                      "timeo=600,retrans=2,sec=sys,local_lock=none 0 0")
+                      f"timeo=600,retrans=2,sec=sys,clientaddr={c.ident['internal_ip']},"
+                      f"local_lock=none,addr={c.nfs.server} 0 0")
     c.put("proc/mounts", "\n".join(mounts) + "\n")
-    c.put("proc/partitions", "\n".join(parts) + "\n")
+    c.put("proc/partitions", render_partitions(c.p))
 
     nproc = int(c.hw["cpu"]["total_vcpus"])
     busy = c.vllm["enabled"] or c.svc["ray"]["enabled"]
@@ -660,24 +668,10 @@ def _proc_files(c: _Ctx) -> None:
         a, b, cc, d = (int(x) for x in ip.split("."))
         return f"{d:02X}{cc:02X}{b:02X}{a:02X}:{port:04X}"
 
-    listeners: list[tuple[str, int, int]] = []
-    if c.svc["ssh"]["enabled"]:
-        listeners.append(("0.0.0.0", int(c.svc["ssh"]["public_port"]), 0))
-    if c.fam == "ubuntu":
-        listeners.append(("127.0.0.53", 53, 102))
-    for key, uid in (("vllm", 1000), ("docker", 0), ("ray", 1000), ("jupyter", 1000), ("dcgm", 0),
-                     ("ollama", 996), ("mcp", 1000)):
-        s = c.svc[key]
-        if s["enabled"]:
-            listeners.append(("0.0.0.0", int(s["port"]), uid))
-    if c.svc["dcgm"]["enabled"] and c.has_gpu:
-        listeners.append(("127.0.0.1", 5555, 0))
-    if c.svc["ray"]["enabled"]:
-        listeners.append(("0.0.0.0", 6379, 1000))
     rows = ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"]
-    for i, (ip, port, uid) in enumerate(listeners):
-        rows.append(f"{i:4d}: {hexaddr(ip, port)} 00000000:0000 0A 00000000:00000000 00:00000000 "
-                    f"00000000 {uid:5d}        0 {r.randint(15000, 99000)} 1 {_hex(r, 16)} 100 0 0 10 0")
+    for i, lst in enumerate(tcp_listeners(c.p)):
+        rows.append(f"{i:4d}: {hexaddr(lst.ip, lst.port)} 00000000:0000 0A 00000000:00000000 00:00000000 "
+                    f"00000000 {c.uids[lst.user]:5d}        0 {r.randint(15000, 99000)} 1 {_hex(r, 16)} 100 0 0 10 0")
     c.put("proc/net/tcp", "\n".join(rows) + "\n")
 
 
@@ -686,11 +680,12 @@ def _ssh_material(c: _Ctx) -> None:
     r = c.rng("ssh")
     bastion = r.choice(("bastion-01", "jump01", "bastion", "jumphost", "ssh-gw", "admin-gw"))
     laptop = r.choice(("mbp", "laptop", "thinkpad", "ws", "desktop", "dev"))
-    keys = [_ed25519_pub(r, f"{c.admin}@{laptop}-{r.choice(('01', '02', 'home', 'work', _hex(r, 4)))}")]
+    keys = c.admin_keys = [_ed25519_pub(r, f"{c.admin}@{laptop}-{r.choice(('01', '02', 'home', 'work', _hex(r, 4)))}")]
     if r.random() < 0.6:
         keys.append(_ed25519_pub(r, f"{r.choice(('ops', 'deploy', 'ansible', 'ci'))}@{bastion}.{c.domain}"))
     c.put(f"{c.home.lstrip('/')}/.ssh/authorized_keys", "\n".join(keys) + "\n")
-    c.put("root/.ssh/authorized_keys", _ed25519_pub(r, f"root@{bastion}.{c.domain}") + "\n")
+    if c.admin != "root":
+        c.put("root/.ssh/authorized_keys", _ed25519_pub(r, f"root@{bastion}.{c.domain}") + "\n")
 
     known = [f"{ip} {_ed25519_pub(r, '')}" for ip in c.peer_ips[: r.randint(1, 3)]]
     known.append(f"{c.ident['bastion_ip']} {_ed25519_pub(r, '')}")
@@ -889,7 +884,7 @@ def _work_files(c: _Ctx) -> None:
                 f"services:\n  vllm:\n    image: vllm/vllm-openai:{tag}\n    container_name: {v['container_name']}\n"
                 "    runtime: nvidia\n    ipc: host\n    restart: unless-stopped\n"
                 f"    ports:\n      - \"{v['port']}:8000\"\n    volumes:\n      - {c.model_root}:{c.model_root}:ro\n"
-                f"    env_file: {r.choice(('.env', '../.env', '/home/' + c.admin + '/.env'))}\n"
+                f"    env_file: {r.choice(('.env', '../.env', c.home + '/.env'))}\n"
                 f"    command: >\n      --model {v['model_path']}\n      --served-model-name {v['primary_model']}\n"
                 f"      --tensor-parallel-size {v['tensor_parallel_size']}\n"
                 f"      --max-model-len {v['max_model_len']}\n"))
@@ -1148,27 +1143,28 @@ def _auth_log(c: _Ctx) -> None:
     t = start
     while t < end:
         t += r.uniform(3 * 3600, 20 * 3600)
-        if t >= end:
+        if t >= end - 120:
             break
         ip = r.choice((c.ident["bastion_ip"], c.ident["bastion_ip"], c.ident["bastion_ip2"]))
         port = r.randint(32768, 60999)
         sshd_pid += r.randint(50, 4000)
         session += 1
-        fp = _sha256_fp(r)
+        # usually the admin's own key, sometimes the second authorized one
+        fp = ssh_fingerprint(r.choice((c.admin_keys[0], c.admin_keys[0], c.admin_keys[-1])))
         uid = "0" if c.admin == "root" else "1000"
         events += [
-            (t, f"sshd[{sshd_pid}]: Accepted publickey for {c.admin} from {ip} port {port} ssh2: ED25519 SHA256:{fp}"),
+            (t, f"sshd[{sshd_pid}]: Accepted publickey for {c.admin} from {ip} port {port} ssh2: ED25519 {fp}"),
             (t, f"sshd[{sshd_pid}]: pam_unix(sshd:session): session opened for user {c.admin}(uid={uid}) by (uid=0)"),
             (t + 0.2, f"systemd-logind[{logind}]: New session {session} of user {c.admin}."),
         ]
-        dur = r.uniform(120, 3 * 3600)
+        dur = r.uniform(120, min(3 * 3600, end - t))
         for _ in range(r.randint(0, 3)):
-            st = t + r.uniform(30, dur)
+            st = t + r.uniform(30, dur * 0.95)
             cmd = r.choice(sudo_pool)
             events += [
                 (st, f"sudo: {c.admin} : TTY=pts/{r.randint(0, 3)} ; PWD={c.home} ; USER=root ; COMMAND={cmd}"),
                 (st, f"sudo: pam_unix(sudo:session): session opened for user root(uid=0) by {c.admin}(uid={uid})"),
-                (st + r.uniform(1, 90), "sudo: pam_unix(sudo:session): session closed for user root"),
+                (min(st + r.uniform(1, 90), t + dur), "sudo: pam_unix(sudo:session): session closed for user root"),
             ]
         te = t + dur
         events += [

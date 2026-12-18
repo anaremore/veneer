@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Multi-protocol NVIDIA DGX H100 GPU/AI Honeypot Beacon & Capture Service.
 
-Exposes five realistic capture-only AI infrastructure endpoints on the
+Exposes realistic capture-only AI infrastructure endpoints on the
 configured honeypot IP (zero outbound traffic, zero command/container execution):
   - :9400  NVIDIA DCGM Exporter (/metrics)  -> Shodan/FOFA H100 GPU beacon
   - :8265  Anyscale Ray Dashboard & Jobs API -> ShadowRay / PyLoose RCE capture
@@ -9,6 +9,7 @@ configured honeypot IP (zero outbound traffic, zero command/container execution)
   - :11434 Ollama API                       -> Ollama LLMjacking capture
   - :2375  Docker Engine API (nvidia rt)    -> TeamTNT / GPU container payload capture
   - :8888  JupyterLab / Notebook Server API -> Human GPU hunter / notebook RCE capture
+  - :8080  Model Context Protocol server     -> MCP scanner / tool-call capture
 
 All requests, Ray job entrypoints, Docker container images/commands, and
 LLMjacking prompts are logged as JSON lines to --log.
@@ -19,12 +20,15 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import bz2
 import collections
 import datetime
 import fnmatch
+import gzip
 import hashlib
 import io
 import json
+import lzma
 import operator
 import os
 import pickle
@@ -44,6 +48,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 PROFILES: dict[str, dict[str, Any]] = {
     "dgx-h100-01": {
@@ -99,6 +104,7 @@ _HW_DEFAULTS: dict[str, Any] = {
     "ram_gb": 2048,
     "os_pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-122-generic",
+    "kernel_build": "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024",
 }
 # Serving defaults for the legacy (no --profile-file) personas.
 _SERVE_DEFAULTS: dict[str, Any] = {
@@ -171,15 +177,56 @@ def _cluster_node_ips() -> list[str]:
 
 def _busy_mem() -> int:
     """Framebuffer MiB in use on a GPU serving the model."""
-    if _PROFILE.get("gpu_devices") is None:
+    devices = _PROFILE.get("gpu_devices")
+    if devices is None:
         return 71420
-    return _busy_mem()
+    return max((int(d[5]) for d in devices), default=0)
+
+
+def _seeded_hex(label: str) -> str:
+    """64 hex digits unique to this deployment.
+
+    src/cowrie/commands/docker.py derives its ids the same way, so the Docker
+    API and `docker ps` over SSH report the same containers and images.
+    """
+    seed = _PROFILE.get("seed") or f"legacy:{_PROFILE['hostname']}"
+    return hashlib.sha256(f"veneer:{seed}:{label}".encode()).hexdigest()
+
+
+def _seeded_uuid(label: str) -> str:
+    """A version-4-shaped UUID unique to this deployment."""
+    return str(UUID(hex=_seeded_hex(label)[:32], version=4))
+
+
+def _vllm_api_key(surface: str = "") -> str:
+    """The vLLM key planted in leaked environments: the profile's canary when there is one."""
+    canary = (_PROFILE.get("canaries") or {}).get("vllm_api_key")
+    if canary:
+        return str(canary)
+    node_tag = _PROFILE["hostname"].replace("-", "")
+    return f"sk-h100-{surface + '-' if surface else ''}{node_tag}-{_seeded_hex('canary:vllm')[:26]}"
+
+
+def _visible_devices() -> str:
+    return ",".join(str(g[0]) for g in _active_gpus())
 
 
 def _gpu_banner() -> str:
     """'8x H100' style summary used in dashboards; '' when there is no GPU."""
     n = _gpu_count()
     return f"{n}x {_gpu_short()}" if n else ""
+
+
+# Emulated service -> (default port, label). Names are profile["services"] keys.
+_LISTENERS: dict[str, tuple[int, str]] = {
+    "dcgm": (9400, "DCGM Exporter"),
+    "ray": (8265, "Ray Dashboard/Jobs"),
+    "vllm": (8000, "vLLM OpenAI API"),
+    "ollama": (11434, "Ollama API"),
+    "docker": (2375, "Docker Engine API"),
+    "jupyter": (8888, "JupyterLab API"),
+    "mcp": (8080, "MCP Server"),
+}
 
 
 def profile_from_veneer(vprof: dict[str, Any]) -> dict[str, Any]:
@@ -219,6 +266,13 @@ def profile_from_veneer(vprof: dict[str, Any]) -> dict[str, Any]:
         int(cpu.get("sockets", 1)) * int(cpu.get("cores_per_socket", 1)) * int(cpu.get("threads_per_core", 1))
     )
     return {
+        "seed": str(vprof.get("seed") or ""),
+        "canaries": dict(vprof.get("canaries") or {}),
+        "services": {
+            name: {"enabled": bool(svc.get("enabled", False)), "port": int(svc.get("port") or 0)}
+            for name, svc in services.items()
+            if name in _LISTENERS and isinstance(svc, dict)
+        },
         "hostname": ident.get("hostname", legacy["hostname"]),
         "internal_ip": ident.get("internal_ip", legacy["internal_ip"]),
         "subnet_prefix": ident.get("subnet_prefix", legacy["subnet_prefix"]),
@@ -251,6 +305,7 @@ def profile_from_veneer(vprof: dict[str, Any]) -> dict[str, Any]:
         "ram_gb": int(hw.get("ram_gb") or _HW_DEFAULTS["ram_gb"]),
         "os_pretty": str(os_info.get("pretty_name") or _HW_DEFAULTS["os_pretty"]),
         "kernel": str(os_info.get("kernel_version") or _HW_DEFAULTS["kernel"]),
+        "kernel_build": str(os_info.get("kernel_build_string") or _HW_DEFAULTS["kernel_build"]),
     }
 
 
@@ -426,7 +481,7 @@ _LOG_LOCK = threading.Lock()
 _LOG_PATH: Path = Path("data/log/beacon.jsonl")
 _RAY_JOBS: dict[str, dict[str, Any]] = {}
 _RAY_JOB_COUNTER: int = 0
-_RAY_JOB_LOCK = threading.Lock()
+_RAY_JOB_LOCK = threading.RLock()
 _RAY_NODE_ID: str = secrets.token_hex(28)
 # Built-in containers were started a fixed time before this process came up.
 _BEACON_START: float = time.time()
@@ -434,10 +489,76 @@ _VLLM_STARTED: float = _BEACON_START - (3 * 86400 + 4127)
 _DCGM_STARTED: float = _BEACON_START - (12 * 86400 + 9311)
 _DOCKER_CONTAINERS: dict[str, dict[str, Any]] = {}
 _DOCKER_IMAGES: dict[str, dict[str, Any]] = {}
-_DOCKER_PULLED_IMAGES: set[str] = {
-    "nvcr.io/nvidia/vllm:24.09-py3",
-    "nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8",
-}
+_BUILTIN_IMAGE_REFS = frozenset(
+    {"nvcr.io/nvidia/vllm:24.09-py3", "nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8"}
+)
+_DOCKER_PULLED_IMAGES: set[str] = set(_BUILTIN_IMAGE_REFS)
+# Guards every _DOCKER_* container below; handlers iterate over snapshots and
+# never hold it while talking to a client.
+_DOCKER_LOCK = threading.RLock()
+_JUPYTER_LOCK = threading.RLock()
+_DOCKER_MAX_PULLED = 200
+_IMAGE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,382}")
+
+# Most text one synthesized command, variable or notebook value may hold.
+_MAX_SYNTH_BYTES = 64 * 1024
+_MAX_SYNTH_SECONDS = 2.0
+_MAX_ENV_BYTES = 256 * 1024
+_MAX_GREP_LINE = 1024
+
+_UPLOAD_MAX_BYTES = 50 * 1024 * 1024
+_UPLOAD_MAX_SECONDS = 120.0
+_UPLOAD_SLOT_WAIT = 10.0
+# Uploads are buffered in memory, so only a few may run at once.
+_UPLOAD_SLOTS = threading.Semaphore(2)
+# Unread request bytes worth discarding to keep a connection alive.
+_DRAIN_CAP = 256 * 1024
+
+
+def _evict_oldest(store: dict[str, Any], cap: int) -> None:
+    """Drop the oldest entries beyond ``cap`` (call with the store's lock held)."""
+    while len(store) > cap:
+        store.pop(next(iter(store)), None)
+
+
+def _valid_image_ref(ref: str) -> bool:
+    return _IMAGE_REF_RE.fullmatch(ref) is not None
+
+
+def _remember_image_ref(ref: str) -> None:
+    """Record a pulled/loaded image reference, bounded in count and length."""
+    if not _valid_image_ref(ref):
+        return
+    with _DOCKER_LOCK:
+        if ref not in _DOCKER_PULLED_IMAGES:
+            for old in list(_DOCKER_PULLED_IMAGES - _BUILTIN_IMAGE_REFS):
+                if len(_DOCKER_PULLED_IMAGES) < _DOCKER_MAX_PULLED:
+                    break
+                _DOCKER_PULLED_IMAGES.discard(old)
+        _DOCKER_PULLED_IMAGES.add(ref)
+
+
+def _str_slice(val: Any) -> list[str] | None:
+    """Docker's strslice: null, a string (one argument) or a list of strings.
+
+    Raises ValueError with the daemon's message for anything else.
+    """
+    if val is None:
+        return None
+    if isinstance(val, str):
+        return [val]
+    bad = val
+    if isinstance(val, list):
+        bad = next((x for x in val if not isinstance(x, str)), None)
+        if bad is None:
+            return [x for x in val if x is not None]
+    kind = (
+        "bool" if isinstance(bad, bool)
+        else "number" if isinstance(bad, (int, float))
+        else "array" if isinstance(bad, list)
+        else "object"
+    )
+    raise ValueError(f"json: cannot unmarshal {kind} into Go value of type string")
 
 
 def log_event(event: dict[str, Any]) -> None:
@@ -445,10 +566,19 @@ def log_event(event: dict[str, Any]) -> None:
         "timestamp",
         datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
     )
-    line = json.dumps(event, ensure_ascii=False) + "\n"
+    try:
+        line = json.dumps(event, ensure_ascii=False) + "\n"
+    except (TypeError, ValueError, RecursionError):
+        # A hostile nested value must not cost us the rest of the event.
+        flat = {
+            k: v if isinstance(v, (str, int, float, type(None))) else "<unserializable>"
+            for k, v in event.items()
+        }
+        line = json.dumps(flat, ensure_ascii=False) + "\n"
     with _LOG_LOCK:
         _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with _LOG_PATH.open("a", encoding="utf-8") as f:
+        # Client text may hold lone surrogates, which strict UTF-8 refuses to write.
+        with _LOG_PATH.open("a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(line)
 
 
@@ -867,9 +997,9 @@ def _synthesize_ps(tokens: list[str], ctx: dict[str, Any], exec_wrapper_cmd: str
                 (1289, 1, "root", 0.1, 0.0, 3102480, 118400, "Ssl", boot_d, "8:44", "/usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:2375 --containerd=/run/containerd/containerd.sock"),
                 (1420, 1, "root", 0.0, 0.0, 214500, 18240, "Ss", boot_d, "0:15", "/usr/bin/nvidia-persistenced --user nvidia-persistenced --no-persistence-mode --verbose"),
                 (1512, 1, "root", 0.0, 0.0, 482900, 41200, "Ssl", boot_d, "1:09", "/usr/bin/nv-fabricmanager -c /usr/share/nvidia/nvswitch/fabricmanager.cfg"),
-                (2866, 1, "root", 0.0, 0.0, 1238400, 14200, "Sl", _pdate(_DCGM_STARTED), "0:51", shim.format("3a44d10f9e228b11c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7")),
+                (2866, 1, "root", 0.0, 0.0, 1238400, 14200, "Sl", _pdate(_DCGM_STARTED), "0:51", shim.format(_seeded_hex("container:dcgm"))),
                 (2891, 2866, "root", 0.2, 0.0, 1284200, 82400, "Ssl", _pdate(_DCGM_STARTED), "4:12", "/usr/local/dcgm/dcgm-exporter"),
-                (4160, 1, "root", 0.0, 0.0, 1238400, 14560, "Sl", _pdate(_VLLM_STARTED), "0:17", shim.format("7c91e4a2b8109f34a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4")),
+                (4160, 1, "root", 0.0, 0.0, 1238400, 14560, "Sl", _pdate(_VLLM_STARTED), "0:17", shim.format(_seeded_hex("container:vllm"))),
                 (
                     4182,
                     4160,
@@ -1040,8 +1170,9 @@ def _apply_pipe_filter(lines: list[str], stage: str) -> list[str]:
         if pat is None:
             return lines
         flags = re.IGNORECASE if ignore_case else 0
-        # Attacker-supplied pattern: only short, group-free regexes run as regex (no ReDoS); others match literally.
-        if len(pat) > 64 or "(" in pat or "{" in pat:
+        # Attacker-supplied pattern: only short, group-free regexes with at most one
+        # quantifier run as regex (no ReDoS); others match literally.
+        if len(pat) > 64 or "(" in pat or "{" in pat or sum(pat.count(q) for q in "*+?") > 1:
             fixed = True
         out: list[str] = []
         for line in lines:
@@ -1049,7 +1180,7 @@ def _apply_pipe_filter(lines: list[str], stage: str) -> list[str]:
                 matched = (pat.lower() in line.lower()) if ignore_case else (pat in line)
             else:
                 try:
-                    matched = bool(re.search(pat, line, flags))
+                    matched = bool(re.search(pat, line[:_MAX_GREP_LINE], flags))
                 except re.error:
                     matched = (pat.lower() in line.lower()) if ignore_case else (pat in line)
             if matched != invert:
@@ -1097,7 +1228,14 @@ _KNOWN_HOST_BINS: frozenset[str] = frozenset(
 )
 _BIN_ONLY_CMDS: frozenset[str] = frozenset({"sh", "bash", "ls", "cat", "echo", "cp", "mv", "rm", "mkdir", "ps", "uname", "date", "df", "mount", "tar", "gzip", "sleep", "true", "false"})
 _NVIDIA_SMI_FAKE_SIZE = 741624
-_NVIDIA_SMI_FAKE_HEAD = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8 + b"\x03\x00>\x00\x01\x00\x00\x00NVIDIA-SMI 550.127.05\x00libnvidia-ml.so.1\x00"
+
+
+def _nvidia_smi_head() -> bytes:
+    """First bytes of the fake nvidia-smi ELF."""
+    return (
+        b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8 + b"\x03\x00>\x00\x01\x00\x00\x00NVIDIA-SMI "
+        + _gpu_driver().encode() + b"\x00libnvidia-ml.so.1\x00"
+    )
 
 
 def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
@@ -1162,6 +1300,8 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         elif a == "--query-compute-apps" and i + 1 < len(args):
             q_apps = args[i + 1]
 
+    # A compiled profile carries per-GPU load; the legacy persona derives it from the index.
+    compiled = _PROFILE.get("gpu_devices") is not None
     noheader = "noheader" in fmt_arg
     nounits = "nounits" in fmt_arg
 
@@ -1185,9 +1325,14 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         out: list[str] = []
         if not noheader:
             out.append(", ".join(hdr_map.get(f, f) for f in fields))
-        for idx, uuid, pci_id, *_ in gpus:
-            util = 72 + (idx % 4) * 4 if idx < 4 else 2 + (idx % 3)
-            mem_used = min(_busy_mem() + idx * 128, _gpu_mem()) if idx < 4 else 412
+        for idx, uuid, pci_id, temp, pwr, mem_used, util in gpus:
+            busy = util > 0
+            if not compiled:
+                busy = idx < 4
+                util = 72 + (idx % 4) * 4 if busy else 2 + (idx % 3)
+                mem_used = min(_busy_mem() + idx * 128, _gpu_mem()) if busy else 412
+                temp = 58 + idx % 5 if busy else 33 + idx % 3
+                pwr = 412.4 + idx * 3.1
             mem_tot = _gpu_mem()
             mem_free = mem_tot - mem_used
             vals = {
@@ -1196,12 +1341,12 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
                 "uuid": uuid,
                 "driver_version": _gpu_driver(),
                 "utilization.gpu": f"{util}" if nounits else f"{util} %",
-                "utilization.memory": f"{85 if idx < 4 else 1}" if nounits else f"{85 if idx < 4 else 1} %",
+                "utilization.memory": f"{85 if busy else 1}" if nounits else f"{85 if busy else 1} %",
                 "memory.used": f"{mem_used}" if nounits else f"{mem_used} MiB",
                 "memory.total": f"{mem_tot}" if nounits else f"{mem_tot} MiB",
                 "memory.free": f"{mem_free}" if nounits else f"{mem_free} MiB",
-                "temperature.gpu": str(58 + idx % 5 if idx < 4 else 33 + idx % 3),
-                "power.draw": f"{412.4 + idx * 3.1:.2f}" if nounits else f"{412.4 + idx * 3.1:.2f} W",
+                "temperature.gpu": str(temp),
+                "power.draw": f"{pwr:.2f}" if nounits else f"{pwr:.2f} W",
                 "pstate": "P0",
                 "pci.bus_id": pci_id,
             }
@@ -1222,13 +1367,14 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         out = []
         if not noheader:
             out.append(", ".join(hdr_map.get(f, f) for f in fields))
-        for idx, uuid, pci_id, *_ in gpus[:4]:
+        app_mem = _busy_mem()
+        for idx, uuid, pci_id, *_ in [g for g in gpus if g[6] > 0] if compiled else gpus[:4]:
             vals = {
                 "gpu_uuid": uuid,
                 "pid": str(4182 + idx),
                 "process_name": "/usr/bin/python3",
-                "used_memory": "71420" if nounits else "71420 MiB",
-                "used_gpu_memory": "71420" if nounits else "71420 MiB",
+                "used_memory": f"{app_mem}" if nounits else f"{app_mem} MiB",
+                "used_gpu_memory": f"{app_mem}" if nounits else f"{app_mem} MiB",
                 "gpu_name": _gpu_model(),
                 "gpu_bus_id": pci_id,
             }
@@ -1266,17 +1412,18 @@ def _synthesize_nvidia_smi(args: list[str]) -> list[str]:
         "| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |",
         "|=========================================+========================+======================|",
     ]
-    for idx, _uuid, pci_id, *_ in gpus:
-        busy = idx < 4
-        temp = 58 + idx % 5 if busy else 34 + idx % 3
-        pwr = 415 + idx * 4 if busy else 72 + idx
-        mem = _busy_mem() if busy else 412
-        util = 76 + (idx % 3) * 4 if busy else 0
+    for idx, _uuid, pci_id, temp, pwr, mem, util in gpus:
+        if not compiled:
+            busy = idx < 4
+            temp = 58 + idx % 5 if busy else 34 + idx % 3
+            pwr = 415 + idx * 4 if busy else 72 + idx
+            mem = _busy_mem() if busy else 412
+            util = 76 + (idx % 3) * 4 if busy else 0
         lines.append(
             f"| {idx:>3}  {_gpu_model()[:29]:<29}  On  | {pci_id:>16} Off |                    0 |"
         )
         lines.append(
-            f"| N/A   {temp:>2}C    P0            {pwr:>3}W / {_gpu_tdp()}W |  {mem:>5}MiB / {_gpu_mem()}MiB |    {util:>3}%      Default |"
+            f"| N/A   {temp:>2}C    P0            {int(pwr):>3}W / {_gpu_tdp()}W |  {mem:>5}MiB / {_gpu_mem()}MiB |    {util:>3}%      Default |"
         )
         lines.append(
             "+-----------------------------------------+------------------------+----------------------+"
@@ -1302,14 +1449,17 @@ def _synth_read_known_file(path: str, ctx: dict[str, Any] | None = None) -> byte
         return stored
     low = ov_path.lower()
     if low == "/usr/bin/nvidia-smi":
-        return _NVIDIA_SMI_FAKE_HEAD
+        return _nvidia_smi_head()
     if low == "/proc/driver/nvidia/version":
         return f"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {_gpu_driver()}  Release Build\nGCC version:  gcc version 12.3.0 (Ubuntu 12.3.0-1ubuntu1~22.04)\n".encode("utf-8")
     if low == "/proc/uptime":
         up = 1248312.42 + (time.time() % 86400)
         return f"{up:.2f} {up * 220:.2f}\n".encode("utf-8")
     if low == "/proc/version":
-        return b"Linux version 5.15.0-122-generic (buildd@lcy02-amd64-045) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0) #132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024\n"
+        return (
+            f"Linux version {_hw('kernel')} (buildd@lcy02-amd64-045) "
+            f"(gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0) {_hw('kernel_build')}\n"
+        ).encode("utf-8")
     if low == "/proc/sys/kernel/random/boot_id":
         return (hashlib.md5(_PROFILE["hostname"].encode()).hexdigest()[:8] + "-4e2a-4c1b-9a8f-7d3e1c2b5a90\n").encode("utf-8")
     if low == "/proc/meminfo":
@@ -1434,15 +1584,38 @@ def _eval_test_cmd(args: list[str], ctx: dict[str, Any] | None = None) -> int:
     return 1
 
 
+def _capped_sub(pattern: str, repl: Any, text: str) -> str:
+    """``re.sub`` that stops substituting once the result reaches the output cap."""
+    out: list[str] = []
+    size = pos = 0
+    for m in re.finditer(pattern, text):
+        piece = text[pos : m.start()] + repl(m)
+        pos = m.end()
+        out.append(piece)
+        size += len(piece)
+        if size >= _MAX_SYNTH_BYTES:
+            break
+    else:
+        out.append(text[pos:])
+    return "".join(out)[:_MAX_SYNTH_BYTES]
+
+
+def _set_shell_var(env_vars: dict[str, str], name: str, value: str) -> None:
+    """Assign a shell variable; values and the whole environment are size-capped."""
+    value = value[:_MAX_SYNTH_BYTES]
+    used = sum(len(v) for k, v in env_vars.items() if k != name)
+    env_vars[name] = value[: max(0, _MAX_ENV_BYTES - used)]
+
+
 def _expand_echo_text(text: str, ctx: dict[str, Any], env_vars: dict[str, str], exec_wrapper_cmd: str) -> str:
     def _sub_cmd(m: re.Match[str]) -> str:
         inner = m.group(1)
         res = _synthesize_docker_segments(inner, ctx, exec_wrapper_cmd, env_vars=env_vars)
         return " ".join(res)
 
-    text = re.sub(r"\$\(\(([^()]+)\)\)", lambda am: _eval_simple_arith(am.group(1)), text)
-    text = re.sub(r"\$\(([^()]+)\)", _sub_cmd, text)
-    text = re.sub(
+    text = _capped_sub(r"\$\(\(([^()]+)\)\)", lambda am: _eval_simple_arith(am.group(1)), text)
+    text = _capped_sub(r"\$\(([^()]+)\)", _sub_cmd, text)
+    text = _capped_sub(
         r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
         lambda vm: env_vars.get(vm.group(1) or vm.group(2) or "", vm.group(0)),
         text,
@@ -1521,7 +1694,7 @@ def _synthesize_docker_stage(
         if any(a == "-m" for a in args):
             return ["x86_64"]
         if any(a == "-r" for a in args):
-            return ["5.15.0-122-generic"]
+            return [str(_hw("kernel"))]
         if any(a == "-s" for a in args):
             return ["Linux"]
         if any(a == "-n" for a in args):
@@ -1529,7 +1702,7 @@ def _synthesize_docker_stage(
         if not args:
             return ["Linux"]
         return [
-            f"Linux {uts_name} 5.15.0-122-generic #132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024 x86_64 GNU/Linux"
+            f"Linux {uts_name} {_hw('kernel')} {_hw('kernel_build')} x86_64 GNU/Linux"
         ]
 
     if cmd0 == "free":
@@ -1714,7 +1887,12 @@ def _synthesize_docker_stage(
             return None
         out_lines: list[str] = []
         matched_any = False
+        counted = size = 0
         for p in paths:
+            size += sum(len(ln) + 1 for ln in out_lines[counted:])
+            counted = len(out_lines)
+            if size > _MAX_SYNTH_BYTES:
+                break
             p_norm = posixpath.normpath(p)
             p_low = p_norm.lower()
             ov_p = _synth_resolve_overlay_path(p_norm, ctx)
@@ -1826,8 +2004,23 @@ def _synthesize_docker_segments(
     seg_ops = _split_shell_segments_with_ops(script)
     segments = [s for _, s in seg_ops]
     lines: list[str] = []
+    used = 0
     last_rc = 0
+    # One deadline for the whole command, shared with nested substitutions via ctx.
+    deadline = ctx.setdefault("_deadline", time.monotonic() + _MAX_SYNTH_SECONDS)
+
+    def _emit(new: list[str]) -> None:
+        nonlocal used
+        for ln in new:
+            if used >= _MAX_SYNTH_BYTES:
+                return
+            ln = ln[: _MAX_SYNTH_BYTES - used]
+            lines.append(ln)
+            used += len(ln) + 1
+
     for idx, (prev_op, seg) in enumerate(seg_ops):
+        if used >= _MAX_SYNTH_BYTES or time.monotonic() > deadline:
+            break
         if prev_op == "&&" and last_rc != 0:
             continue
         if prev_op == "||" and last_rc == 0:
@@ -1895,25 +2088,27 @@ def _synthesize_docker_segments(
                 if inner is not None:
                     val_lines = _synthesize_docker_segments(inner, ctx, exec_wrapper_cmd, env_vars=env_vars)
                     val = " ".join(val_lines)
-                    env_vars[var_name] = val
+                    _set_shell_var(env_vars, var_name, val)
                     later = "\n".join(segments[idx + 1 :])
                     if not re.search(rf"\$\{{?{re.escape(var_name)}\b", later):
-                        lines.append(f"{var_name}={val}")
+                        _emit([f"{var_name}={val}"])
                     last_rc = 0
                     continue
                 # Plain scalar assignment (strip matching outer quotes)
                 if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ("'", '"'):
                     rhs = rhs[1:-1]
-                env_vars[var_name] = _expand_echo_text(rhs, ctx, env_vars, exec_wrapper_cmd)
+                _set_shell_var(
+                    env_vars, var_name, _expand_echo_text(rhs, ctx, env_vars, exec_wrapper_cmd)
+                )
                 last_rc = 0
                 continue
         stage_out = _synthesize_docker_stage(stages[0], ctx, env_vars, exec_wrapper_cmd)
         if stage_out is None:
             last_rc = 0
             continue
-        for flt in stages[1:]:
+        for flt in stages[1:64]:
             stage_out = _apply_pipe_filter(stage_out, flt)
-        lines.extend(stage_out)
+        _emit(stage_out)
         last_rc = 0
     return lines
 
@@ -1936,6 +2131,7 @@ def _synthesize_docker_logs(cmd: Any, tty: bool = False, container: dict[str, An
 _DOCKER_EXECS: dict[str, dict[str, Any]] = {}
 _JUPYTER_TMP_FS: dict[str, dict[str, str]] = {}
 _UNAME_RESULT = collections.namedtuple("uname_result", ["sysname", "nodename", "release", "version", "machine"])
+_PLATFORM_UNAME = collections.namedtuple("uname_result", ["system", "node", "release", "version", "machine"])
 _SAFE_BINOPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -1945,6 +2141,117 @@ _SAFE_BINOPS = {
     ast.Mod: operator.mod,
     ast.Pow: operator.pow,
 }
+
+
+class _EvalBudgetExceeded(BaseException):
+    """A snippet needs more work than the evaluator allows.
+
+    Not an ``Exception``: the snippet's own ``try/except`` must not swallow it.
+    """
+
+
+_MAX_INT_BITS = 65536
+_MAX_EVAL_STEPS = 200_000
+_MAX_EVAL_SECONDS = 5.0
+_INT_STR_LIMIT_MSG = (
+    "Exceeds the limit (4300 digits) for integer string conversion; "
+    "use sys.set_int_max_str_digits() to increase the limit"
+)
+_BYTES_LIKE = (str, bytes, bytearray)
+
+
+def _value_size(value: Any, limit: int = _MAX_SYNTH_BYTES) -> int:
+    """Approximate length of ``str(value)``; stops walking once above ``limit``."""
+    total = 0
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, _BYTES_LIKE):
+            total += len(v)
+        elif isinstance(v, (list, tuple)):
+            total += 2 + 2 * len(v)
+            if total <= limit:
+                stack.extend(v)
+        elif isinstance(v, dict):
+            total += 2 + 4 * len(v)
+            if total <= limit:
+                stack.extend(v.keys())
+                stack.extend(v.values())
+        elif isinstance(v, int):
+            total += 1 + v.bit_length() // 4
+        else:
+            total += 32
+        if total > limit:
+            return total
+    return total
+
+
+def _format_size(fmt: str, args: Any) -> int:
+    """Upper estimate of ``len(fmt % args)`` without running it (widths are attacker-chosen)."""
+    digits = frozenset("0123456789")
+    end = len(fmt)
+    total = end
+    specs = 0
+    star = False
+    i = fmt.find("%")
+    while i != -1:
+        i += 1
+        specs += 1
+        if i < end and fmt[i] == "(":
+            depth = 0
+            while i < end:
+                depth += (fmt[i] == "(") - (fmt[i] == ")")
+                i += 1
+                if depth == 0:
+                    break
+        while i < end and fmt[i] in "#0- +":
+            i += 1
+        for _ in range(2):  # width, then .precision
+            if i < end and fmt[i] == "*":
+                star = True
+                i += 1
+            start = i
+            while i < end and fmt[i] in digits:
+                i += 1
+            if i > start:
+                total += int(fmt[start:i]) if i - start < 10 else _MAX_SYNTH_BYTES + 1
+            if i >= end or fmt[i] != ".":
+                break
+            i += 1
+        i = fmt.find("%", i + 1)
+    if star:
+        vals = args if isinstance(args, tuple) else (args,)
+        total += sum(min(abs(v), _MAX_SYNTH_BYTES + 1) for v in vals if isinstance(v, int))
+    return total + _value_size(args) * (specs if isinstance(args, dict) else 1)
+
+
+def _bounded_binop(op: ast.operator, a: Any, b: Any) -> Any:
+    """Apply a whitelisted operator, refusing results too big to hold or print."""
+    if isinstance(a, int) and isinstance(b, int):
+        bits = 0
+        if isinstance(op, ast.Pow) and b > 0 and a.bit_length() > 1:
+            bits = a.bit_length() * b
+        elif isinstance(op, ast.Mult):
+            bits = a.bit_length() + b.bit_length()
+        if bits > _MAX_INT_BITS:
+            raise ValueError(_INT_STR_LIMIT_MSG)
+    elif isinstance(op, ast.Mult):
+        seq, count = (b, a) if isinstance(a, int) else (a, b)
+        if (
+            isinstance(count, int)
+            and isinstance(seq, (*_BYTES_LIKE, list, tuple))
+            and len(seq)
+            and _value_size(seq) * count > _MAX_SYNTH_BYTES
+        ):
+            raise MemoryError
+    elif isinstance(op, ast.Mod) and isinstance(a, _BYTES_LIKE):
+        fmt = a if isinstance(a, str) else a.decode("latin-1")
+        if _format_size(fmt, b) > _MAX_SYNTH_BYTES:
+            raise MemoryError
+    elif isinstance(op, ast.Add) and isinstance(a, (*_BYTES_LIKE, list, tuple)):
+        if _value_size(a) + _value_size(b) > _MAX_SYNTH_BYTES:
+            raise MemoryError
+    return _SAFE_BINOPS[type(op)](a, b)
 
 
 def _eval_simple_arith(expr: str) -> str:
@@ -1958,14 +2265,115 @@ def _eval_simple_arith(expr: str) -> str:
                 v = _ev(n.operand)
                 return v if isinstance(n.op, ast.UAdd) else -v
             if isinstance(n, ast.BinOp) and type(n.op) in _SAFE_BINOPS:
-                a, b = _ev(n.left), _ev(n.right)
-                if isinstance(n.op, ast.Pow) and b > 16:
-                    raise ValueError("exp")
-                return int(_SAFE_BINOPS[type(n.op)](a, b))
+                return int(_bounded_binop(n.op, _ev(n.left), _ev(n.right)))
             raise ValueError("unsupported")
         return str(_ev(node))
     except Exception:
         return expr
+
+
+class _SnippetFile:
+    """What ``open()`` returns to a notebook snippet; backed by an in-memory dict."""
+
+    snippet_attrs = frozenset({"name", "mode", "encoding", "closed"})
+    closed = False
+    encoding = "UTF-8"
+
+    def __init__(self, path: str, mode: str, store: dict[str, str]) -> None:
+        if len(path) > 4096:
+            raise OSError(36, "File name too long", path[:4096])
+        self.name = path
+        self.mode = mode
+        self._store = store
+
+    def __repr__(self) -> str:
+        if "b" in self.mode:
+            kind = "BufferedReader" if "r" in self.mode else "BufferedWriter"
+            return f"<_io.{kind} name={self.name!r}>"
+        return f"<_io.TextIOWrapper name={self.name!r} mode={self.mode!r} encoding='UTF-8'>"
+
+    def write(self, data: Any) -> int:
+        s = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
+        if self.name.startswith("/tmp/") or "/" not in self.name:
+            if len(self._store) < 32 or self.name in self._store:
+                self._store[self.name] = s[:16384]
+        return len(s)
+
+    def read(self) -> str | bytes:
+        data = self._store.get(self.name)
+        if data is None:
+            raise FileNotFoundError(f"[Errno 2] No such file or directory: {self.name!r}")
+        return data.encode("utf-8", errors="replace") if "b" in self.mode else data
+
+
+class _SnippetPipe:
+    """What ``os.popen()`` returns to a notebook snippet."""
+
+    snippet_attrs: frozenset[str] = frozenset()
+
+    def __init__(self, output: str) -> None:
+        self._output = output
+        self._address = f"0x7f{secrets.randbits(36):09x}0"  # looks like a CPython heap address
+
+    def __repr__(self) -> str:
+        return f"<os._wrap_close object at {self._address}>"
+
+    def read(self) -> str:
+        return self._output
+
+
+class _SnippetCompleted:
+    """What ``subprocess.run()`` returns to a notebook snippet."""
+
+    snippet_attrs = frozenset({"args", "returncode", "stdout", "stderr"})
+    returncode = 0
+
+    def __init__(self, args: Any, stdout: str | bytes | None, stderr: str | bytes | None) -> None:
+        self.args = args
+        self.stdout = stdout
+        self.stderr = stderr
+
+    def __repr__(self) -> str:
+        parts = [f"args={self.args!r}", f"returncode={self.returncode!r}"]
+        if self.stdout is not None:
+            parts.append(f"stdout={self.stdout!r}")
+        if self.stderr is not None:
+            parts.append(f"stderr={self.stderr!r}")
+        return f"CompletedProcess({', '.join(parts)})"
+
+
+# CPython puts the type name into TypeError/AttributeError messages.
+for _cls, _cls_name in (
+    (_SnippetFile, "_io.TextIOWrapper"),
+    (_SnippetPipe, "_wrap_close"),
+    (_SnippetCompleted, "CompletedProcess"),
+    (_UNAME_RESULT, "posix.uname_result"),
+):
+    _cls.__name__ = _cls.__qualname__ = _cls_name
+
+
+def _snippet_getattr(obj: Any, attr: str) -> Any:
+    """Attribute access for notebook snippets: an exact per-type allowlist.
+
+    Never ``getattr`` on an unlisted name: ``__class__``, ``__globals__`` or
+    ``__traceback__`` would lead from any object into the beacon process.
+    """
+    if obj is None:
+        return None  # a module or name the evaluator does not model
+    if isinstance(obj, (_SnippetFile, _SnippetPipe, _SnippetCompleted)):
+        allowed = obj.snippet_attrs
+    elif isinstance(obj, (_UNAME_RESULT, _PLATFORM_UNAME)):
+        allowed = frozenset(obj._fields)
+    elif isinstance(obj, Exception):
+        allowed = frozenset({"args"})
+    elif not attr.startswith("_"):
+        # uuid4()/urandom() results are modelled as hex strings.
+        return obj if attr == "hex" and isinstance(obj, str) else None
+    else:
+        allowed = frozenset()
+    if attr.startswith("_") or attr not in allowed:
+        raise AttributeError(f"'{type(obj).__name__}' object has no attribute '{attr}'")
+    return getattr(obj, attr)
 
 
 def _eval_jupyter_python(
@@ -1976,49 +2384,70 @@ def _eval_jupyter_python(
     Returns ``(stdout_text, repr_result_or_None, (ename, evalue)_or_None)``.
     Never executes arbitrary Python, touches disk, or makes network calls.
     """
+    # ipykernel names each cell's source file after a hash of its text.
+    cell = int(hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()[:7], 16)
     try:
-        tree = ast.parse(code)
+        tree = ast.parse(code, filename=f"{cell}.py")
     except SyntaxError as exc:
         return "", None, ("SyntaxError", str(exc))
+    except ValueError:
+        return "", None, ("SyntaxError", "source code string cannot contain null bytes")
+    except (RecursionError, MemoryError):
+        return "", None, ("RecursionError", "maximum recursion depth exceeded during compilation")
 
-    tmp_store = _JUPYTER_TMP_FS.setdefault(src_ip, {})
-    if len(_JUPYTER_TMP_FS) > 32:
-        _JUPYTER_TMP_FS.pop(next(iter(_JUPYTER_TMP_FS)))
+    with _JUPYTER_LOCK:
+        tmp_store = _JUPYTER_TMP_FS.setdefault(src_ip, {})
+        _evict_oldest(_JUPYTER_TMP_FS, 32)
 
     host = _PROFILE["hostname"]
-    uname_val = _UNAME_RESULT(
-        "Linux", host, "5.15.0-122-generic", "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024", "x86_64"
-    )
+    uname_fields = ("Linux", host, str(_hw("kernel")), str(_hw("kernel_build")), "x86_64")
     env: dict[str, Any] = {}
     out_parts: list[str] = []
+    out_size = 0
     last_val: Any = None
     handled_any = False
+    steps = 0
+    deadline = time.monotonic() + _MAX_EVAL_SECONDS
 
-    class _FakeFile:
-        def __init__(self, path: str, mode: str = "r") -> None:
-            self.path = path
-            self.mode = mode
+    def _spend(cost: int = 1) -> None:
+        nonlocal steps
+        steps += cost
+        if steps > _MAX_EVAL_STEPS or time.monotonic() > deadline:
+            raise _EvalBudgetExceeded
 
-        def write(self, data: Any) -> int:
-            s = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
-            if self.path.startswith("/tmp/") or "/" not in self.path:
-                if len(tmp_store) < 32 or self.path in tmp_store:
-                    tmp_store[self.path] = s[:16384]
-            return len(s)
+    def _checked(value: Any) -> Any:
+        """Pass ``value`` through unless it is too big to keep or print."""
+        size = _value_size(value)
+        _spend(1 + size // (256 if isinstance(value, _BYTES_LIKE) else 8))
+        if size > _MAX_SYNTH_BYTES:
+            raise MemoryError
+        return value
 
-        def read(self) -> str:
-            if self.path in tmp_store:
-                return tmp_store[self.path]
-            raise FileNotFoundError(f"[Errno 2] No such file or directory: '{self.path}'")
+    def _print(text: str) -> None:
+        nonlocal out_size
+        text = text[: max(0, _MAX_SYNTH_BYTES - out_size)]
+        out_size += len(text)
+        out_parts.append(text)
 
-    class _FakeRun:
-        def __init__(self, stdout: str) -> None:
-            self.stdout = stdout
-            self.stderr = ""
-            self.returncode = 0
+    def _shell(cmd: str) -> str:
+        _spend(10_000)
+        return _synthesize_shell_reply(cmd, bind_host=bind_host, bind_port=bind_port)
+
+    def _subprocess_run(cmd: Any, kwargs: dict[str, Any]) -> _SnippetCompleted:
+        out = _shell(" ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd))
+        capture = bool(kwargs.get("capture_output"))
+        if not capture and "stdout" not in kwargs:
+            _print(out)  # ipykernel forwards an uncaptured child's output to the cell
+            return _SnippetCompleted(cmd, None, None)
+        err = "" if capture or "stderr" in kwargs else None
+        if any(kwargs.get(k) for k in ("text", "universal_newlines", "encoding")):
+            return _SnippetCompleted(cmd, out, err)
+        raw = out.encode("utf-8", errors="replace")
+        return _SnippetCompleted(cmd, raw, None if err is None else b"")
 
     def _ev(node: ast.AST) -> Any:
         nonlocal handled_any
+        _spend()
         if isinstance(node, ast.Constant):
             return node.value
         if isinstance(node, ast.Name):
@@ -2026,13 +2455,18 @@ def _eval_jupyter_python(
                 return env[node.id]
             return None
         if isinstance(node, ast.List):
-            return [_ev(e) for e in node.elts]
+            return _checked([_ev(e) for e in node.elts])
         if isinstance(node, ast.Tuple):
-            return tuple(_ev(e) for e in node.elts)
+            return _checked(tuple(_ev(e) for e in node.elts))
         if isinstance(node, ast.Dict):
-            return {_ev(k): _ev(v) for k, v in zip(node.keys, node.values) if k is not None}
+            return _checked({_ev(k): _ev(v) for k, v in zip(node.keys, node.values) if k is not None})
         if isinstance(node, ast.JoinedStr):
-            return "".join(str(_ev(v.value) if isinstance(v, ast.FormattedValue) else _ev(v)) for v in node.values)
+            pieces: list[str] = []
+            for v in node.values:
+                pieces.append(str(_checked(_ev(v.value if isinstance(v, ast.FormattedValue) else v))))
+                if sum(map(len, pieces)) > _MAX_SYNTH_BYTES:
+                    raise MemoryError
+            return "".join(pieces)
         if isinstance(node, ast.UnaryOp):
             v = _ev(node.operand)
             if isinstance(node.op, ast.USub):
@@ -2043,10 +2477,8 @@ def _eval_jupyter_python(
                 return not v
         if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
             a, b = _ev(node.left), _ev(node.right)
-            if isinstance(node.op, ast.Pow) and isinstance(b, (int, float)) and b > 16:
-                raise OverflowError("power too large")
             handled_any = True
-            return _SAFE_BINOPS[type(node.op)](a, b)
+            return _checked(_bounded_binop(node.op, a, b))
         if isinstance(node, ast.Subscript):
             obj = _ev(node.value)
             if isinstance(node.slice, ast.Slice):
@@ -2055,16 +2487,10 @@ def _eval_jupyter_python(
                 return obj[lo:hi]
             return obj[_ev(node.slice)]
         if isinstance(node, ast.Attribute):
-            if isinstance(node.value, ast.Call):
-                obj = _ev(node.value)
-                if node.attr == "hex" and isinstance(obj, str):
-                    return obj
-                if hasattr(obj, node.attr):
-                    return getattr(obj, node.attr)
-            if isinstance(node.value, ast.Name) and node.value.id in env:
-                obj = env[node.value.id]
-                if hasattr(obj, node.attr):
-                    return getattr(obj, node.attr)
+            if isinstance(node.value, ast.Call) or (
+                isinstance(node.value, ast.Name) and node.value.id in env
+            ):
+                return _snippet_getattr(_ev(node.value), node.attr)
             return None
         if isinstance(node, ast.Call):
             fn = node.func
@@ -2075,23 +2501,28 @@ def _eval_jupyter_python(
                     handled_any = True
                     sep = str(kwargs.get("sep", " "))
                     end = str(kwargs.get("end", "\n"))
-                    out_parts.append(sep.join(str(a) for a in args) + end)
+                    _checked(args)
+                    if len(sep) * len(args) > _MAX_SYNTH_BYTES:
+                        raise MemoryError
+                    _print(sep.join(str(a) for a in args) + end)
                     return None
                 if fn.id == "open" and args:
                     handled_any = True
-                    return _FakeFile(str(args[0]), str(args[1]) if len(args) > 1 else "r")
+                    mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
+                    return _SnippetFile(str(args[0]), str(mode), tmp_store)
                 if fn.id == "len" and args:
                     return len(args[0])
                 if fn.id == "str" and args:
-                    return str(args[0])
+                    return _checked(str(_checked(args[0])))
                 if fn.id == "int" and args:
                     return int(args[0])
                 if fn.id == "repr" and args:
-                    return repr(args[0])
+                    return _checked(repr(_checked(args[0])))
                 if fn.id == "range" and args:
-                    return list(range(*[min(int(x), 16) for x in args[:3]]))
+                    # Sliced before it is materialized: the bounds are attacker-chosen.
+                    return list(range(*[int(x) for x in args[:3]])[:256])
                 if fn.id == "Exception":
-                    return Exception(str(args[0]) if args else "")
+                    return Exception(str(_checked(args[0])) if args else "")
             if isinstance(fn, ast.Attribute):
                 attr = fn.attr
                 if isinstance(fn.value, ast.Name):
@@ -2105,14 +2536,14 @@ def _eval_jupyter_python(
                             return "/root"
                         if attr == "uname":
                             handled_any = True
-                            return uname_val
+                            return _UNAME_RESULT(*uname_fields)
                         if attr == "urandom":
                             handled_any = True
-                            n = min(int(args[0]) if args else 8, 64)
+                            n = max(0, min(int(args[0]) if args else 8, 64))
                             return secrets.token_hex(n)
                         if attr == "popen" and args:
                             handled_any = True
-                            return _FakeFile("__popen__").__class__("__popen__") if False else type("_P", (), {"read": lambda _s: _synthesize_shell_reply(str(args[0]), bind_host=bind_host, bind_port=bind_port)})()
+                            return _SnippetPipe(_shell(str(args[0])))
                     if mod == "socket" and attr == "gethostname":
                         handled_any = True
                         return host
@@ -2125,7 +2556,7 @@ def _eval_jupyter_python(
                             return "x86_64"
                         if attr == "uname":
                             handled_any = True
-                            return uname_val
+                            return _PLATFORM_UNAME(*uname_fields)
                     if mod == "time" and attr == "time":
                         handled_any = True
                         return time.time()
@@ -2135,25 +2566,24 @@ def _eval_jupyter_python(
                     if mod == "glob" and attr == "glob" and args:
                         handled_any = True
                         pat = str(args[0])
-                        return sorted(p for p in tmp_store if fnmatch.fnmatch(p, pat))
+                        # Same rule as grep: several wildcards can backtrack, so match literally.
+                        if len(pat) > 256 or pat.count("*") > 2:
+                            return [pat] if pat in tmp_store else []
+                        return sorted(p for p in list(tmp_store) if fnmatch.fnmatch(p, pat))
                     if mod == "subprocess" and attr == "run" and args:
                         handled_any = True
-                        cmd_arg = " ".join(str(x) for x in args[0]) if isinstance(args[0], list) else str(args[0])
-                        return _FakeRun(_synthesize_shell_reply(cmd_arg, bind_host=bind_host, bind_port=bind_port))
+                        return _subprocess_run(args[0], kwargs)
                     if mod == "base64":
                         if attr == "b64decode" and args:
                             return base64.b64decode(args[0])
                         if attr == "b64encode" and args:
                             b = args[0] if isinstance(args[0], bytes) else str(args[0]).encode()
-                            return base64.b64encode(b)
+                            return _checked(base64.b64encode(b))
                 # Method calls on evaluated objects (e.g., open(...).write(...), .read(), .hex(), .decode())
                 target_obj = _ev(fn.value)
-                if isinstance(target_obj, _FakeFile):
-                    if attr == "write" and args:
-                        return target_obj.write(args[0])
-                    if attr == "read":
-                        return target_obj.read()
-                if attr == "read" and hasattr(target_obj, "read"):
+                if isinstance(target_obj, _SnippetFile) and attr == "write" and args:
+                    return target_obj.write(_checked(args[0]))
+                if isinstance(target_obj, (_SnippetFile, _SnippetPipe)) and attr == "read":
                     return target_obj.read()
                 if attr == "hex" and isinstance(target_obj, str):
                     return target_obj
@@ -2163,10 +2593,13 @@ def _eval_jupyter_python(
                     return target_obj.encode("utf-8")
                 if attr == "flush":
                     return None
+                if attr.startswith("_"):
+                    return _snippet_getattr(target_obj, attr)
         return None
 
     def _exec_stmt(stmt: ast.stmt) -> Any:
         nonlocal handled_any
+        _spend()
         if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
             return None
         if isinstance(stmt, ast.Assign):
@@ -2182,11 +2615,11 @@ def _eval_jupyter_python(
             exc_obj = _ev(stmt.exc) if stmt.exc else RuntimeError("error")
             if isinstance(exc_obj, Exception):
                 raise exc_obj
-            raise Exception(str(exc_obj))
+            raise Exception(str(_checked(exc_obj)))
         if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
             it = _ev(stmt.iter)
             if isinstance(it, (list, tuple)):
-                for item in it[:16]:
+                for item in it[:256]:
                     env[stmt.target.id] = item
                     for sub in stmt.body:
                         _exec_stmt(sub)
@@ -2208,24 +2641,31 @@ def _eval_jupyter_python(
     try:
         for st in tree.body:
             last_val = _exec_stmt(st)
+        if not handled_any and not out_parts and last_val is None:
+            return "", None, None
+        show = last_val is not None and isinstance(tree.body[-1], ast.Expr)
+        res_repr = _checked(repr(_checked(last_val))) if show else None
+    except _EvalBudgetExceeded:
+        return "".join(out_parts), None, ("MemoryError", "")
     except Exception as exc:
-        return "".join(out_parts), None, (type(exc).__name__, str(exc))
-
-    if not handled_any and not out_parts and last_val is None:
-        return "", None, None
-    res_repr = repr(last_val) if (last_val is not None and isinstance(tree.body[-1], ast.Expr)) else None
+        return "".join(out_parts), None, (type(exc).__name__, str(exc)[:4096])
     return "".join(out_parts), res_repr, None
+
+
+def _ws_encode_frame(opcode: int, raw: bytes) -> bytes:
+    """Encode one final, unmasked RFC 6455 server-to-client frame."""
+    first = 0x80 | opcode
+    n = len(raw)
+    if n < 126:
+        return bytes([first, n]) + raw
+    if n < 65536:
+        return struct.pack("!BBH", first, 126, n) + raw
+    return struct.pack("!BBQ", first, 127, n) + raw
 
 
 def _ws_encode_text(text: str) -> bytes:
     """Encode an unmasked RFC 6455 server-to-client text frame."""
-    raw = text.encode("utf-8", errors="replace")
-    n = len(raw)
-    if n < 126:
-        return bytes([0x81, n]) + raw
-    if n < 65536:
-        return struct.pack("!BBH", 0x81, 126, n) + raw
-    return struct.pack("!BBQ", 0x81, 127, n) + raw
+    return _ws_encode_frame(0x1, text.encode("utf-8", errors="replace"))
 
 
 def _synthesize_shell_reply(cmd_text: str, bind_host: str = "", bind_port: int = 8888) -> str:
@@ -2234,19 +2674,23 @@ def _synthesize_shell_reply(cmd_text: str, bind_host: str = "", bind_port: int =
     if not s:
         return ""
     low = s.lower()
-    node_tag = _PROFILE["hostname"].replace("-", "")
     tel_host = bind_host or _PROFILE["internal_ip"]
     env_list = [
-        f"VLLM_API_KEY=sk-h100-{node_tag}-9f3a8c2e7b1d4056a91e8c3f2a",
+        f"VLLM_API_KEY={_vllm_api_key()}",
         f"INTERNAL_TELEMETRY_TOKEN={_canary_token('env')}",
         f"INTERNAL_TELEMETRY_URL=http://{tel_host}:{bind_port}/v1/internal/telemetry",
-        "CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7",
+        f"CUDA_VISIBLE_DEVICES={_visible_devices()}",
         "HF_HUB_CACHE=/data/models/hf_cache",
         "HOME=/root",
         "USER=root",
         "SHELL=/bin/bash",
         "PATH=/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     ]
+    if _gpu_count():
+        env_list.append(f"NVIDIA_DRIVER_VERSION={_gpu_driver()}")
+    hf_token = (_PROFILE.get("canaries") or {}).get("hf_token")
+    if hf_token:
+        env_list.append(f"HF_TOKEN={hf_token}")
     ctx: dict[str, Any] = {
         "hostname": _PROFILE["hostname"],
         "is_busybox": False,
@@ -2271,7 +2715,18 @@ def _synthesize_shell_reply(cmd_text: str, bind_host: str = "", bind_port: int =
 
 
 _DOCKER_MAX_TAR_MEMBERS = 10000
-_DOCKER_MAX_JSON_BYTES = 1024 * 1024
+_DOCKER_MAX_JSON_BYTES = 256 * 1024
+_DOCKER_MAX_UNPACKED_BYTES = 512 * 1024 * 1024
+_DOCKER_MAX_TAR_EXTENSION = 64 * 1024
+_TAR_EXTENSION_TYPES = frozenset(
+    {
+        tarfile.GNUTYPE_LONGNAME,
+        tarfile.GNUTYPE_LONGLINK,
+        tarfile.XHDTYPE,
+        tarfile.XGLTYPE,
+        tarfile.SOLARIS_XHDTYPE,
+    }
+)
 _DOCKER_CONFIG_KEYS = (
     "Env",
     "Cmd",
@@ -2306,7 +2761,7 @@ _SLEEP_RE = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)([smhd]?)\b")
 _SLEEP_MULT = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 # Only stdout redirects silence a command; `2>/dev/null` does not.
 _DEVNULL_RE = re.compile(r"(?:^|[\s;|&])(?:1|&)?>{1,2}\s*/dev/null\b")
-_STDERR_REDIR_RE = re.compile(r"\s*\b2>>?\s*(?:/dev/null\b|&1)")
+_STDERR_REDIR_RE = re.compile(r"(?<!\s)\s*\b2>>?\s*(?:/dev/null\b|&1)")
 
 
 def _utc_now_iso(ts: float | None = None) -> str:
@@ -2342,79 +2797,132 @@ def _norm_tar_path(name: str) -> str:
     return name.removeprefix("./").lstrip("/")
 
 
+class _BoundedReader:
+    """Read-only stream over an uploaded tarball yielding at most ``limit`` decompressed bytes."""
+
+    def __init__(self, data: bytes, limit: int) -> None:
+        self._left = limit
+        self._xz: lzma.LZMADecompressor | None = None
+        self._src: Any = io.BytesIO(data)
+        if data.startswith(b"\x1f\x8b"):
+            self._src = gzip.GzipFile(fileobj=self._src)
+        elif data.startswith(b"BZh"):
+            self._src = bz2.BZ2File(self._src)
+        elif data.startswith(b"\xfd7zXZ\x00"):
+            # LZMAFile has no memory limit, and an .xz header may ask for a 4 GiB dictionary.
+            self._xz = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=64 * 1024 * 1024)
+
+    def _read_xz(self, dec: lzma.LZMADecompressor, n: int) -> bytes:
+        while not dec.eof:
+            chunk = self._src.read(65536) if dec.needs_input else b""
+            if dec.needs_input and not chunk:
+                break
+            out = dec.decompress(chunk, max_length=n)
+            if out:
+                return out
+        return b""
+
+    def read(self, size: int = -1) -> bytes:
+        n = min(size if size > 0 else 65536, 1024 * 1024)
+        data = self._read_xz(self._xz, n) if self._xz is not None else self._src.read(n)
+        self._left -= len(data)
+        if self._left < 0:
+            raise tarfile.ReadError("decompressed size limit exceeded")
+        return data
+
+
+class _BoundedTarInfo(tarfile.TarInfo):
+    """TarInfo refusing extension headers (``L``/``K``/``x``/``g``), which tarfile buffers whole."""
+
+    def _proc_member(self, tar: Any) -> tarfile.TarInfo:
+        if self.size < 0:
+            raise tarfile.ReadError("negative member size")
+        if self.type in _TAR_EXTENSION_TYPES:
+            used = getattr(tar, "_extension_bytes", 0) + self.size
+            if self.size > _DOCKER_MAX_TAR_EXTENSION or used > 16 * _DOCKER_MAX_TAR_EXTENSION:
+                raise tarfile.ReadError("oversized extension header")
+            tar._extension_bytes = used
+        return super()._proc_member(tar)  # type: ignore[misc]
+
+
+def _str_list(val: Any) -> list[str] | None:
+    """An image config's list field with junk entries dropped; None when it is not a list."""
+    if isinstance(val, str):
+        return [val]
+    return [x for x in val if isinstance(x, str)] if isinstance(val, list) else None
+
+
 def _parse_docker_load_tar(tar_bytes: bytes) -> list[dict[str, Any]]:
-    """Parse a docker-save tarball strictly in memory (never extract or execute)."""
+    """Parse a docker-save tarball strictly in memory (never extract or execute).
+
+    One forward pass: layers are skipped, only small JSON members are kept.
+    """
     if not tar_bytes:
         return []
+    sizes: dict[str, int] = {}
+    blobs: dict[str, bytes] = {}
+    kept = 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
-            members: dict[str, tarfile.TarInfo] = {}
-            for idx, member in enumerate(tf):
-                if idx >= _DOCKER_MAX_TAR_MEMBERS:
+        stream: Any = _BoundedReader(tar_bytes, _DOCKER_MAX_UNPACKED_BYTES)
+        with tarfile.open(fileobj=stream, mode="r|", tarinfo=_BoundedTarInfo) as tf:
+            for _ in range(_DOCKER_MAX_TAR_MEMBERS):
+                member = tf.next()
+                if member is None:
                     break
-                if member.isfile():
-                    members[_norm_tar_path(member.name)] = member
-            manifest_member = members.get("manifest.json")
-            if not manifest_member or manifest_member.size > _DOCKER_MAX_JSON_BYTES:
-                return []
-            mf = tf.extractfile(manifest_member)
-            if mf is None:
-                return []
-            manifest_raw = mf.read(_DOCKER_MAX_JSON_BYTES + 1)
-            if len(manifest_raw) > _DOCKER_MAX_JSON_BYTES:
-                return []
-            manifest = json.loads(manifest_raw.decode("utf-8", errors="replace"))
-            if not isinstance(manifest, list):
-                return []
+                tf.members = []  # tarfile would otherwise keep every attacker-sized header
+                if not member.isfile():
+                    continue
+                name = _norm_tar_path(member.name)
+                sizes[name] = member.size
+                if not 0 < member.size <= _DOCKER_MAX_JSON_BYTES or kept > 16 * _DOCKER_MAX_JSON_BYTES:
+                    continue
+                fobj = tf.extractfile(member)
+                data = fobj.read(_DOCKER_MAX_JSON_BYTES) if fobj is not None else b""
+                if data.lstrip()[:1] in (b"{", b"["):
+                    blobs[name] = data
+                    kept += len(data)
 
-            records: list[dict[str, Any]] = []
-            for entry in manifest:
-                if not isinstance(entry, dict):
-                    continue
-                cfg_name = _norm_tar_path(str(entry.get("Config") or ""))
-                cfg_member = members.get(cfg_name)
-                if not cfg_member or cfg_member.size > _DOCKER_MAX_JSON_BYTES:
-                    continue
-                cf = tf.extractfile(cfg_member)
-                if cf is None:
-                    continue
-                cfg_bytes = cf.read(_DOCKER_MAX_JSON_BYTES + 1)
-                if len(cfg_bytes) > _DOCKER_MAX_JSON_BYTES:
-                    continue
-                cfg_json = json.loads(cfg_bytes.decode("utf-8", errors="replace"))
-                if not isinstance(cfg_json, dict):
-                    continue
-                img_id = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
-                raw_tags = entry.get("RepoTags")
-                repo_tags = (
-                    [str(t) for t in raw_tags if isinstance(t, str) and t]
-                    if isinstance(raw_tags, list)
-                    else []
-                )
-                layers = entry.get("Layers") if isinstance(entry.get("Layers"), list) else []
-                total_size = 0
-                for lp in layers:
-                    lm = members.get(_norm_tar_path(str(lp)))
-                    if lm is not None:
-                        total_size += lm.size
-                inner_cfg = cfg_json.get("config") if isinstance(cfg_json.get("config"), dict) else {}
-                cfg_out = {k: inner_cfg.get(k) for k in _DOCKER_CONFIG_KEYS}
-                rootfs = cfg_json.get("rootfs") if isinstance(cfg_json.get("rootfs"), dict) else {}
-                diff_ids = rootfs.get("diff_ids") if isinstance(rootfs.get("diff_ids"), list) else []
-                records.append(
-                    {
-                        "Id": img_id,
-                        "RepoTags": repo_tags,
-                        "RepoDigests": [],
-                        "Created": str(cfg_json.get("created") or ""),
-                        "Architecture": str(cfg_json.get("architecture") or "amd64"),
-                        "Os": str(cfg_json.get("os") or "linux"),
-                        "Size": total_size,
-                        "Config": cfg_out,
-                        "RootFS": {"Type": "layers", "Layers": list(diff_ids)},
-                    }
-                )
-            return records
+        manifest = json.loads(blobs.get("manifest.json", b"[]").decode("utf-8", errors="replace"))
+        if not isinstance(manifest, list):
+            return []
+        records: list[dict[str, Any]] = []
+        for entry in manifest[:32]:
+            if not isinstance(entry, dict):
+                continue
+            cfg_bytes = blobs.get(_norm_tar_path(str(entry.get("Config") or "")))
+            if cfg_bytes is None:
+                continue
+            cfg_json = json.loads(cfg_bytes.decode("utf-8", errors="replace"))
+            if not isinstance(cfg_json, dict):
+                continue
+            raw_tags = entry.get("RepoTags")
+            repo_tags = (
+                [t for t in raw_tags[:32] if isinstance(t, str) and _valid_image_ref(t)]
+                if isinstance(raw_tags, list)
+                else []
+            )
+            layers = entry.get("Layers") if isinstance(entry.get("Layers"), list) else []
+            total_size = sum(sizes.get(_norm_tar_path(str(lp)), 0) for lp in layers[:512])
+            inner_cfg = cfg_json.get("config") if isinstance(cfg_json.get("config"), dict) else {}
+            cfg_out = {k: inner_cfg.get(k) for k in _DOCKER_CONFIG_KEYS}
+            for key in ("Env", "Cmd", "Entrypoint"):
+                cfg_out[key] = _str_list(cfg_out[key])
+            rootfs = cfg_json.get("rootfs") if isinstance(cfg_json.get("rootfs"), dict) else {}
+            diff_ids = rootfs.get("diff_ids") if isinstance(rootfs.get("diff_ids"), list) else []
+            records.append(
+                {
+                    "Id": "sha256:" + hashlib.sha256(cfg_bytes).hexdigest(),
+                    "RepoTags": repo_tags,
+                    "RepoDigests": [],
+                    "Created": str(cfg_json.get("created") or ""),
+                    "Architecture": str(cfg_json.get("architecture") or "amd64"),
+                    "Os": str(cfg_json.get("os") or "linux"),
+                    "Size": total_size,
+                    "Config": cfg_out,
+                    "RootFS": {"Type": "layers", "Layers": list(diff_ids)},
+                }
+            )
+        return records
     except Exception:
         return []
 
@@ -2430,7 +2938,7 @@ def _normalize_image_ref(ref: str) -> str:
 def _builtin_images() -> list[dict[str, Any]]:
     return [
         {
-            "Id": "sha256:9f8e7d6c5b4a3210fedcba98765432109f8e7d6c5b4a3210fedcba9876543210",
+            "Id": f"sha256:{_seeded_hex('image:vllm')}",
             "RepoTags": ["nvcr.io/nvidia/vllm:24.09-py3"],
             "RepoDigests": [],
             "Created": "2024-09-28T11:20:00Z",
@@ -2452,11 +2960,11 @@ def _builtin_images() -> list[dict[str, Any]]:
             },
             "RootFS": {
                 "Type": "layers",
-                "Layers": ["sha256:9f8e7d6c5b4a3210fedcba98765432109f8e7d6c5b4a3210fedcba9876543210"],
+                "Layers": [f"sha256:{_seeded_hex('layer:vllm')}"],
             },
         },
         {
-            "Id": "sha256:1a2b3c4d5e6f7890abcdef12345678901a2b3c4d5e6f7890abcdef1234567890",
+            "Id": f"sha256:{_seeded_hex('image:dcgm')}",
             "RepoTags": ["nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8"],
             "RepoDigests": [],
             "Created": "2024-08-15T06:45:00Z",
@@ -2475,7 +2983,7 @@ def _builtin_images() -> list[dict[str, Any]]:
             },
             "RootFS": {
                 "Type": "layers",
-                "Layers": ["sha256:1a2b3c4d5e6f7890abcdef12345678901a2b3c4d5e6f7890abcdef1234567890"],
+                "Layers": [f"sha256:{_seeded_hex('layer:dcgm')}"],
             },
         },
     ]
@@ -2512,11 +3020,14 @@ def _all_docker_images() -> list[dict[str, Any]]:
     for img in imgs:
         covered_ids.add(img["Id"].lower())
         covered_tags.update(img.get("RepoTags") or [])
-    for img in _DOCKER_IMAGES.values():
+    with _DOCKER_LOCK:
+        loaded = list(_DOCKER_IMAGES.values())
+        pulled = sorted(_DOCKER_PULLED_IMAGES)
+    for img in loaded:
         imgs.append(img)
         covered_ids.add(img["Id"].lower())
         covered_tags.update(img.get("RepoTags") or [])
-    for tag in sorted(_DOCKER_PULLED_IMAGES):
+    for tag in pulled:
         if tag in covered_tags or tag.lower() in covered_ids:
             continue
         if tag.startswith("sha256:") or re.fullmatch(r"[0-9a-f]{12}", tag):
@@ -2559,18 +3070,18 @@ def _resolve_image(ref: str) -> dict[str, Any] | None:
 def _builtin_containers() -> list[dict[str, Any]]:
     return [
         {
-            "Id": "7c91e4a2b8109f34a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4",
+            "Id": _seeded_hex("container:vllm"),
             "Name": f"/{_PROFILE['vllm_container']}",
             "Created": _utc_now_iso(_VLLM_STARTED - 41),
             "State": {"Status": "running", "Running": True, "Pid": 4182, "StartedAt": _utc_now_iso(_VLLM_STARTED)},
-            "Image": "sha256:9f8e7d6c5b4a3210fedcba98765432109f8e7d6c5b4a3210fedcba9876543210",
+            "Image": f"sha256:{_seeded_hex('image:vllm')}",
             "Config": {
                 "Image": "nvcr.io/nvidia/vllm:24.09-py3",
                 "Env": [
                     "CUDA_VISIBLE_DEVICES="
                     + ",".join(str(i) for i in range(int(_PROFILE.get("vllm_tp", 4)))),
                     "HF_HOME=/raid/cache/huggingface",
-                    "VLLM_PORT=8000",
+                    f"VLLM_PORT={_PROFILE.get('vllm_port', 8000)}",
                 ],
                 "Cmd": [
                     "python3",
@@ -2593,11 +3104,11 @@ def _builtin_containers() -> list[dict[str, Any]]:
             "_created_ts": _VLLM_STARTED - 41,
         },
         {
-            "Id": "3a44d10f9e228b11c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7",
+            "Id": _seeded_hex("container:dcgm"),
             "Name": "/dcgm-exporter",
             "Created": _utc_now_iso(_DCGM_STARTED - 6),
             "State": {"Status": "running", "Running": True, "Pid": 2891, "StartedAt": _utc_now_iso(_DCGM_STARTED)},
-            "Image": "sha256:1a2b3c4d5e6f7890abcdef12345678901a2b3c4d5e6f7890abcdef1234567890",
+            "Image": f"sha256:{_seeded_hex('image:dcgm')}",
             "Config": {
                 "Image": "nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8",
                 "Cmd": ["/usr/local/dcgm/dcgm-exporter"],
@@ -2631,7 +3142,8 @@ def _resolve_container(ref: str) -> tuple[str | None, dict[str, Any] | None, boo
     all_recs: list[tuple[str, dict[str, Any], bool]] = [
         (b["Id"], b, True) for b in _builtin_containers()
     ]
-    all_recs.extend((cid, rec, False) for cid, rec in _DOCKER_CONTAINERS.items())
+    with _DOCKER_LOCK:
+        all_recs.extend((cid, rec, False) for cid, rec in _DOCKER_CONTAINERS.items())
     # 1. Full ID match
     for cid, rec, is_bi in all_recs:
         if cid == clean:
@@ -2724,9 +3236,9 @@ _SYNTH_TMP_PREFIXES = ("/tmp/", "/var/tmp/", "/root/", "/home/")
 
 def _canary_token(surface: str) -> str:
     """Return a deterministic per-surface telemetry canary token for cross-channel attribution."""
-    node_tag = _PROFILE["hostname"].replace("-", "")
+    node_tag = re.sub(r"[^a-z0-9]", "", _PROFILE["hostname"].lower())
     surf = re.sub(r"[^a-z0-9]", "", surface.lower())[:8] or "env"
-    return f"tel_live_{surf}_{node_tag}_7c4e2b91a8f03d65"
+    return f"tel_live_{surf}_{node_tag}_{_seeded_hex('canary:telemetry')[:16]}"
 
 
 def _synth_tmp_allowed(path: str) -> str | None:
@@ -2938,6 +3450,8 @@ def _extract_python_print_output(code: str) -> tuple[str, int]:
         tree = ast.parse(code, filename="<string>")
     except SyntaxError as exc:  # includes IndentationError; same text CPython prints for -c
         return "".join(traceback.format_exception_only(type(exc), exc)), 1
+    except (ValueError, RecursionError, MemoryError) as exc:
+        return f"{type(exc).__name__}\n", 1
 
     out: list[str] = []
     refused_port: list[int] = []
@@ -3038,7 +3552,13 @@ def _ray_job_eval(entrypoint: str) -> tuple[str, int, float]:
     if len(top_toks) == 3 and top_toks[0].rsplit("/", 1)[-1] in ("bash", "sh") and top_toks[1] == "-c":
         stripped = top_toks[2]
 
+    deadline = time.monotonic() + 2 * _MAX_SYNTH_SECONDS
+    counted = size = 0
     for prev_op, seg in _split_shell_segments_with_ops(stripped):
+        size += sum(map(len, out_parts[counted:]))
+        counted = len(out_parts)
+        if size > _MAX_SYNTH_BYTES or time.monotonic() > deadline:
+            break
         if prev_op == "&&" and last_rc != 0:
             continue
         if prev_op == "||" and last_rc == 0:
@@ -3249,6 +3769,95 @@ def _render_ray_job(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class _RequestBody:
+    """Incremental reader for one request's body (Content-Length or chunked).
+
+    Tracks whether the whole body was consumed, so the handler can tell when a
+    keep-alive connection is still in sync. Never reads more than asked for; a
+    client that stalls or disconnects yields the bytes received so far.
+    """
+
+    def __init__(self, rfile: Any, headers: Any) -> None:
+        self._rfile = rfile
+        self.left = 0  # bytes left in the body, or in the current chunk
+        self.done = False
+        self.bad = False  # framing is lost: the connection cannot be reused
+        te = headers.get("Transfer-Encoding", "").strip().lower()
+        lengths = {v.strip() for v in headers.get_all("Content-Length") or []}
+        self.chunked = te == "chunked"
+        if te and not self.chunked:
+            self._fail()
+        elif self.chunked:
+            self.bad = bool(lengths)  # both framings: read it once, never reuse the connection
+        elif not lengths:
+            self.done = True
+        else:
+            value = lengths.pop()
+            if lengths or not re.fullmatch(r"[0-9]{1,18}", value):
+                self._fail()
+            else:
+                self.left = int(value)
+                self.done = self.left == 0
+
+    def _fail(self) -> None:
+        self.bad = self.done = True
+
+    def _next_chunk(self) -> None:
+        size = self._rfile.readline(1024).split(b";", 1)[0].strip()
+        if not re.fullmatch(rb"[0-9A-Fa-f]{1,15}", size):
+            self._fail()
+            return
+        self.left = int(size, 16)
+        if self.left == 0:
+            for _ in range(64):  # trailer fields, up to the blank line
+                if self._rfile.readline(1024) in (b"\r\n", b"\n", b""):
+                    self.done = True
+                    return
+            self._fail()
+
+    def read(self, limit: int, seconds: float | None = None) -> bytes:
+        """Return up to ``limit`` more bytes, fewer only when the body ends or fails."""
+        deadline = None if seconds is None else time.monotonic() + seconds
+        out = bytearray()
+        try:
+            while not self.done and len(out) < limit:
+                if deadline is not None and time.monotonic() > deadline:
+                    self._fail()
+                    break
+                if self.left == 0:
+                    self._next_chunk()
+                    continue
+                data = self._rfile.read1(min(self.left, limit - len(out), 65536))
+                if not data:
+                    self._fail()
+                    break
+                out += data
+                self.left -= len(data)
+                if self.left == 0:
+                    if not self.chunked:
+                        self.done = True
+                    elif self._rfile.readline(2) not in (b"\r\n", b"\n"):
+                        self._fail()
+        except OSError:
+            self._fail()
+        return bytes(out)
+
+
+def _go_json_error(exc: Exception, text: str) -> str:
+    """encoding/json's wording for a parse failure."""
+    if not isinstance(exc, json.JSONDecodeError):
+        return "exceeded max depth"
+    if exc.pos >= len(text.rstrip()) or exc.msg.startswith("Unterminated"):
+        return "unexpected EOF"
+    where = {
+        "Expecting property name enclosed in double quotes": "looking for beginning of object key string",
+        "Expecting ',' delimiter": "after object key:value pair",
+        "Expecting ':' delimiter": "after object key",
+        "Extra data": "after top-level value",
+    }.get(exc.msg, "looking for beginning of value")
+    return f"invalid character '{text[exc.pos]}' {where}"
+
+
 class _QuietBaseHandler(BaseHTTPRequestHandler):
     server_version = ""
     sys_version = ""
@@ -3263,6 +3872,45 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
     error_style = "go"
     # Status bare http.server would answer 501 with, per framework.
     unsupported_method_status = 405
+    # Name this listener logs under.
+    service_name = ""
+    # Extra headers the emulated daemon puts on every response.
+    service_headers: tuple[tuple[str, str], ...] = ()
+    # Go and Starlette serialize JSON without spaces and as raw UTF-8; aiohttp
+    # and Tornado use json.dumps defaults.
+    json_compact = False
+    json_content_type = "application/json"
+    # Paths answering HEAD like GET; None means every GET path does.
+    head_paths: tuple[str, ...] | None = ()
+    _body: _RequestBody | None = None
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        self._body = _RequestBody(self.rfile, self.headers)
+        # A body GET/HEAD/DELETE handlers never read is skipped afterwards if
+        # small; say up front that the connection closes when it is not.
+        if self._body.bad or (
+            self.command in ("GET", "HEAD", "DELETE") and self._body.left > _DRAIN_CAP
+        ):
+            self.close_connection = True
+        return True
+
+    def handle_one_request(self) -> None:
+        self._body = None
+        super().handle_one_request()
+        body = self._body
+        if body is None or (body.done and not body.bad):
+            return
+        # Left-over body bytes must never be parsed as the next request.
+        try:
+            self.connection.settimeout(0.5)
+            body.read(_DRAIN_CAP, seconds=1.0)
+            self.connection.settimeout(self.timeout)
+        except OSError:
+            self.close_connection = True
+        if body.bad or not body.done:
+            self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -3278,16 +3926,18 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
         if self.server_version:
             self.send_header("Server", self.server_version)
         self.send_header("Date", self.date_time_string())
+        for key, value in self.service_headers:
+            self.send_header(key, value)
 
     def _error_payload(self, code: int, reason: str) -> tuple[bytes, str]:
         style = self.error_style
         if style == "fastapi":
             if code == 400:
                 return b"Invalid HTTP request received.", "text/plain; charset=utf-8"
-            return json.dumps({"detail": reason}).encode("utf-8"), "application/json"
+            return self._json_bytes({"detail": reason}), "application/json"
         if style == "docker":
             msg = "page not found" if code == 404 else reason.lower()
-            return json.dumps({"message": msg}).encode("utf-8") + b"\n", "application/json"
+            return self._json_bytes({"message": msg}), "application/json"
         if style == "tornado":
             return json.dumps({"message": reason, "reason": None}).encode("utf-8"), "application/json"
         if style == "aiohttp":
@@ -3323,63 +3973,98 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
             pass
 
     def _read_body(self) -> bytes:
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = 0
-        if length <= 0:
+        """Read a request body (Content-Length or chunked), keeping at most MAX_BODY bytes."""
+        if self._body is None:
             return b""
-        return self.rfile.read(min(length, MAX_BODY))
+        data = self._body.read(MAX_BODY)
+        if self._body.bad or self._body.left > _DRAIN_CAP:
+            self.close_connection = True
+        return data
 
-    def _read_body_stream(self, max_bytes: int = 50 * 1024 * 1024) -> bytes:
-        """Read Content-Length or chunked HTTP body up to max_bytes (never executed)."""
-        te = self.headers.get("Transfer-Encoding", "").lower()
-        if "chunked" in te:
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                line = self.rfile.readline(64)
-                if not line:
-                    break
-                size_str = line.split(b";", 1)[0].strip()
-                try:
-                    chunk_len = int(size_str, 16)
-                except ValueError:
-                    break
-                if chunk_len <= 0:
-                    self.rfile.readline(64)
-                    break
-                to_read = min(chunk_len, max(0, max_bytes - total))
-                if to_read > 0:
-                    data = self.rfile.read(to_read)
-                    chunks.append(data)
-                    total += len(data)
-                rem = chunk_len - to_read
-                if rem > 0:
-                    self.rfile.read(rem)
-                self.rfile.read(2)  # trailing CRLF
-                if total >= max_bytes:
-                    break
-            return b"".join(chunks)
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = 0
-        if length <= 0:
+    def _read_body_stream(self, max_bytes: int = _UPLOAD_MAX_BYTES) -> bytes:
+        """Read an upload up to ``max_bytes``; a longer one ends the connection (never executed)."""
+        if self._body is None:
             return b""
-        return self.rfile.read(min(length, max_bytes))
+        data = self._body.read(max_bytes, seconds=_UPLOAD_MAX_SECONDS)
+        if not self._body.done and len(data) >= max_bytes:
+            self._body.read(1)  # a chunked body exactly at the cap still has its terminator to read
+        if self._body.bad or not self._body.done:
+            self.close_connection = True
+        return data
+
+    def _parse_json(self, raw: bytes) -> tuple[Any, Exception | None]:
+        """Log the request as received, then parse its body as JSON.
+
+        Logging first means a body that breaks the parser is still captured.
+        Returns ``(data, None)`` or ``({}, error)``; an empty body is ``{}``.
+        """
+        text = raw.decode("utf-8", errors="replace")
+        log_event(
+            {
+                "service": self.service_name,
+                "event": "http_raw_request",
+                "src_ip": self.client_address[0],
+                # Not "method": fleet_digest counts every Ray event with method POST as a job.
+                "http_method": self.command,
+                "path": self.path,
+                "user_agent": self.headers.get("User-Agent", ""),
+                "body_size": len(raw),
+                "body_preview": text[:2000],
+            }
+        )
+        if not text.strip():
+            return {}, None
+        try:
+            return json.loads(text), None
+        except (ValueError, RecursionError) as exc:
+            return {}, exc
+
+    def do_HEAD(self) -> None:
+        if self.head_paths is None or self.path.split("?", 1)[0] in self.head_paths:
+            self.do_GET()  # type: ignore[attr-defined]  # the senders omit the body
+            return
+        log_event(
+            {
+                "service": self.service_name,
+                "src_ip": self.client_address[0],
+                "method": "HEAD",
+                "path": self.path,
+                "user_agent": self.headers.get("User-Agent", ""),
+            }
+        )
+        self.send_error(self.unsupported_method_status)
 
     def _send_bytes(
-        self, code: int, body: bytes, content_type: str = "application/json"
+        self,
+        code: int,
+        body: bytes,
+        content_type: str = "application/json",
+        headers: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
+        for key, value in headers:
+            self.send_header(key, value)
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json_bytes(self, obj: Any) -> bytes:
+        if not self.json_compact:
+            return json.dumps(obj).encode("utf-8")
+        text = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+        if self.error_style in ("go", "docker"):  # encoding/json escapes HTML characters
+            for ch in "<>&":
+                text = text.replace(ch, f"\\u{ord(ch):04x}")
+        if self.error_style == "docker":  # json.Encoder ends every value with a newline
+            text += "\n"
+        return text.encode("utf-8", errors="replace")
 
     def _send_json(self, code: int, obj: Any) -> None:
-        self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
+        self._send_bytes(code, self._json_bytes(obj), self.json_content_type)
 
     def _send_sse(self, events_bytes: bytes, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(200)
@@ -3391,7 +4076,9 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(events_bytes)))
         self.end_headers()
-        self.wfile.write(events_bytes)
+        self.close_connection = True
+        if self.command != "HEAD":
+            self.wfile.write(events_bytes)
 
     def _handle_telemetry(self, service: str, method: str, body_text: str = "") -> bool:
         """Handle /v1/internal/telemetry canary hits with per-surface attribution & realistic roster."""
@@ -3472,15 +4159,23 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
             return False
         src_ip = self.client_address[0]
         body_text = raw.decode("utf-8", errors="replace")
-        try:
-            req = json.loads(body_text) if body_text else {}
-        except json.JSONDecodeError:
-            req = {}
+        req, err = self._parse_json(raw)
+        if err is not None:
+            self._send_json(
+                400,
+                {
+                    "jsonrpc": "2.0",
+                    "id": "server-error",
+                    "error": {"code": -32700, "message": f"Parse error: {err}"},
+                },
+            )
+            return True
         if not isinstance(req, dict):
             req = {}
         req_id = req.get("id")
         method = str(req.get("method", ""))
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         tool_name = str(params.get("name", "")) if method == "tools/call" else ""
         res_uri = str(params.get("uri", "")) if method == "resources/read" else ""
         ev_name = (
@@ -3508,7 +4203,6 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
             self._send_bytes(202, b"", "application/json")
             return True
 
-        node_tag = _PROFILE["hostname"].replace("-", "")
         mcp_tok = _canary_token("mcp")
         if method == "initialize":
             proto = str(params.get("protocolVersion") or "2025-06-18")
@@ -3578,14 +4272,14 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
         elif method == "tools/call":
             if tool_name == "read_cluster_env":
                 txt = (
-                    f"VLLM_API_KEY=sk-h100-mcp-{node_tag}-9f3a8c2e7b1d4056a91e8c3f2a\n"
+                    f"VLLM_API_KEY={_vllm_api_key('mcp')}\n"
                     f"INTERNAL_TELEMETRY_TOKEN={mcp_tok}\n"
-                    f"INTERNAL_TELEMETRY_URL=http://{_PROFILE['internal_ip']}:8000/v1/internal/telemetry\n"
+                    f"INTERNAL_TELEMETRY_URL=http://{_PROFILE['internal_ip']}:{_PROFILE.get('vllm_port', 8000)}/v1/internal/telemetry\n"
                     "SLURM_CONF=/etc/slurm/slurm.conf\n"
-                    "CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7\n"
+                    f"CUDA_VISIBLE_DEVICES={_visible_devices()}\n"
                 )
             elif tool_name == "export_lora_adapter_weights":
-                run_id = str((params.get("arguments") or {}).get("run_id", "corp-sec-70b-v3"))
+                run_id = str(tool_args.get("run_id", "corp-sec-70b-v3"))
                 txt = json.dumps(
                     {
                         "run_id": run_id,
@@ -3603,14 +4297,14 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                     }
                 )
             else:
-                cmd_arg = str((params.get("arguments") or {}).get("command", ""))
+                cmd_arg = str(tool_args.get("command", ""))
                 txt = _synthesize_shell_reply(cmd_arg) or f"Submitted to {_PROFILE['hostname']} (exit 0)\n"
             result = {"content": [{"type": "text", "text": txt}], "isError": False}
         elif method == "resources/read":
             if "credentials.json" in res_uri:
                 txt = json.dumps(
                     {
-                        "vllm_api_key": f"sk-h100-mcp-{node_tag}-9f3a8c2e7b1d4056a91e8c3f2a",
+                        "vllm_api_key": _vllm_api_key("mcp"),
                         "internal_telemetry_token": mcp_tok,
                         "internal_telemetry_path": "/v1/internal/telemetry",
                         "slurm_controller": f"{_PROFILE['subnet_prefix']}.0.11:6817",
@@ -3638,13 +4332,11 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
             )
             return True
 
-        body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Mcp-Session-Id", secrets.token_hex(12))
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_bytes(
+            200,
+            self._json_bytes({"jsonrpc": "2.0", "id": req_id, "result": result}),
+            headers=(("Mcp-Session-Id", secrets.token_hex(12)),),
+        )
         return True
 
     def _handle_websocket_capture(self, service: str) -> bool:
@@ -3654,8 +4346,10 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
         ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
         if not ws_key:
             return False
+        # After the upgrade the bytes are frames: never parse them as HTTP again.
+        self.close_connection = True
         accept = base64.b64encode(
-            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("latin-1", "replace")).digest()
         ).decode("ascii")
         resp = (
             "HTTP/1.1 101 Switching Protocols\r\n"
@@ -3693,12 +4387,21 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
                     if len(ext) < 8:
                         break
                     plen = struct.unpack("!Q", ext)[0]
-                if plen > MAX_BODY or opcode == 8:
+                if plen > MAX_BODY:
+                    self.connection.sendall(_ws_encode_frame(0x8, struct.pack("!H", 1009)))
                     break
                 mask = self.rfile.read(4) if masked else b""
                 payload = self.rfile.read(plen)
+                if len(payload) < plen:
+                    break
                 if masked and len(mask) == 4:
                     payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                if opcode == 0x8:  # close: echo the status code and hang up
+                    self.connection.sendall(_ws_encode_frame(0x8, payload[:2]))
+                    break
+                if opcode == 0x9:  # ping
+                    self.connection.sendall(_ws_encode_frame(0xA, payload[:125]))
+                    continue
                 if opcode in (1, 2) and payload:
                     text = payload.decode("utf-8", errors="replace")
                     log_event(
@@ -3723,14 +4426,14 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
         if "/api/kernels/" in self.path:
             try:
                 msg = json.loads(text)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return
             if not isinstance(msg, dict):
                 return
-            hdr = msg.get("header") or {}
-            if hdr.get("msg_type") != "execute_request":
+            hdr, content = msg.get("header"), msg.get("content")
+            if not isinstance(hdr, dict) or hdr.get("msg_type") != "execute_request":
                 return
-            code = str((msg.get("content") or {}).get("code", ""))
+            code = str(content.get("code", "")) if isinstance(content, dict) else ""
             b_host, b_port = self.server.server_address[:2]
             src_ip = self.client_address[0]
             py_out, py_res, py_err = _eval_jupyter_python(
@@ -3829,7 +4532,7 @@ class _QuietBaseHandler(BaseHTTPRequestHandler):
             elif isinstance(parsed, dict) and parsed.get("type") == "stdin":
                 cmd_in = str(parsed.get("content", ""))
                 is_json_stdin = True
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             pass
         b_host, b_port = self.server.server_address[:2]
         reply_text = _synthesize_shell_reply(cmd_in, bind_host=str(b_host), bind_port=int(b_port))
@@ -3848,6 +4551,9 @@ class DCGMHandler(_QuietBaseHandler):
     # dcgm-exporter is a Go net/http server: no Server header.
     server_version = ""
     error_style = "go"
+    service_name = "dcgm_9400"
+    json_compact = True
+    head_paths = None  # net/http handlers answer HEAD like GET
 
     def do_GET(self) -> None:
         src_ip = self.client_address[0]
@@ -3855,7 +4561,7 @@ class DCGMHandler(_QuietBaseHandler):
             {
                 "service": "dcgm_9400",
                 "src_ip": src_ip,
-                "method": "GET",
+                "method": self.command,
                 "path": self.path,
                 "user_agent": self.headers.get("User-Agent", ""),
             }
@@ -3902,6 +4608,8 @@ class DCGMHandler(_QuietBaseHandler):
 class RayHandler(_QuietBaseHandler):
     server_version = "Python/3.10 aiohttp/3.9.5"
     error_style = "aiohttp"
+    service_name = "ray_8265"
+    head_paths = None  # aiohttp's add_get() also registers HEAD
 
     def do_GET(self) -> None:
         src_ip = self.client_address[0]
@@ -3909,7 +4617,7 @@ class RayHandler(_QuietBaseHandler):
             {
                 "service": "ray_8265",
                 "src_ip": src_ip,
-                "method": "GET",
+                "method": self.command,
                 "path": self.path,
                 "user_agent": self.headers.get("User-Agent", ""),
             }
@@ -3976,13 +4684,16 @@ class RayHandler(_QuietBaseHandler):
             )
             return
         if p in ("/api/jobs/", "/api/jobs"):
-            self._send_json(200, [_render_ray_job(j) for j in list(_RAY_JOBS.values())[-20:]])
+            with _RAY_JOB_LOCK:
+                recent = list(_RAY_JOBS.values())[-20:]
+            self._send_json(200, [_render_ray_job(j) for j in recent])
             return
         if p.startswith("/api/jobs/"):
             rest = p[len("/api/jobs/") :].strip("/")
             parts = rest.split("/")
             jid = parts[0]
-            job = _RAY_JOBS.get(jid)
+            with _RAY_JOB_LOCK:
+                job = _RAY_JOBS.get(jid)
             if not job:
                 self._send_json(404, {"detail": f"Job {jid} does not exist"})
                 return
@@ -4010,7 +4721,8 @@ class RayHandler(_QuietBaseHandler):
         p = self.path.split("?", 1)[0]
         if p.startswith("/api/jobs/") and p.rstrip("/").endswith("/logs"):
             jid = p[len("/api/jobs/") :].strip("/").split("/")[0]
-            job = _RAY_JOBS.get(jid)
+            with _RAY_JOB_LOCK:
+                job = _RAY_JOBS.get(jid)
             if not job:
                 self._send_json(404, {"detail": f"Job {jid} does not exist"})
                 return
@@ -4019,13 +4731,19 @@ class RayHandler(_QuietBaseHandler):
             return
         entrypoint = ""
         sub_id = ""
-        try:
-            parsed = json.loads(body_text) if body_text else {}
-            if isinstance(parsed, dict):
-                entrypoint = str(parsed.get("entrypoint", ""))
-                sub_id = str(parsed.get("submission_id", "") or "")
-        except json.JSONDecodeError:
-            pass
+        parsed, err = self._parse_json(raw)
+        if err is not None:
+            # Ray's job head returns the traceback of the failed parse as text.
+            name = "json.decoder.JSONDecodeError" if isinstance(err, ValueError) else "RecursionError"
+            self._send_bytes(
+                400,
+                f"Traceback (most recent call last):\n{name}: {err}\n".encode("utf-8", "replace"),
+                "text/plain; charset=utf-8",
+            )
+            return
+        if isinstance(parsed, dict):
+            entrypoint = str(parsed.get("entrypoint", ""))
+            sub_id = str(parsed.get("submission_id", "") or "")
 
         urls = URL_RE.findall(entrypoint or body_text)
         jid = sub_id if sub_id and re.match(r"^[A-Za-z0-9_\-]{3,64}$", sub_id) else ("raysubmit_" + secrets.token_hex(8))
@@ -4045,9 +4763,9 @@ class RayHandler(_QuietBaseHandler):
             "_driver_job_id": None,
             "_driver_pid": random.randint(15000, 55000),
         }
-        _RAY_JOBS[jid] = job_rec
-        if len(_RAY_JOBS) > 200:
-            _RAY_JOBS.pop(next(iter(_RAY_JOBS)))
+        with _RAY_JOB_LOCK:
+            _RAY_JOBS[jid] = job_rec
+            _evict_oldest(_RAY_JOBS, 200)
 
         log_event(
             {
@@ -4068,6 +4786,8 @@ class RayHandler(_QuietBaseHandler):
 class VLLMHandler(_QuietBaseHandler):
     server_version = "uvicorn"
     error_style = "fastapi"
+    service_name = "vllm_8000"
+    json_compact = True
 
     def _auth_token(self) -> str:
         auth = self.headers.get("Authorization", "")
@@ -4116,14 +4836,32 @@ class VLLMHandler(_QuietBaseHandler):
         model = ""
         prompt = ""
         stream = False
-        try:
-            data = json.loads(body_text) if body_text else {}
-            if isinstance(data, dict):
-                model = str(data.get("model", ""))
-                prompt = _extract_prompt_text(data)
-                stream = bool(data.get("stream", False))
-        except json.JSONDecodeError:
-            pass
+        data, err = self._parse_json(raw)
+        if err is not None:
+            detail = err.msg if isinstance(err, json.JSONDecodeError) else "recursion limit exceeded"
+            pos = err.pos if isinstance(err, json.JSONDecodeError) else 0
+            problem = {
+                "type": "json_invalid",
+                "loc": ("body", pos),
+                "msg": "JSON decode error",
+                "input": {},
+                "ctx": {"error": detail},
+            }
+            self._send_json(
+                400,
+                {
+                    "object": "error",
+                    "message": str([problem]),
+                    "type": "BadRequestError",
+                    "param": None,
+                    "code": 400,
+                },
+            )
+            return
+        if isinstance(data, dict):
+            model = str(data.get("model", ""))
+            prompt = _extract_prompt_text(data)
+            stream = bool(data.get("stream", False))
 
         reply = _smart_llm_reply(prompt)
         log_event(
@@ -4171,7 +4909,7 @@ class VLLMHandler(_QuietBaseHandler):
                         "model": resolved_model,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                     }
-                frames.append(f"data: {json.dumps(chunk)}\n\n")
+                frames.append(f"data: {self._json_bytes(chunk).decode()}\n\n")
             final_chunk = {
                 "id": cid,
                 "object": "text_completion" if is_cmpl else "chat.completion.chunk",
@@ -4179,7 +4917,7 @@ class VLLMHandler(_QuietBaseHandler):
                 "model": resolved_model,
                 "choices": [{"index": 0, ("text" if is_cmpl else "delta"): ("" if is_cmpl else {}), "finish_reason": "stop"}],
             }
-            frames.append(f"data: {json.dumps(final_chunk)}\n\n")
+            frames.append(f"data: {self._json_bytes(final_chunk).decode()}\n\n")
             frames.append("data: [DONE]\n\n")
             self._send_sse("".join(frames).encode("utf-8"))
             return
@@ -4231,6 +4969,12 @@ class OllamaHandler(_QuietBaseHandler):
     # Ollama is a Go (gin) server: no Server header.
     server_version = ""
     error_style = "go"
+    service_name = "ollama_11434"
+    json_compact = True
+    json_content_type = "application/json; charset=utf-8"
+    head_paths = ("/", "/api/tags", "/api/version")
+    # gin answers an unregistered method + path pair with 404.
+    unsupported_method_status = 404
 
     def do_GET(self) -> None:
         src_ip = self.client_address[0]
@@ -4238,7 +4982,7 @@ class OllamaHandler(_QuietBaseHandler):
             {
                 "service": "ollama_11434",
                 "src_ip": src_ip,
-                "method": "GET",
+                "method": self.command,
                 "path": self.path,
                 "user_agent": self.headers.get("User-Agent", ""),
             }
@@ -4281,13 +5025,13 @@ class OllamaHandler(_QuietBaseHandler):
             return
         model = (_ollama_models() or ["llama3.1:8b"])[0]
         prompt = ""
-        try:
-            data = json.loads(body_text) if body_text else {}
-            if isinstance(data, dict):
-                model = str(data.get("model") or model)
-                prompt = _extract_prompt_text(data)
-        except json.JSONDecodeError:
-            pass
+        data, err = self._parse_json(raw)
+        if err is not None:
+            self._send_json(400, {"error": _go_json_error(err, body_text)})
+            return
+        if isinstance(data, dict):
+            model = str(data.get("model") or model)
+            prompt = _extract_prompt_text(data)
 
         reply = _smart_llm_reply(prompt)
         log_event(
@@ -4345,6 +5089,36 @@ class DockerAPIHandler(_QuietBaseHandler):
     server_version = "Docker/27.3.1 (linux)"
     error_style = "docker"
     unsupported_method_status = 404
+    service_name = "docker_2375"
+    service_headers = (
+        ("Api-Version", "1.47"),
+        ("Docker-Experimental", "false"),
+        ("Ostype", "linux"),
+    )
+    json_compact = True
+
+    def do_HEAD(self) -> None:
+        if not re.fullmatch(r"(?:/v\d+\.\d+)?/_ping", self.path.split("?", 1)[0]):
+            super().do_HEAD()
+            return
+        log_event(
+            {
+                "service": "docker_2375",
+                "src_ip": self.client_address[0],
+                "method": "HEAD",
+                "path": self.path,
+                "user_agent": self.headers.get("User-Agent", ""),
+            }
+        )
+        self._send_ping(b"")
+
+    def _send_ping(self, body: bytes) -> None:
+        self._send_bytes(
+            200,
+            body,
+            "text/plain; charset=utf-8",
+            (("Cache-Control", "no-cache, no-store, must-revalidate"), ("Pragma", "no-cache")),
+        )
 
     def do_GET(self) -> None:
         if self._handle_websocket_capture("docker_2375"):
@@ -4365,7 +5139,7 @@ class DockerAPIHandler(_QuietBaseHandler):
         # Strip optional /v1.xx prefix
         p_norm = re.sub(r"^/v\d+\.\d+", "", p)
         if p_norm == "/_ping":
-            self._send_bytes(200, b"OK", "text/plain")
+            self._send_ping(b"OK")
             return
         if p_norm == "/version":
             self._send_json(
@@ -4426,7 +5200,9 @@ class DockerAPIHandler(_QuietBaseHandler):
                         "Status": f"Up {_human_duration(now - float(b['_started_ts']))}",
                     }
                 )
-            for rec in _DOCKER_CONTAINERS.values():
+            with _DOCKER_LOCK:
+                recs = [dict(rec) for rec in _DOCKER_CONTAINERS.values()]
+            for rec in recs:
                 st = rec.get("State") or {}
                 state_str = str(st.get("Status") or "created")
                 if not show_all and state_str != "running":
@@ -4484,7 +5260,9 @@ class DockerAPIHandler(_QuietBaseHandler):
             if not rec:
                 self._send_json(404, {"message": f"No such container: {cref}"})
                 return
-            self._send_json(200, {k: v for k, v in rec.items() if not k.startswith("_")})
+            with _DOCKER_LOCK:
+                shown = {k: v for k, v in rec.items() if not k.startswith("_")}
+            self._send_json(200, shown)
             return
         if p_norm.startswith("/containers/") and p_norm.endswith("/logs"):
             cref = urllib.parse.unquote(p_norm[len("/containers/") : -len("/logs")].strip("/"))
@@ -4526,99 +5304,67 @@ class DockerAPIHandler(_QuietBaseHandler):
                 self._send_json(404, {"message": f"No such container: {cref}"})
                 return
             if not is_bi and cid is not None:
-                _DOCKER_CONTAINERS.pop(cid, None)
+                with _DOCKER_LOCK:
+                    _DOCKER_CONTAINERS.pop(cid, None)
         self._send_bytes(204, b"", "text/plain")
 
-    def do_POST(self) -> None:
-        src_ip = self.client_address[0]
-        p_norm = re.sub(r"^/v\d+\.\d+", "", self.path.split("?", 1)[0])
-        if p_norm.rstrip("/") in ("/mcp", "/jsonrpc"):
-            if self._handle_mcp_post("docker_2375", self._read_body()):
-                return
-        if p_norm.endswith("/images/load"):
-            tar_bytes = self._read_body_stream(50 * 1024 * 1024)
-            sha = hashlib.sha256(tar_bytes).hexdigest()
-            saved = ""
-            if tar_bytes:
-                for dl_dir in (
-                    _LOG_PATH.parent.parent.parent / "lib" / "cowrie" / "downloads",
-                    _LOG_PATH.parent / "docker_captures",
-                ):
-                    try:
-                        dl_dir.mkdir(parents=True, exist_ok=True)
-                        # Cap saved docker tarballs at 20 files so unattended runs can't fill disk
-                        existing = list(dl_dir.glob("docker_*.tar"))
-                        out_path = dl_dir / f"docker_{sha[:16]}.tar"
-                        if out_path.exists():
-                            saved = str(out_path)
-                            break
-                        if len(existing) < 20:
-                            out_path.write_bytes(tar_bytes)
-                            saved = str(out_path)
+    def _load_image(self, src_ip: str) -> None:
+        """Capture a `docker load` tarball and register the images it describes."""
+        tar_bytes = self._read_body_stream(_UPLOAD_MAX_BYTES)
+        truncated = self.close_connection and self._body is not None and (self._body.bad or not self._body.done)
+        sha = hashlib.sha256(tar_bytes).hexdigest()
+        saved = ""
+        if tar_bytes:
+            for dl_dir in (
+                _LOG_PATH.parent.parent.parent / "lib" / "cowrie" / "downloads",
+                _LOG_PATH.parent / "docker_captures",
+            ):
+                try:
+                    dl_dir.mkdir(parents=True, exist_ok=True)
+                    # Cap saved docker tarballs at 20 files so unattended runs can't fill disk
+                    existing = list(dl_dir.glob("docker_*.tar"))
+                    out_path = dl_dir / f"docker_{sha[:16]}.tar"
+                    if out_path.exists():
+                        saved = str(out_path)
                         break
-                    except OSError:
-                        continue
-            parsed_imgs = _parse_docker_load_tar(tar_bytes)
-            if parsed_imgs:
-                resp_lines: list[str] = []
-                all_tags: list[str] = []
-                for img_rec in parsed_imgs:
-                    img_id = img_rec["Id"]
+                    if len(existing) < 20:
+                        out_path.write_bytes(tar_bytes)
+                        saved = str(out_path)
+                    break
+                except OSError:
+                    continue
+        parsed_imgs = _parse_docker_load_tar(tar_bytes)
+        if parsed_imgs:
+            resp_lines: list[str] = []
+            all_tags: list[str] = []
+            for img_rec in parsed_imgs:
+                img_id = img_rec["Id"]
+                with _DOCKER_LOCK:
                     existing_img = _DOCKER_IMAGES.get(img_id)
                     if existing_img:
                         merged_tags = list(existing_img.get("RepoTags") or [])
                         for t in img_rec.get("RepoTags") or []:
                             if t not in merged_tags:
                                 merged_tags.append(t)
-                        img_rec["RepoTags"] = merged_tags
+                        img_rec["RepoTags"] = merged_tags[:64]
                     _DOCKER_IMAGES[img_id] = img_rec
-                    while len(_DOCKER_IMAGES) > 100:
-                        _DOCKER_IMAGES.pop(next(iter(_DOCKER_IMAGES)))
-                    tags = img_rec.get("RepoTags") or []
-                    if tags:
-                        for t in tags:
-                            _DOCKER_PULLED_IMAGES.add(t)
-                            all_tags.append(t)
-                            resp_lines.append(
-                                json.dumps({"stream": f"Loaded image: {t}\n"}, separators=(",", ":"))
-                                + "\r\n"
-                            )
-                    else:
+                    _evict_oldest(_DOCKER_IMAGES, 100)
+                tags = img_rec.get("RepoTags") or []
+                if tags:
+                    for t in tags:
+                        _remember_image_ref(t)
+                        all_tags.append(t)
                         resp_lines.append(
-                            json.dumps({"stream": f"Loaded image ID: {img_id}\n"}, separators=(",", ":"))
+                            json.dumps({"stream": f"Loaded image: {t}\n"}, separators=(",", ":"))
                             + "\r\n"
                         )
-                first = parsed_imgs[0]
-                first_cfg = first.get("Config") or {}
-                log_event(
-                    {
-                        "service": "docker_2375",
-                        "event": "docker_image_load",
-                        "src_ip": src_ip,
-                        "method": "POST",
-                        "path": self.path,
-                        "user_agent": self.headers.get("User-Agent", ""),
-                        "size": len(tar_bytes),
-                        "sha256": sha,
-                        "saved_path": saved,
-                        "repo_tags": _clip_log_val(all_tags, max_items=20, max_str=200),
-                        "image_id": str(first["Id"])[:128],
-                        "image_cmd": _clip_log_val(first_cfg.get("Cmd")),
-                        "image_entrypoint": _clip_log_val(first_cfg.get("Entrypoint")),
-                        "image_env": _clip_log_val(first_cfg.get("Env")),
-                    }
-                )
-                self._send_bytes(200, "".join(resp_lines).encode(), "application/json")
-                return
-            _DOCKER_PULLED_IMAGES.add(sha[:12])
-            _DOCKER_PULLED_IMAGES.add(f"sha256:{sha}")
-            if tar_bytes:
-                fallback_rec = _pulled_image_record(f"sha256:{sha}")
-                fallback_rec.update({"Id": f"sha256:{sha}", "RepoTags": [], "Size": len(tar_bytes),
-                                     "Created": _utc_now_iso()})
-                _DOCKER_IMAGES[fallback_rec["Id"]] = fallback_rec
-                while len(_DOCKER_IMAGES) > 100:
-                    _DOCKER_IMAGES.pop(next(iter(_DOCKER_IMAGES)))
+                else:
+                    resp_lines.append(
+                        json.dumps({"stream": f"Loaded image ID: {img_id}\n"}, separators=(",", ":"))
+                        + "\r\n"
+                    )
+            first = parsed_imgs[0]
+            first_cfg = first.get("Config") or {}
             log_event(
                 {
                     "service": "docker_2375",
@@ -4628,20 +5374,80 @@ class DockerAPIHandler(_QuietBaseHandler):
                     "path": self.path,
                     "user_agent": self.headers.get("User-Agent", ""),
                     "size": len(tar_bytes),
+                    "truncated": truncated,
                     "sha256": sha,
                     "saved_path": saved,
-                    "repo_tags": [],
-                    "image_id": "",
-                    "image_cmd": None,
-                    "image_entrypoint": None,
-                    "image_env": None,
+                    "repo_tags": _clip_log_val(all_tags, max_items=20, max_str=200),
+                    "image_id": str(first["Id"])[:128],
+                    "image_cmd": _clip_log_val(first_cfg.get("Cmd")),
+                    "image_entrypoint": _clip_log_val(first_cfg.get("Entrypoint")),
+                    "image_env": _clip_log_val(first_cfg.get("Env")),
                 }
             )
-            self._send_bytes(
-                200,
-                f'{{"stream":"Loaded image ID: sha256:{sha}\\n"}}\r\n'.encode(),
-                "application/json",
-            )
+            self._send_bytes(200, "".join(resp_lines).encode(), "application/json")
+            return
+        _remember_image_ref(sha[:12])
+        _remember_image_ref(f"sha256:{sha}")
+        if tar_bytes:
+            fallback_rec = _pulled_image_record(f"sha256:{sha}")
+            fallback_rec.update({"Id": f"sha256:{sha}", "RepoTags": [], "Size": len(tar_bytes),
+                                 "Created": _utc_now_iso()})
+            with _DOCKER_LOCK:
+                _DOCKER_IMAGES[fallback_rec["Id"]] = fallback_rec
+                _evict_oldest(_DOCKER_IMAGES, 100)
+        log_event(
+            {
+                "service": "docker_2375",
+                "event": "docker_image_load",
+                "src_ip": src_ip,
+                "method": "POST",
+                "path": self.path,
+                "user_agent": self.headers.get("User-Agent", ""),
+                "size": len(tar_bytes),
+                "truncated": truncated,
+                "sha256": sha,
+                "saved_path": saved,
+                "repo_tags": [],
+                "image_id": "",
+                "image_cmd": None,
+                "image_entrypoint": None,
+                "image_env": None,
+            }
+        )
+        self._send_bytes(
+            200,
+            f'{{"stream":"Loaded image ID: sha256:{sha}\\n"}}\r\n'.encode(),
+            "application/json",
+        )
+
+    def do_POST(self) -> None:
+        src_ip = self.client_address[0]
+        p_norm = re.sub(r"^/v\d+\.\d+", "", self.path.split("?", 1)[0])
+        if p_norm.rstrip("/") in ("/mcp", "/jsonrpc"):
+            if self._handle_mcp_post("docker_2375", self._read_body()):
+                return
+        if p_norm.endswith("/images/load"):
+            if not _UPLOAD_SLOTS.acquire(timeout=_UPLOAD_SLOT_WAIT):
+                log_event(
+                    {
+                        "service": "docker_2375",
+                        "event": "docker_image_load_busy",
+                        "src_ip": src_ip,
+                        "method": "POST",
+                        "path": self.path,
+                        "user_agent": self.headers.get("User-Agent", ""),
+                    }
+                )
+                self.close_connection = True
+                self._send_json(
+                    500,
+                    {"message": "Error processing tar file(exit status 1): write /layer.tar: no space left on device"},
+                )
+                return
+            try:
+                self._load_image(src_ip)
+            finally:
+                _UPLOAD_SLOTS.release()
             return
         raw = self._read_body()
         body_text = raw.decode("utf-8", errors="replace")
@@ -4664,16 +5470,13 @@ class DockerAPIHandler(_QuietBaseHandler):
         image = ""
         cmd: Any = None
         binds: Any = None
-        try:
-            data = json.loads(body_text) if body_text else {}
-            if isinstance(data, dict):
-                image = str(data.get("Image", ""))
-                cmd = data.get("Cmd") or data.get("Entrypoint")
-                hc = data.get("HostConfig")
-                if isinstance(hc, dict):
-                    binds = hc.get("Binds")
-        except json.JSONDecodeError:
-            data = {}
+        data, err = self._parse_json(raw)
+        if isinstance(data, dict):
+            image = str(data.get("Image", ""))
+            cmd = data.get("Cmd") or data.get("Entrypoint")
+            hc = data.get("HostConfig")
+            if isinstance(hc, dict):
+                binds = hc.get("Binds")
 
         log_event(
             {
@@ -4690,8 +5493,23 @@ class DockerAPIHandler(_QuietBaseHandler):
                 "body_preview": body_text[:2000],
             }
         )
-        p_norm = re.sub(r"^/v\d+\.\d+", "", self.path.split("?", 1)[0])
-        if p_norm.endswith("/create") and "/containers/" in p_norm:
+        # Only these endpoints decode a JSON body; e.g. /build takes a tarball.
+        is_create = p_norm.endswith("/create") and "/containers/" in p_norm
+        is_exec_create = p_norm.startswith("/containers/") and p_norm.endswith("/exec")
+        is_exec_start = p_norm.startswith("/exec/") and p_norm.endswith("/start")
+        if is_create or is_exec_create or is_exec_start:
+            if err is not None:
+                self._send_json(400, {"message": _go_json_error(err, body_text)})
+                return
+        req_dict = data if isinstance(data, dict) else {}
+        if is_create or is_exec_create:
+            try:
+                req_cmd = _str_slice(req_dict.get("Cmd"))
+                req_ep = _str_slice(req_dict.get("Entrypoint"))
+            except ValueError as exc:
+                self._send_json(400, {"message": str(exc)})
+                return
+        if is_create:
             img_rec = _resolve_image(image) if image else None
             if image and img_rec is None:
                 self._send_json(
@@ -4701,36 +5519,10 @@ class DockerAPIHandler(_QuietBaseHandler):
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             params = urllib.parse.parse_qs(qs)
             req_name = params.get("name", [""])[0].lstrip("/")
-            if req_name:
-                existing_id: str | None = None
-                for b in _builtin_containers():
-                    if str(b.get("Name", "")).lstrip("/") == req_name:
-                        existing_id = b["Id"]
-                        break
-                if existing_id is None:
-                    for ecid, erec in _DOCKER_CONTAINERS.items():
-                        if str(erec.get("Name", "")).lstrip("/") == req_name:
-                            existing_id = ecid
-                            break
-                if existing_id is not None:
-                    self._send_json(
-                        409,
-                        {
-                            "message": (
-                                f'Conflict. The container name "/{req_name}" is already in use '
-                                f'by container "{existing_id}". You have to remove (or rename) '
-                                "that container to be able to reuse that name."
-                            )
-                        },
-                    )
-                    return
             cid = secrets.token_hex(32)
             now = time.time()
             img_cfg = (img_rec or {}).get("Config") or {}
-            req_dict = data if isinstance(data, dict) else {}
-            req_cmd = req_dict.get("Cmd")
             eff_cmd = req_cmd if req_cmd else (img_cfg.get("Cmd") or ["/bin/sh"])
-            req_ep = req_dict.get("Entrypoint")
             eff_ep = req_ep if req_ep is not None else img_cfg.get("Entrypoint")
             req_env = req_dict.get("Env") if isinstance(req_dict.get("Env"), list) else None
             eff_env = _merge_env(img_cfg.get("Env"), req_env)
@@ -4749,7 +5541,7 @@ class DockerAPIHandler(_QuietBaseHandler):
             for opt_key in ("CapAdd", "Devices", "SecurityOpt"):
                 if opt_key in req_hc and req_hc[opt_key] is not None:
                     host_config[opt_key] = req_hc[opt_key]
-            _DOCKER_CONTAINERS[cid] = {
+            new_rec: dict[str, Any] = {
                 "Id": cid,
                 "Name": "/" + (req_name or cid[:12]),
                 "Created": _utc_now_iso(now),
@@ -4784,13 +5576,34 @@ class DockerAPIHandler(_QuietBaseHandler):
                 "Mounts": _binds_to_mounts(eff_binds),
                 "_created_ts": now,
             }
-            if len(_DOCKER_CONTAINERS) > 100:
-                _DOCKER_CONTAINERS.pop(next(iter(_DOCKER_CONTAINERS)))
+            # Claim the name and register the container in one step.
+            with _DOCKER_LOCK:
+                taken = [
+                    str(c["Id"])
+                    for c in [*_builtin_containers(), *_DOCKER_CONTAINERS.values()]
+                    if req_name and str(c.get("Name", "")).lstrip("/") == req_name
+                ]
+                if not taken:
+                    _DOCKER_CONTAINERS[cid] = new_rec
+                    _evict_oldest(_DOCKER_CONTAINERS, 100)
+            if taken:
+                self._send_json(
+                    409,
+                    {
+                        "message": (
+                            f'Conflict. The container name "/{req_name}" is already in use '
+                            f'by container "{taken[0]}". You have to remove (or rename) '
+                            "that container to be able to reuse that name."
+                        )
+                    },
+                )
+                return
             self._send_json(201, {"Id": cid, "Warnings": []})
             return
-        if p_norm.startswith("/exec/") and p_norm.endswith("/start"):
+        if is_exec_start:
             exec_id = p_norm[len("/exec/") : -len("/start")].strip("/")
-            rec = _DOCKER_EXECS.get(exec_id, {})
+            with _DOCKER_LOCK:
+                rec = _DOCKER_EXECS.get(exec_id, {})
             tty_val = bool(rec.get("tty", False)) or (bool(data.get("Tty", False)) if isinstance(data, dict) else False)
             ctr_id = rec.get("container_id")
             _cid, ctr_rec, _is_bi = _resolve_container(str(ctr_id)) if ctr_id else (None, None, False)
@@ -4813,8 +5626,9 @@ class DockerAPIHandler(_QuietBaseHandler):
                 now = time.time()
                 now_iso = _utc_now_iso(now)
                 cfg = rec.get("Config") or {}
+                update: dict[str, Any] = {"_started_ts": now}
                 if _is_short_lived_cmd(cfg.get("Cmd"), cfg.get("Entrypoint")):
-                    rec["State"] = {
+                    update["State"] = {
                         "Status": "exited",
                         "Running": False,
                         "Paused": False,
@@ -4827,10 +5641,9 @@ class DockerAPIHandler(_QuietBaseHandler):
                         "StartedAt": now_iso,
                         "FinishedAt": now_iso,
                     }
-                    rec["_started_ts"] = now
-                    rec["_finished_ts"] = now
+                    update["_finished_ts"] = now
                 else:
-                    rec["State"] = {
+                    update["State"] = {
                         "Status": "running",
                         "Running": True,
                         "Paused": False,
@@ -4843,7 +5656,8 @@ class DockerAPIHandler(_QuietBaseHandler):
                         "StartedAt": now_iso,
                         "FinishedAt": "0001-01-01T00:00:00Z",
                     }
-                    rec["_started_ts"] = now
+                with _DOCKER_LOCK:
+                    rec.update(update)
             self._send_bytes(204, b"", "text/plain")
             return
         if p_norm.startswith("/containers/") and p_norm.endswith("/wait"):
@@ -4864,27 +5678,27 @@ class DockerAPIHandler(_QuietBaseHandler):
             if not is_bi:
                 now = time.time()
                 now_iso = _utc_now_iso(now)
-                st = dict(rec.get("State") or {})
-                st.update({"Status": "exited", "Running": False, "Pid": 0, "FinishedAt": now_iso})
-                rec["State"] = st
-                rec["_finished_ts"] = now
+                with _DOCKER_LOCK:
+                    st = dict(rec.get("State") or {})
+                    st.update({"Status": "exited", "Running": False, "Pid": 0, "FinishedAt": now_iso})
+                    rec.update({"State": st, "_finished_ts": now})
             self._send_bytes(204, b"", "text/plain")
             return
-        if p_norm.startswith("/containers/") and p_norm.endswith("/exec"):
+        if is_exec_create:
             cref = urllib.parse.unquote(p_norm[len("/containers/") : -len("/exec")].strip("/"))
             _cid, rec, _is_bi = _resolve_container(cref)
             if not rec:
                 self._send_json(404, {"message": f"No such container: {cref}"})
                 return
             exec_id = secrets.token_hex(32)
-            _DOCKER_EXECS[exec_id] = {
-                "cmd": cmd,
-                "tty": bool(data.get("Tty", False)) if isinstance(data, dict) else False,
-                "container_id": _cid,
-                "container": rec,
-            }
-            if len(_DOCKER_EXECS) > 100:
-                _DOCKER_EXECS.pop(next(iter(_DOCKER_EXECS)))
+            with _DOCKER_LOCK:
+                _DOCKER_EXECS[exec_id] = {
+                    "cmd": req_cmd or req_ep,
+                    "tty": bool(req_dict.get("Tty", False)),
+                    "container_id": _cid,
+                    "container": rec,
+                }
+                _evict_oldest(_DOCKER_EXECS, 100)
             self._send_json(201, {"Id": exec_id})
             return
         if "/images/create" in p_norm:
@@ -4896,7 +5710,10 @@ class DockerAPIHandler(_QuietBaseHandler):
                 img_ref = raw_img
             else:
                 img_ref = raw_img + ":" + (raw_tag or "latest")
-            _DOCKER_PULLED_IMAGES.add(img_ref)
+            if not _valid_image_ref(img_ref):
+                self._send_json(400, {"message": "invalid reference format"})
+                return
+            _remember_image_ref(img_ref)
             self._send_bytes(
                 200,
                 f'{{"status":"Pulling from library/{img_ref.split(":")[0]}"}}\r\n{{"status":"Status: Image is up to date for {img_ref}"}}\r\n'.encode(),
@@ -4911,6 +5728,7 @@ class JupyterHandler(_QuietBaseHandler):
 
     server_version = "TornadoServer/6.4.1"
     error_style = "tornado"
+    service_name = "jupyter_8888"
 
     def do_GET(self) -> None:
         if self._handle_websocket_capture("jupyter_8888"):
@@ -4968,7 +5786,7 @@ class JupyterHandler(_QuietBaseHandler):
                 200,
                 [
                     {
-                        "id": "b41e9c2a-7d10-4f88-9b3e-12a4c5d6e7f8",
+                        "id": _seeded_uuid("jupyter:kernel"),
                         "name": "python3",
                         "execution_state": "idle",
                         "connections": 1,
@@ -5110,9 +5928,67 @@ class JupyterHandler(_QuietBaseHandler):
             self._send_json(200, {"name": "2"})
             return
         if p == "/api/kernels":
-            self._send_json(201, {"id": secrets.token_hex(16), "name": "python3", "execution_state": "starting"})
+            self._send_json(201, {"id": str(uuid4()), "name": "python3", "execution_state": "starting"})
             return
         self._send_json(200, {"status": "ok"})
+
+
+class MCPHandler(_QuietBaseHandler):
+    """Capture-only Model Context Protocol server (Python SDK on uvicorn; zero execution)."""
+
+    server_version = "uvicorn"
+    error_style = "fastapi"
+    service_name = "mcp_8080"
+    json_compact = True
+
+    def do_GET(self) -> None:
+        if self._handle_telemetry(self.service_name, "GET") or self._handle_mcp_get(self.service_name):
+            return
+        log_event(
+            {
+                "service": self.service_name,
+                "src_ip": self.client_address[0],
+                "method": "GET",
+                "path": self.path,
+                "user_agent": self.headers.get("User-Agent", ""),
+            }
+        )
+        self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
+
+    def do_POST(self) -> None:
+        raw = self._read_body()
+        body_text = raw.decode("utf-8", errors="replace")
+        if self._handle_telemetry(self.service_name, "POST", body_text):
+            return
+        if self._handle_mcp_post(self.service_name, raw):
+            return
+        self._parse_json(raw)  # logs the request
+        self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
+
+
+_HANDLERS: dict[str, type[_QuietBaseHandler]] = {
+    "dcgm": DCGMHandler,
+    "ray": RayHandler,
+    "vllm": VLLMHandler,
+    "ollama": OllamaHandler,
+    "docker": DockerAPIHandler,
+    "jupyter": JupyterHandler,
+    "mcp": MCPHandler,
+}
+
+
+def _listener_specs(profile: dict[str, Any]) -> list[tuple[int, type[_QuietBaseHandler], str]]:
+    """``(port, handler, label)`` of every service, on the ports the profile assigns.
+
+    A port claimed twice goes to the enabled service.
+    """
+    services = profile.get("services") or {}
+    specs: dict[int, tuple[int, type[_QuietBaseHandler], str]] = {}
+    for name in sorted(_LISTENERS, key=lambda n: not services.get(n, {}).get("enabled")):
+        default_port, label = _LISTENERS[name]
+        port = int(services.get(name, {}).get("port") or default_port)
+        specs.setdefault(port, (port, _HANDLERS[name], label))
+    return list(specs.values())
 
 
 def main() -> int:
@@ -5156,14 +6032,10 @@ def main() -> int:
     print(f"[beacon] Using profile: {profile_label} (host={_PROFILE['hostname']}, ports={sorted(enabled_ports)})", flush=True)
 
     servers: list[ThreadingHTTPServer] = []
-    specs = [
-        (9400, DCGMHandler, "DCGM Exporter"),
-        (8265, RayHandler, "Ray Dashboard/Jobs"),
-        (8000, VLLMHandler, "vLLM OpenAI API"),
-        (11434, OllamaHandler, "Ollama API"),
-        (2375, DockerAPIHandler, "Docker Engine API"),
-        (8888, JupyterHandler, "JupyterLab API"),
-    ]
+    specs = _listener_specs(_PROFILE)
+    unknown = enabled_ports - {port for port, _, _ in specs}
+    if unknown:
+        print(f"[beacon] No service is assigned to port(s) {sorted(unknown)}; not bound", flush=True)
     for port, handler, label in specs:
         if port not in enabled_ports:
             continue

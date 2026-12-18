@@ -16,7 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VENEER_RUNTIME_DIR=/opt/veneer/runtime \
     VENEER_DATA_DIR=/opt/veneer/data \
     VENEER_PROFILE=/opt/veneer/runtime/profile.json \
-    COWRIE_CFG=/opt/veneer/runtime/cowrie.cfg
+    VENEER_SSH_CFG=/opt/veneer/runtime/ssh.cfg
 
 RUN groupadd --system --gid "${VENEER_GID}" veneer \
  && useradd --system --uid "${VENEER_UID}" --gid veneer --home-dir /opt/veneer \

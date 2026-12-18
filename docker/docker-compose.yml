@@ -42,7 +42,7 @@ x-veneer-env: &veneer-env
   VENEER_RUNTIME_DIR: /opt/veneer/runtime
   VENEER_DATA_DIR: /opt/veneer/data
   VENEER_PROFILE: /opt/veneer/runtime/profile.json
-  COWRIE_CFG: /opt/veneer/runtime/cowrie.cfg
+  VENEER_SSH_CFG: /opt/veneer/runtime/ssh.cfg
 
 services:
   # One-shot: make data/ writable by the unprivileged runtime user (veneer build

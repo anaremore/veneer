@@ -38,14 +38,14 @@ Scanners (Shodan, Censys, Masscan, and botnet pre-checks) classify SSH honeypots
 
 ### Banner & OS Alignment
 
-Veneer locks the SSH banner (`cowrie.cfg` `version`), kernel version (`uname -a`, `/proc/version`), and `/etc/os-release` to the same `os_profile`:
+Veneer locks the SSH banner (`ssh.cfg` `version`), kernel version (`uname -a`, `/proc/version`), and `/etc/os-release` to the same `os_profile`:
 
 - `ubuntu-22.04` → OpenSSH `8.9p1 Ubuntu-3ubuntu0.10` or `.11` + Linux `5.15.0-*` / `6.8.0-45-generic`
 - `ubuntu-24.04` → OpenSSH `9.6p1 Ubuntu-3ubuntu13.5` or `.8` + Linux `6.8.0-*`
 - `debian-12` → OpenSSH `9.2p1 Debian-2+deb12u3` or `u4` + Linux `6.1.0-*`
 - `rocky-9` → OpenSSH `8.7` + Linux `5.14.0-427.*.el9_4.x86_64`
 
-Never manually edit `runtime/cowrie.cfg` to put an Ubuntu SSH banner on a `debian-12` or `rocky-9` persona. Always change `os_profile` in `persona.yaml` and re-run `veneer build && veneer verify`.
+Never manually edit `runtime/ssh.cfg` to put an Ubuntu SSH banner on a `debian-12` or `rocky-9` persona. Always change `os_profile` in `persona.yaml` and re-run `veneer build && veneer verify`.
 
 ### OpenSSH-Aligned KEX, Cipher, MAC & HASSH Ordering
 
@@ -53,7 +53,7 @@ Stock Twisted Conch / Cowrie advertises a well-known HASSH-server fingerprint (l
 
 - **OpenSSH 8.9p1–9.6p1 proposal ordering**: KEX (`OPENSSH_KEX_ORDER`), host-key algorithms (`OPENSSH_HOSTKEY_ORDER`), ciphers (`OPENSSH_CIPHER_ORDER`), MACs (`OPENSSH_MAC_ORDER`), and delayed compression (`none,zlib@openssh.com`) are ordered to match stock `sshd` defaults.
 - **Negotiable-only filtering**: Every list is filtered at import/runtime (`_implemented()` / `filter_implemented()`) to algorithms Twisted Conch actually implements. Advertising an unimplemented name would both break clients that select it and create a tell.
-- **No legacy or stock-Cowrie lists**: Legacy SHA-1 KEX, CBC/3DES/blowfish/cast ciphers, `hmac-md5`, `ssh-rsa`/`ssh-dss` signatures, and OpenSSH 9.9 ML-KEM are never advertised. If a `cowrie.cfg` contains upstream Cowrie's default cipher/MAC/compression lists (`_STOCK_COWRIE_LISTS`), `CowrieSSHFactory` automatically ignores them and falls back to the OpenSSH-aligned defaults.
+- **No legacy or stock-Cowrie lists**: Legacy SHA-1 KEX, CBC/3DES/blowfish/cast ciphers, `hmac-md5`, `ssh-rsa`/`ssh-dss` signatures, and OpenSSH 9.9 ML-KEM are never advertised. If an `ssh.cfg` contains upstream Cowrie's default cipher/MAC/compression lists (`_STOCK_COWRIE_LISTS`), `CowrieSSHFactory` automatically ignores them and falls back to the OpenSSH-aligned defaults.
 - **Residual caveat**: Twisted Conch does not implement AEAD/ETM algorithms (`chacha20-poly1305@openssh.com`, AES-GCM, `*-etm`, `umac-*`, `sntrup761`), so the resulting HASSH represents the Twisted-implemented subset of OpenSSH rather than being byte-identical to stock OpenSSH. Always pair it with a realistic `os_profile` banner and TCP `:22` redirection.
 
 ### Defeating Credential Canary Probes

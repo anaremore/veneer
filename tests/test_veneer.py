@@ -71,7 +71,7 @@ def test_all_presets_compile_and_verify_cleanly(
 
     assert report.ok, f"verify failed for {preset_name}: {report.errors}"
     assert not report.warnings, f"unexpected warnings for {preset_name}: {report.warnings}"
-    assert (runtime_dir / "cowrie.cfg").is_file()
+    assert (runtime_dir / "ssh.cfg").is_file()
     assert (runtime_dir / "docker-compose.override.yml").is_file()
     assert profile["preset"] == preset_name
 
@@ -293,7 +293,7 @@ def test_ssh_host_keys_generated_per_deployment_and_wired(tmp_path: Path) -> Non
         # Distinct deployments never share host keys
         assert pub.read_bytes() != (rt_b / f"ssh_host_{kind}_key.pub").read_bytes()
 
-        cfg = (rt_a / "cowrie.cfg").read_text(encoding="utf-8")
+        cfg = (rt_a / "ssh.cfg").read_text(encoding="utf-8")
         assert f"{kind}_private_key = {priv.resolve().as_posix()}" in cfg
         assert f"{kind}_public_key = {pub.resolve().as_posix()}" in cfg
 
@@ -400,7 +400,7 @@ def test_compiled_runtime_has_zero_static_decoy_tells(
     rt, prof = compiled_presets[preset_name]
 
     blobs = dict(_honeyfs_files(rt))
-    for name in ("cmdoutput.json", "profile.json", "cowrie.cfg"):
+    for name in ("cmdoutput.json", "profile.json", "ssh.cfg"):
         blobs[name] = (rt / name).read_bytes()
     for path, data in blobs.items():
         for tell in STATIC_TELLS:
@@ -501,7 +501,7 @@ def test_explicit_persona_values_are_preserved(tmp_path: Path) -> None:
     commands = " ".join(r["COMMAND"] for r in _ps(rt))
     assert "--model /srv/llm/custom-13b" in commands
     assert "--served-model-name acme/custom-llm-13b" in commands
-    assert "node_vllm_container = acme-llm" in (rt / "cowrie.cfg").read_text(encoding="utf-8")
+    assert "node_vllm_container = acme-llm" in (rt / "ssh.cfg").read_text(encoding="utf-8")
 
     # auto fields stay procedural alongside the explicit ones
     other = load_persona(persona)

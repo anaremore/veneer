@@ -139,7 +139,7 @@ When compiled into `runtime/profile.json`, Veneer also derives matching `served_
 Every procedural field in `identity` and `services.vllm` follows the same rule:
 
 - **`"auto"`** — Deterministically synthesized from the deployment's 128-bit `seed` via SHA-256 domain-separated RNG streams (`src/veneer/entropy.py`). Changing only the `seed` rotates every `"auto"` field.
-- **Explicit value** — Kept **verbatim** across `profile.json`, `cowrie.cfg`, `honeyfs/`, `cmdoutput.json`, and HTTP beacons, while all remaining `"auto"` fields continue to vary procedurally.
+- **Explicit value** — Kept **verbatim** across `profile.json`, `ssh.cfg`, `honeyfs/`, `cmdoutput.json`, and HTTP beacons, while all remaining `"auto"` fields continue to vary procedurally.
 
 For example, you can pin a specific corporate-style model and hostname while leaving subnet, admin user, canaries, and decoys procedural:
 

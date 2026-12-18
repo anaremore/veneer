@@ -83,9 +83,9 @@ def _visible_kernel_threads() -> list[str]:
     return names
 
 
-def _kernel_threads(nproc: int, taken: set[int]) -> list[dict[str, Any]]:
+def _kernel_threads(nproc: int, taken: set[int], start: str = "Nov02") -> list[dict[str, Any]]:
     """The kernel threads of an nproc-CPU host: a few per CPU, created at
-    boot with low PIDs, plus the global ones."""
+    boot with low PIDs, plus the global ones. They share init's START."""
     names: list[str] = []
     for n in range(nproc):
         names.extend(t.format(n=n) for t in _PER_CPU_THREADS)
@@ -110,7 +110,7 @@ def _kernel_threads(nproc: int, taken: set[int]) -> list[dict[str, Any]]:
                 "rss": 0,
                 "tty": "?",
                 "stat": "I<" if name.endswith("_highpri") or name.endswith("-kblockd") else ("S" if busy or "/" in name else "I<"),
-                "start": "Nov02",
+                "start": start,
                 "seconds": (pid * 7) % 90 if busy else 0,
                 "comm": name[:15],
                 "args": f"[{name}]",
@@ -152,6 +152,11 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
     uid = int(command.user.get("uid", 0))
 
     rows: list[dict[str, Any]] = []
+    # Parent links the flat process list implies: a containerd shim parents the
+    # process listed right after it, and vLLM's TP workers are children of the
+    # api_server that spawned them.
+    shim_pid: int | None = None
+    vllm_pid: int | None = None
     for p in server.process or []:
         args = str(p["COMMAND"])
         pid = int(p["PID"])
@@ -162,9 +167,14 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
         elif args.startswith("["):
             ppid = 2
         elif args.startswith("VLLM::"):
-            ppid = 18420
+            ppid = vllm_pid or 1
+        elif shim_pid is not None:
+            ppid = shim_pid
         else:
             ppid = 1
+        shim_pid = pid if "containerd-shim" in args.split(" ", 1)[0] else None
+        if "vllm.entrypoints" in args:
+            vllm_pid = pid
         rows.append(
             {
                 "user": str(p["USER"]),
@@ -183,7 +193,10 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
                 "args": args,
             }
         )
-    rows.extend(_kernel_threads(nproc, {r["pid"] for r in rows}))
+    init_start = next((r["start"] for r in rows if r["pid"] == 1), None)
+    if init_start is None and rows:
+        init_start = min(rows, key=lambda r: r["pid"])["start"]
+    rows.extend(_kernel_threads(nproc, {r["pid"] for r in rows}, init_start or "Nov02"))
     killed = getattr(server, "killed_pids", None) or set()
     if killed:
         rows = [r for r in rows if r["pid"] not in killed]

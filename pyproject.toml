@@ -45,3 +45,26 @@ pythonpath = ["src"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+
+# Single source of truth for local and CI `ruff check` (same rule set everywhere).
+[tool.ruff.lint]
+select = [
+    "E4", "E7", "E9",  # pycodestyle errors (ruff defaults; line length left to review)
+    "F",               # pyflakes
+    "W",               # pycodestyle warnings
+    "I",               # isort
+    "UP",              # pyupgrade
+    "B",               # flake8-bugbear
+    "BLE",             # flake8-blind-except
+    "DTZ",             # flake8-datetimez
+    "EXE",             # flake8-executable
+    "C4",              # flake8-comprehensions
+    "PIE",             # flake8-pie
+    "SIM",             # flake8-simplify
+    "PLW",             # pylint warnings
+    "RUF",             # ruff-specific
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Vendored upstream Cowrie: linted by its own project, not by Veneer CI.
+"src/cowrie/**" = ["ALL"]

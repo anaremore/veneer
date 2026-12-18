@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import datetime
+import hashlib
+import re
 from typing import Any
 
 from cowrie.commands import hwprofile
@@ -7,6 +10,82 @@ from cowrie.core.node_profile import node_hostname, node_vllm_container, veneer_
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
+
+# Legacy (no Veneer profile) vLLM container, as before.
+_LEGACY_VLLM = {
+    "model_path": "/raid/models/Llama-3.1-70B-Instruct",
+    "tensor_parallel_size": 4,
+    "port": 8000,
+    "pid": 18420,
+}
+
+
+def _vllm_row(server: Any) -> dict[str, Any] | None:
+    """The vLLM api_server entry of the host's process list (cmdoutput.json)."""
+    for p in getattr(server, "process", None) or []:
+        if "vllm.entrypoints" in str(p.get("COMMAND", "")):
+            return p
+    return None
+
+
+def _start_month_day(start: str) -> str:
+    """ps START ("Dec03" or "14:05" for today) as vLLM's MM-DD log date."""
+    now = datetime.datetime.now(datetime.UTC)
+    try:
+        d = datetime.datetime.strptime(f"{now.year} {start.strip()}", "%Y %b%d").replace(
+            tzinfo=datetime.UTC
+        )
+    except ValueError:
+        return now.strftime("%m-%d")
+    return d.strftime("%m-%d")
+
+
+def vllm_runtime(server: Any) -> dict[str, Any]:
+    """
+    Model path, tensor parallelism, port, PID and start date of the vLLM
+    server, from the Veneer profile and the generated process list.
+    """
+    vllm = veneer_profile().get("services", {}).get("vllm", {}) or {}
+    row = _vllm_row(server)
+    args = str(row.get("COMMAND", "")) if row else ""
+
+    def _arg(flag: str) -> str | None:
+        m = re.search(rf"{re.escape(flag)}[ =](\S+)", args)
+        return m.group(1) if m else None
+
+    path = str(vllm.get("model_path") or _arg("--model") or _LEGACY_VLLM["model_path"])
+    tp = int(
+        vllm.get("tensor_parallel_size")
+        or _arg("--tensor-parallel-size")
+        or _LEGACY_VLLM["tensor_parallel_size"]
+    )
+    port = int(vllm.get("port") or _arg("--port") or _LEGACY_VLLM["port"])
+    pid = int(row["PID"]) if row else int(_LEGACY_VLLM["pid"])
+    date = _start_month_day(str(row.get("START", ""))) if row else "12-08"
+    return {"model_path": path, "tp": tp, "port": port, "pid": pid, "date": date}
+
+
+def _vllm_log(rt: dict[str, Any]) -> str:
+    """A vLLM startup log consistent with the runtime (sizes derived, not fixed)."""
+    path, tp, port, date = rt["model_path"], max(int(rt["tp"]), 1), rt["port"], rt["date"]
+    h = int(hashlib.sha256(f"{path}|{tp}".encode()).hexdigest()[:8], 16)
+    name = path.rstrip("/").rsplit("/", 1)[-1].lower()
+    m = re.search(r"(\d+(?:\.\d+)?)b(?![a-z])", name)
+    params_b = 46.7 if "8x7b" in name else (float(m.group(1)) if m else 70.6)
+    weights_gb = params_b * 2e9 / (1024**3) / tp
+    blocks = 8192 + h % 24000
+    hh, mm, ss = 4 + h % 14, h % 58, (h >> 8) % 45
+    return (
+        f"INFO {date} {hh:02d}:{mm:02d}:{ss:02d} llm_engine.py:213] Initializing an LLM engine "
+        f"(v0.6.2) with config: model='{path}', tensor_parallel_size={tp}, dtype=torch.bfloat16\n"
+        f"INFO {date} {hh:02d}:{mm:02d}:{ss + 5:02d} pynccl.py:63] vLLM is using nccl==2.21.5\n"
+        f"INFO {date} {hh:02d}:{mm + 1:02d}:{ss + 3:02d} model_runner.py:1062] "
+        f"Loading model weights took {weights_gb:.4f} GB\n"
+        f"INFO {date} {hh:02d}:{mm + 1:02d}:{ss + 14:02d} gpu_executor.py:122] "
+        f"# GPU blocks: {blocks}, # CPU blocks: {8192 // tp}\n"
+        f"INFO:     Uvicorn running on http://0.0.0.0:{port} (Press CTRL+C to quit)\n"
+        f'INFO:     127.0.0.1:{40000 + h % 20000} - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
+    )
 
 
 class Command_docker(HoneyPotCommand):
@@ -49,15 +128,8 @@ class Command_docker(HoneyPotCommand):
 
         if sub == "logs":
             target = self.args[-1] if len(self.args) > 1 else ""
-            if gpu_host and ("vllm" in target or target.startswith("7c91")):
-                self.write(
-                    "INFO 12-08 04:12:09 llm_engine.py:213] Initializing an LLM engine (v0.6.2) with config: model='/raid/models/Llama-3.1-70B-Instruct', tensor_parallel_size=4, dtype=torch.bfloat16\n"
-                    "INFO 12-08 04:12:14 pynccl.py:63] vLLM is using nccl==2.21.5\n"
-                    "INFO 12-08 04:12:38 model_runner.py:1062] Loading model weights took 33.1248 GB per GPU\n"
-                    "INFO 12-08 04:12:51 gpu_executor.py:122] # GPU blocks: 24512, # CPU blocks: 2048\n"
-                    "INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)\n"
-                    "INFO:     127.0.0.1:48210 - \"POST /v1/chat/completions HTTP/1.1\" 200 OK\n"
-                )
+            if gpu_host and (target == node_vllm_container() or "vllm" in target or target.startswith("7c91")):
+                self.write(_vllm_log(vllm_runtime(self.protocol.user.server)))
             elif gpu_host and ("dcgm" in target or target.startswith("3a44")):
                 self.write(
                     "time=\"2026-11-02T09:15:02Z\" level=info msg=\"Starting dcgm-exporter\"\n"
@@ -77,7 +149,7 @@ class Command_docker(HoneyPotCommand):
                 self.exit_code = 1
                 return
             self.write(
-                f'[{{"Id":"7c91e4a2b810f3c91a2e","Name":"/{node_vllm_container()}","State":{{"Status":"running","Running":true,"Pid":18420}},"HostConfig":{{"Runtime":"nvidia"}}}}]\n'
+                f'[{{"Id":"7c91e4a2b810f3c91a2e","Name":"/{node_vllm_container()}","State":{{"Status":"running","Running":true,"Pid":{vllm_runtime(self.protocol.user.server)["pid"]}}},"HostConfig":{{"Runtime":"nvidia"}}}}]\n'
             )
             return
 

@@ -33,9 +33,125 @@ from cowrie.core.events import EventLog, transport_events
 from cowrie.core.utils import escape_nonprintable, hassh_client
 from cowrie.ssh.kex import KexMessageTransport
 
+# Server-side KEXINIT name-lists, in the order a stock OpenSSH 8.9p1 - 9.6p1
+# sshd advertises them (sshd_config defaults, myproposal.h). Algorithms Twisted
+# Conch does not implement (sntrup761, chacha20-poly1305, AES-GCM, *-etm, umac,
+# fixed-group DH-SHA2, kex-strict) are filtered out by _implemented() below, so
+# every advertised name can really be negotiated -- a name that cannot be is
+# itself a fingerprint (and breaks the client that picks it). Legacy names that
+# OpenSSH no longer offers server-side (SHA-1 kex, CBC/3DES/blowfish/cast,
+# hmac-md5, ssh-rsa/ssh-dss signatures, ML-KEM from 9.9) are never advertised:
+# together with Twisted's own default ordering they form the well-known stock
+# Twisted/Cowrie HASSH-server signature.
+OPENSSH_KEX_ORDER: tuple[bytes, ...] = (
+    b"curve25519-sha256",
+    b"curve25519-sha256@libssh.org",
+    b"ecdh-sha2-nistp256",
+    b"ecdh-sha2-nistp384",
+    b"ecdh-sha2-nistp521",
+    b"sntrup761x25519-sha512@openssh.com",
+    b"diffie-hellman-group-exchange-sha256",
+    b"diffie-hellman-group16-sha512",
+    b"diffie-hellman-group18-sha512",
+    b"diffie-hellman-group14-sha256",
+)
+OPENSSH_HOSTKEY_ORDER: tuple[bytes, ...] = (
+    b"rsa-sha2-512",
+    b"rsa-sha2-256",
+    b"ecdsa-sha2-nistp256",
+    b"ssh-ed25519",
+)
+OPENSSH_CIPHER_ORDER: tuple[bytes, ...] = (
+    b"chacha20-poly1305@openssh.com",
+    b"aes128-ctr",
+    b"aes192-ctr",
+    b"aes256-ctr",
+    b"aes128-gcm@openssh.com",
+    b"aes256-gcm@openssh.com",
+)
+OPENSSH_MAC_ORDER: tuple[bytes, ...] = (
+    b"umac-64-etm@openssh.com",
+    b"umac-128-etm@openssh.com",
+    b"hmac-sha2-256-etm@openssh.com",
+    b"hmac-sha2-512-etm@openssh.com",
+    b"hmac-sha1-etm@openssh.com",
+    b"umac-64@openssh.com",
+    b"umac-128@openssh.com",
+    b"hmac-sha2-256",
+    b"hmac-sha2-512",
+    b"hmac-sha1",
+)
+# sshd's default "Compression yes" (delayed compression after auth).
+OPENSSH_COMPRESSION_ORDER: tuple[bytes, ...] = (b"none", b"zlib@openssh.com")
+
+# What this Twisted Conch build can actually negotiate.
+IMPLEMENTED_KEX: frozenset[bytes] = frozenset(
+    transport.SSHServerTransport.supportedKeyExchanges
+)
+IMPLEMENTED_CIPHERS: frozenset[bytes] = frozenset(
+    transport.SSHServerTransport.supportedCiphers
+)
+IMPLEMENTED_MACS: frozenset[bytes] = frozenset(transport.SSHCiphers.macMap) - {b"none"}
+IMPLEMENTED_PUBLIC_KEYS: frozenset[bytes] = frozenset(
+    transport.SSHServerTransport.supportedPublicKeys
+)
+# zlib@openssh.com is switched on by HoneyPotSSHTransport.setService().
+IMPLEMENTED_COMPRESSIONS: frozenset[bytes] = frozenset(
+    (*transport.SSHServerTransport.supportedCompressions, b"zlib@openssh.com")
+)
+
+
+def _implemented(order: tuple[bytes, ...], implemented: frozenset[bytes]) -> list[bytes]:
+    return [name for name in order if name in implemented]
+
+
+OPENSSH_KEX: list[bytes] = _implemented(OPENSSH_KEX_ORDER, IMPLEMENTED_KEX)
+OPENSSH_CIPHERS: list[bytes] = _implemented(OPENSSH_CIPHER_ORDER, IMPLEMENTED_CIPHERS)
+OPENSSH_MACS: list[bytes] = _implemented(OPENSSH_MAC_ORDER, IMPLEMENTED_MACS)
+OPENSSH_COMPRESSIONS: list[bytes] = _implemented(
+    OPENSSH_COMPRESSION_ORDER, IMPLEMENTED_COMPRESSIONS
+)
+
+
+def openssh_host_key_algorithms(key_types: list[bytes] | tuple[bytes, ...]) -> list[bytes]:
+    """
+    Host-key algorithms sshd advertises for the given loaded host key types,
+    in OpenSSH order. An RSA host key is offered as rsa-sha2-512/rsa-sha2-256
+    only (OpenSSH >= 8.8 no longer signs with ssh-rsa/SHA-1).
+    """
+    loaded: set[bytes] = set()
+    for kt in key_types:
+        if kt in (b"ssh-rsa", b"rsa-sha2-512", b"rsa-sha2-256"):
+            loaded.update((b"rsa-sha2-512", b"rsa-sha2-256"))
+        else:
+            loaded.add(kt)
+    return [
+        alg
+        for alg in OPENSSH_HOSTKEY_ORDER
+        if alg in loaded and alg in IMPLEMENTED_PUBLIC_KEYS
+    ]
+
+
+def filter_implemented(
+    names: list[bytes], implemented: frozenset[bytes], fallback: list[bytes]
+) -> list[bytes]:
+    """
+    Keep an operator-configured name-list's order but drop names Twisted cannot
+    negotiate; fall back to the OpenSSH default when nothing usable remains.
+    """
+    kept = [n for n in names if n in implemented]
+    return kept or list(fallback)
+
 
 class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
     _log = Logger()
+    # OpenSSH-aligned KEXINIT proposal (the factory narrows host keys and the
+    # group-exchange KEX to what is actually loaded).
+    supportedKeyExchanges = list(OPENSSH_KEX)
+    supportedPublicKeys = openssh_host_key_algorithms(OPENSSH_HOSTKEY_ORDER)
+    supportedCiphers = list(OPENSSH_CIPHERS)
+    supportedMACs = list(OPENSSH_MACS)
+    supportedCompressions = list(OPENSSH_COMPRESSIONS)
     startTime: float = 0.0
     gotVersion: bool = False
     buf: bytes

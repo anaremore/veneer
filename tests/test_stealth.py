@@ -106,7 +106,12 @@ def _write_profile(tmp_path: Path, preset: str, seed: str) -> tuple[Path, dict[s
     return path, prof
 
 
-def _run_cowrie(profile: Path | None, tmp_path: Path) -> dict[str, Any]:
+def _run_cowrie(
+    profile: Path | None,
+    tmp_path: Path,
+    harness: str = _HARNESS,
+    argv: list[str] | None = None,
+) -> dict[str, Any]:
     py = _cowrie_python()
     if py is None:
         pytest.skip("Twisted not available (set VENEER_COWRIE_PYTHON to a Cowrie interpreter)")
@@ -122,13 +127,14 @@ def _run_cowrie(profile: Path | None, tmp_path: Path) -> dict[str, Any]:
     env["COWRIE_HONEYPOT_TXTCMDS_PATH"] = str(empty_txt)
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run(
-        [py, "-c", _HARNESS, json.dumps(COMMANDS)],
+        [py, "-c", harness, *(argv if argv is not None else [json.dumps(COMMANDS)])],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
         timeout=300,
+        check=False,
     )
     assert proc.returncode == 0, proc.stderr[-4000:]
     marker = proc.stdout.rfind("@@JSON@@")
@@ -219,7 +225,7 @@ def test_gpu_profile_matches_persona_hardware(gpu_run: tuple[dict[str, Any], dic
 
     listed = [ln for ln in out["nvidia-smi -L"].splitlines() if ln.startswith("GPU ")]
     assert len(listed) == 4
-    for g, line in zip(gpus, listed):
+    for g, line in zip(gpus, listed, strict=True):
         assert g["model"] in line and g["uuid"] in line
 
     nv_lines = [ln for ln in out["lspci -nn"].splitlines() if "NVIDIA" in ln]
@@ -235,9 +241,11 @@ def test_gpu_profile_matches_persona_hardware(gpu_run: tuple[dict[str, Any], dic
     assert prof["hardware"]["gpu"]["driver_version"] in out["dmesg"]
 
     assert dev["nvidia_nodes"] == sorted(
-        ["/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia2", "/dev/nvidia3"]
-        + ["/dev/nvidia-caps/nvidia-cap1", "/dev/nvidia-caps/nvidia-cap2"]
-        + ["/dev/nvidia-modeset", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidiactl"]
+        [
+            "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia2", "/dev/nvidia3",
+            "/dev/nvidia-caps/nvidia-cap1", "/dev/nvidia-caps/nvidia-cap2",
+            "/dev/nvidia-modeset", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidiactl",
+        ]
     )
     assert dev["nvidia3"] == [195, 3]
     assert dev["nvidia7"] is None
@@ -298,7 +306,7 @@ def _raw(port: int, payload: bytes) -> bytes:
         while True:
             try:
                 data = s.recv(65536)
-            except socket.timeout:
+            except TimeoutError:
                 break
             if not data:
                 break
@@ -396,7 +404,7 @@ def test_beacon_renders_profile_hardware(beacon: Any, tmp_path: Path) -> None:
 
     srv, port = _serve(beacon.DockerAPIHandler)
     try:
-        code, headers, body = _get(port, "/info")
+        code, _headers, body = _get(port, "/info")
         info = json.loads(body)
         assert info["NCPU"] == cpu_total
         assert info["MemTotal"] == int(prof["hardware"]["ram_gb"] * 1024**3 * 0.984375)
@@ -452,3 +460,261 @@ def test_beacon_cpu_profile_has_no_gpu_runtime(beacon: Any, tmp_path: Path) -> N
         srv.shutdown()
         srv.server_close()
     assert "NVIDIA-SMI has failed" in beacon._synthesize_nvidia_smi(["-q"])[0]
+
+# --------------------------------------------------------------------------
+# SSH KEXINIT / HASSH-server alignment
+# --------------------------------------------------------------------------
+
+# Runs inside a Twisted-capable interpreter; prints the server KEXINIT name-lists.
+_SSH_HARNESS = r'''
+import json, struct, sys
+from twisted.conch.ssh import transport as conch
+from twisted.conch.ssh.common import getNS
+from twisted.internet.address import IPv4Address
+from twisted.internet.testing import StringTransport
+from cowrie.ssh.factory import CowrieSSHFactory
+from cowrie.ssh.transport import HoneyPotSSHTransport
+
+def kexinit(primes):
+    f = CowrieSSHFactory("shell", None)
+    f.privateKeys = {b"ssh-rsa": None, b"ecdsa-sha2-nistp256": None, b"ssh-ed25519": None}
+    f.primes = primes
+    f.ourVersionString = b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"
+    t = f.buildProtocol(IPv4Address("TCP", "198.51.100.7", 50022))
+    tr = StringTransport(peerAddress=IPv4Address("TCP", "198.51.100.7", 50022))
+    t.makeConnection(tr)
+    t.dataReceived(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13\r\n")
+    raw = tr.value()
+    banner, raw = raw.split(b"\r\n", 1)
+    plen, padlen = struct.unpack(">IB", raw[:5])
+    payload = raw[5 : 4 + plen - padlen]
+    assert payload[0] == conch.MSG_KEXINIT, payload[:1]
+    names = getNS(payload[17:], 10)[:10]
+    return {
+        "banner": banner.decode(),
+        "padding_zero": raw[4 + plen - padlen : 4 + plen] == b"\0" * padlen,
+        "lists": [n.decode().split(",") if n else [] for n in names],
+    }
+
+S = conch.SSHServerTransport
+out = {
+    "no_moduli": kexinit(None),
+    "moduli": kexinit({2048: [(2, 0xFFFFFFFFFFFFFFC5)]}),
+    "cls": {
+        "kex": [x.decode() for x in HoneyPotSSHTransport.supportedKeyExchanges],
+        "ciphers": [x.decode() for x in HoneyPotSSHTransport.supportedCiphers],
+        "macs": [x.decode() for x in HoneyPotSSHTransport.supportedMACs],
+        "comp": [x.decode() for x in HoneyPotSSHTransport.supportedCompressions],
+        "hostkeys": [x.decode() for x in HoneyPotSSHTransport.supportedPublicKeys],
+    },
+    "twisted": {
+        "kex": [x.decode() for x in S.supportedKeyExchanges],
+        "ciphers": [x.decode() for x in S.supportedCiphers],
+        "macs": list(conch.SSHCiphers.macMap and [m.decode() for m in conch.SSHCiphers.macMap]),
+        "hostkeys": [x.decode() for x in S.supportedPublicKeys],
+    },
+}
+print("@@JSON@@" + json.dumps(out))
+'''
+
+# Real sshd (OpenSSH 8.9p1 - 9.6p1) server proposal order; ours must be an
+# in-order subset of it.
+OPENSSH_KEX = [
+    "curve25519-sha256", "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+    "sntrup761x25519-sha512@openssh.com", "diffie-hellman-group-exchange-sha256",
+    "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512",
+    "diffie-hellman-group14-sha256", "ext-info-s", "kex-strict-s-v00@openssh.com",
+]
+OPENSSH_HOSTKEYS = ["rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ssh-ed25519"]
+OPENSSH_CIPHERS = [
+    "chacha20-poly1305@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr",
+    "aes128-gcm@openssh.com", "aes256-gcm@openssh.com",
+]
+OPENSSH_MACS = [
+    "umac-64-etm@openssh.com", "umac-128-etm@openssh.com",
+    "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com",
+    "hmac-sha1-etm@openssh.com", "umac-64@openssh.com", "umac-128@openssh.com",
+    "hmac-sha2-256", "hmac-sha2-512", "hmac-sha1",
+]
+# Stock Twisted Conch / stock Cowrie proposals (well-known HASSH-server tells).
+STOCK_TWISTED_KEX_PREFIX = ["mlkem768x25519-sha256", "curve25519-sha256"]
+STOCK_COWRIE_CIPHERS = [
+    "aes128-ctr", "aes192-ctr", "aes256-ctr", "aes256-cbc", "aes192-cbc",
+    "aes128-cbc", "3des-cbc", "blowfish-cbc", "cast128-cbc",
+]
+STOCK_COWRIE_MACS = ["hmac-sha2-512", "hmac-sha2-384", "hmac-sha2-256", "hmac-sha1", "hmac-md5"]
+LEGACY = {
+    "diffie-hellman-group14-sha1", "diffie-hellman-group-exchange-sha1", "diffie-hellman-group1-sha1",
+    "mlkem768x25519-sha256", "ssh-rsa", "ssh-dss", "aes128-cbc", "aes192-cbc", "aes256-cbc",
+    "3des-cbc", "3des-ctr", "blowfish-cbc", "cast128-cbc", "hmac-md5", "hmac-sha2-384", "zlib",
+}
+
+
+def _is_ordered_subset(ours: list[str], reference: list[str]) -> bool:
+    if any(name not in reference for name in ours):
+        return False
+    idx = [reference.index(name) for name in ours]
+    return idx == sorted(idx)
+
+
+@pytest.fixture(scope="module")
+def ssh_kexinit(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    return _run_cowrie(None, tmp_path_factory.mktemp("ssh"), _SSH_HARNESS, [])
+
+
+def test_ssh_kexinit_is_openssh_aligned(ssh_kexinit: dict[str, Any]) -> None:
+    twisted = ssh_kexinit["twisted"]
+    for case in ("no_moduli", "moduli"):
+        run = ssh_kexinit[case]
+        kex, hostkeys, enc_cs, enc_sc, mac_cs, mac_sc, comp_cs, comp_sc, lang_cs, lang_sc = run["lists"]
+        assert run["banner"].startswith("SSH-2.0-OpenSSH_")
+        assert run["padding_zero"]  # sshd pads KEXINIT with zero bytes
+
+        # Same order as sshd, never Twisted's ML-KEM-first default, no SHA-1 kex.
+        assert _is_ordered_subset(kex, OPENSSH_KEX), kex
+        assert kex[:2] == ["curve25519-sha256", "curve25519-sha256@libssh.org"]
+        assert kex[: len(STOCK_TWISTED_KEX_PREFIX)] != STOCK_TWISTED_KEX_PREFIX
+        assert kex != twisted["kex"]
+        assert hostkeys == OPENSSH_HOSTKEYS
+        assert enc_cs == enc_sc == ["aes128-ctr", "aes192-ctr", "aes256-ctr"]
+        assert _is_ordered_subset(enc_cs, OPENSSH_CIPHERS)
+        assert enc_cs != STOCK_COWRIE_CIPHERS and enc_cs != twisted["ciphers"]
+        assert mac_cs == mac_sc == ["hmac-sha2-256", "hmac-sha2-512", "hmac-sha1"]
+        assert _is_ordered_subset(mac_cs, OPENSSH_MACS)
+        assert mac_cs != STOCK_COWRIE_MACS
+        assert comp_cs == comp_sc == ["none", "zlib@openssh.com"]
+        assert lang_cs == lang_sc == []
+
+        advertised = set(kex + hostkeys + enc_cs + mac_cs + comp_cs)
+        assert not advertised & LEGACY, advertised & LEGACY
+        # Only algorithms Twisted Conch can actually negotiate.
+        assert set(kex) <= set(twisted["kex"]) | {"ext-info-s"}
+        assert set(hostkeys) <= set(twisted["hostkeys"])
+        assert set(enc_cs) <= set(twisted["ciphers"])
+        assert set(mac_cs) <= set(twisted["macs"])
+
+    no_moduli = ssh_kexinit["no_moduli"]["lists"][0]
+    with_moduli = ssh_kexinit["moduli"]["lists"][0]
+    assert "diffie-hellman-group-exchange-sha256" not in no_moduli
+    assert with_moduli == [
+        "curve25519-sha256", "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256", "ext-info-s",
+    ]
+
+    cls = ssh_kexinit["cls"]
+    assert cls["kex"] == with_moduli[:-1]
+    assert cls["kex"] != twisted["kex"]
+    assert cls["ciphers"] == ["aes128-ctr", "aes192-ctr", "aes256-ctr"]
+    assert cls["macs"] == ["hmac-sha2-256", "hmac-sha2-512", "hmac-sha1"]
+    assert cls["comp"] == ["none", "zlib@openssh.com"]
+    assert cls["hostkeys"] == OPENSSH_HOSTKEYS
+
+
+# --------------------------------------------------------------------------
+# Served-model / process consistency (beacon, ps, docker)
+# --------------------------------------------------------------------------
+
+
+def _serve_get_json(beacon: Any, handler: str, path: str) -> Any:
+    srv, port = _serve(getattr(beacon, handler))
+    try:
+        code, _headers, body = _get(port, path)
+        assert code == 200, (handler, path, body[:300])
+        return json.loads(body)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("preset", ["dgx-h100-8x", "workstation-rtx4090"])
+def test_beacon_models_follow_profile(beacon: Any, tmp_path: Path, preset: str) -> None:
+    path, prof = _write_profile(tmp_path, preset, "d" * 32)
+    beacon.load_profile_file(path)
+    vllm = prof["services"]["vllm"]
+
+    cards = _serve_get_json(beacon, "VLLMHandler", "/v1/models")["data"]
+    assert [c["id"] for c in cards] == [m for m in vllm["served_models"] if m]
+    assert all(c["id"] for c in cards)  # never an empty secondary id
+    base = cards[0]
+    assert base["id"] == vllm["primary_model"]
+    assert base["root"] == vllm["model_path"]
+    assert base["max_model_len"] == vllm["max_model_len"]
+    assert base["owned_by"] == "vllm" and base["parent"] is None
+    for static in (1730538720, 1731100200):
+        assert all(c["created"] != static for c in cards)
+
+    tags = _serve_get_json(beacon, "OllamaHandler", "/api/tags")["models"]
+    want = [t if ":" in t else f"{t}:latest" for t in prof["services"]["ollama"]["models"]]
+    assert [m["name"] for m in tags] == want
+    assert all(len(m["digest"]) == 64 and m["size"] > 0 for m in tags)
+    loaded = _serve_get_json(beacon, "OllamaHandler", "/api/ps")["models"]
+    assert [m["name"] for m in loaded] == want[:1]
+
+    argv = beacon._vllm_args()
+    assert argv[argv.index("--model") + 1] == vllm["model_path"]
+    assert argv[argv.index("--tensor-parallel-size") + 1] == str(vllm["tensor_parallel_size"])
+
+
+_PS_HARNESS = r"""
+import json, sys
+from cowrie.shell.protocol import HoneyPotInteractiveProtocol
+from cowrie.test.fake_server import FakeAvatar, FakeServer
+from cowrie.test.fake_transport import FakeTransport
+import re
+
+server = FakeServer()
+with open(sys.argv[1], encoding="utf-8") as f:
+    server.process = json.load(f)["command"]["ps"]
+cmds = json.loads(sys.argv[2])
+proto = HoneyPotInteractiveProtocol(FakeAvatar(server))
+tr = FakeTransport("", "31337")
+proto.makeConnection(tr)
+tr.clear()
+prompt = re.compile(rb"[^\n]*@[^\n]*[#$] $")
+out = {}
+for c in cmds:
+    proto.lineReceived(c.encode() + b"\n")
+    out[c] = prompt.sub(b"", tr.value()).decode("utf-8", "replace")
+    tr.clear()
+proto.connectionLost()
+print("@@JSON@@" + json.dumps({"commands": out}))
+"""
+
+
+def test_ps_and_docker_follow_generated_process_table(tmp_path: Path) -> None:
+    from veneer.procs import render_cmdoutput
+
+    path, prof = _write_profile(tmp_path, "dgx-h100-8x", "e" * 32)
+    vllm = prof["services"]["vllm"]
+    assert vllm["enabled"]
+    cmdout = render_cmdoutput(prof)
+    cmd_path = tmp_path / "cmdoutput.json"
+    cmd_path.write_text(json.dumps(cmdout), encoding="utf-8")
+    table = cmdout["command"]["ps"]
+    api = next(p for p in table if "vllm.entrypoints" in p["COMMAND"])
+    init = next(p for p in table if int(p["PID"]) == 1)
+
+    container = vllm["container_name"]
+    cmds = ["ps -ef", f"docker logs {container}", f"docker inspect {container}"]
+    out = _run_cowrie(path, tmp_path, _PS_HARNESS, [str(cmd_path), json.dumps(cmds)])["commands"]
+
+    rows = [ln.split(None, 7) for ln in out["ps -ef"].splitlines()[1:] if ln.strip()]
+    by_pid = {int(r[1]): r for r in rows}
+    kthreads = [r for r in rows if r[7].startswith("[") and int(r[1]) != 2]
+    assert kthreads
+    assert {r[4] for r in kthreads} == {by_pid[1][4]}  # kernel threads share init's STIME
+    assert by_pid[1][4] == init["START"]
+    workers = [r for r in rows if r[7].startswith("VLLM::Worker_TP")]
+    assert len(workers) == int(vllm["tensor_parallel_size"]) - 1
+    assert all(int(r[2]) == int(api["PID"]) for r in workers)
+    assert all(int(r[2]) != 18420 for r in rows)
+
+    logs = out[f"docker logs {container}"]
+    assert f"model='{vllm['model_path']}'" in logs
+    assert f"tensor_parallel_size={vllm['tensor_parallel_size']}," in logs
+    if vllm["model_path"] != "/raid/models/Llama-3.1-70B-Instruct":
+        assert "Llama-3.1-70B-Instruct" not in logs
+    inspect = json.loads(out[f"docker inspect {container}"])
+    assert inspect[0]["State"]["Pid"] == int(api["PID"])

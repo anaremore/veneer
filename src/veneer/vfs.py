@@ -92,11 +92,20 @@ _DEV_DIRS = {"/dev/shm": 0o1777, "/dev/mqueue": 0o1777, "/dev/hugepages": 0o755,
 _SECRET_NAMES = (
     ".bash_history",
     ".env",
+    ".env.local",
+    ".env.prod",
     "credentials",
     "token",
     "authorized_keys",
-    "wg-wan0.conf",
+    "id_ed25519",
+    "id_ed25519_cluster",
+    "id_ed25519_deploy",
+    "id_rsa",
+    ".git-credentials",
+    ".pgpass",
+    ".netrc",
 )
+_SECRET_DIRS = ("/etc/wireguard/",)
 
 
 class _Builder:
@@ -224,9 +233,13 @@ def _parse_passwd(honeyfs: Path) -> dict[str, tuple[int, int]]:
         return owners
     for line in passwd.read_text(encoding="utf-8", errors="ignore").splitlines():
         parts = line.strip().split(":")
-        if len(parts) >= 7 and parts[2].isdigit() and parts[3].isdigit():
-            if parts[5].startswith("/home/"):
-                owners[parts[5]] = (int(parts[2]), int(parts[3]))
+        if (
+            len(parts) >= 7
+            and parts[2].isdigit()
+            and parts[3].isdigit()
+            and parts[5].startswith("/home/")
+        ):
+            owners[parts[5]] = (int(parts[2]), int(parts[3]))
     return owners
 
 
@@ -235,7 +248,7 @@ def _file_mode(rel: str, name: str) -> tuple[int, tuple[int, int] | None]:
         return stat.S_IFREG | 0o640, (0, 42)
     if name.endswith(".sh") or "/bin/" in rel:
         return stat.S_IFREG | 0o755, None
-    if name in _SECRET_NAMES or (name == "config" and "/.ssh/" in rel):
+    if name in _SECRET_NAMES or rel.startswith(_SECRET_DIRS) or (name == "config" and "/.ssh/" in rel):
         return stat.S_IFREG | 0o600, None
     if name == "auth.log":
         return stat.S_IFREG | 0o640, None
@@ -312,7 +325,7 @@ def build_fs_pickle(
 
     if base_pickle is not None and base_pickle.is_file():
         with base_pickle.open("rb") as f:
-            tree = pickle.load(f)  # noqa: S301 - trusted, repo-shipped base tree
+            tree = pickle.load(f)  # trusted, repo-shipped base tree
     else:
         tree = _empty_root(fs_ctime)
 
@@ -413,7 +426,7 @@ def build_fs_pickle(
 
 def load_fs_pickle(path: Path) -> list[Any]:
     with Path(path).open("rb") as f:
-        return pickle.load(f)  # noqa: S301 - locally compiled artifact
+        return pickle.load(f)  # locally compiled artifact
 
 
 def vfs_get(tree: list[Any], vpath: str) -> list[Any] | None:

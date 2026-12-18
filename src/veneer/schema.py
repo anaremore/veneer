@@ -89,10 +89,12 @@ class BeaconEndpointSpec:
 class VllmServiceSpec:
     enabled: bool = False
     port: int = 8000
+    # "auto" -> seed-picked public HuggingFace model / path / container name.
+    # secondary_model: "auto" -> none, "auto-internal" -> seed-derived finetune slug.
     container_name: str = "auto"
-    primary_model: str = "meta-llama/Llama-3.1-70B-Instruct"
-    secondary_model: str = "internal-70b-finetune"
-    model_path: str = "/raid/models/Llama-3.1-70B-Instruct"
+    primary_model: str = "auto"
+    secondary_model: str = "auto"
+    model_path: str = "auto"
 
 
 @dataclass
@@ -148,6 +150,13 @@ class PersonaSpec:
             raise ValueError(
                 f"Invalid subnet_prefix {self.identity.subnet_prefix!r} (expected RFC1918 like '10.42' or '172.18')"
             )
+
+        vllm = self.services.vllm
+        if vllm.model_path != "auto" and not vllm.model_path.startswith("/"):
+            raise ValueError(f"services.vllm.model_path must be absolute or 'auto': {vllm.model_path!r}")
+        if vllm.container_name != "auto" and not re.match(r"^[A-Za-z0-9][\w.-]{0,127}$",
+                                                           vllm.container_name):
+            raise ValueError(f"Invalid services.vllm.container_name: {vllm.container_name!r}")
 
         if self.hardware.ram_gb < 1:
             raise ValueError("hardware.ram_gb must be >= 1")

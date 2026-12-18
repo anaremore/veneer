@@ -100,8 +100,18 @@ _HW_DEFAULTS: dict[str, Any] = {
     "os_pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-122-generic",
 }
+# Serving defaults for the legacy (no --profile-file) personas.
+_SERVE_DEFAULTS: dict[str, Any] = {
+    "vllm_port": 8000,
+    "vllm_tp": 4,
+    "vllm_max_model_len": 131072,
+    "vllm_gmu": 0.9,
+    "vllm_model_created": 0,
+    "vllm_served_models": None,  # None -> primary (+ secondary when set)
+    "ollama_models": ["llama3.1:70b", "qwen2.5:72b", "deepseek-r1:70b"],
+}
 for _legacy in PROFILES.values():
-    for _k, _v in _HW_DEFAULTS.items():
+    for _k, _v in {**_HW_DEFAULTS, **_SERVE_DEFAULTS}.items():
         _legacy.setdefault(_k, _v)
 
 _PROFILE: dict[str, Any] = dict(PROFILES["dgx-h100-01"])
@@ -217,6 +227,15 @@ def profile_from_veneer(vprof: dict[str, Any]) -> dict[str, Any]:
         "vllm_model_primary": vllm.get("primary_model", legacy["vllm_model_primary"]),
         "vllm_model_secondary": vllm.get("secondary_model", legacy["vllm_model_secondary"]),
         "vllm_model_path": vllm.get("model_path", legacy["vllm_model_path"]),
+        "vllm_served_models": list(vllm.get("served_models") or []) or None,
+        "vllm_port": int(vllm.get("port") or _SERVE_DEFAULTS["vllm_port"]),
+        "vllm_tp": int(vllm.get("tensor_parallel_size") or _SERVE_DEFAULTS["vllm_tp"]),
+        "vllm_max_model_len": int(vllm.get("max_model_len") or _SERVE_DEFAULTS["vllm_max_model_len"]),
+        "vllm_gmu": float(vllm.get("gpu_memory_utilization") or _SERVE_DEFAULTS["vllm_gmu"]),
+        "vllm_model_created": int(vllm.get("model_created") or 0),
+        "ollama_models": list(
+            (services.get("ollama") or {}).get("models") or _SERVE_DEFAULTS["ollama_models"]
+        ),
         "uuid_salt": str(vprof.get("seed", "0"))[:2],
         "ports": tuple(services.get("beacon_ports", [])),
         "gpu_count": len(devices),
@@ -252,6 +271,135 @@ GPUS = [
     (6, "GPU-4b83e1c9-6d12-4a90-8f74-3c9a1e2656f6", "00000000:D1:00.0", 33, 69.1, 4, 0),
     (7, "GPU-f172b539-8c04-4e51-9d28-6a4b7c386707", "00000000:DF:00.0", 32, 68.0, 4, 0),
 ]
+
+
+def _served_models() -> list[str]:
+    """Model ids vLLM lists on /v1/models: profile served_models, never an empty id."""
+    served = _PROFILE.get("vllm_served_models")
+    if not served:
+        served = [_PROFILE.get("vllm_model_primary"), _PROFILE.get("vllm_model_secondary")]
+    return [str(m) for m in served if m]
+
+
+def _vllm_args() -> list[str]:
+    """vLLM api_server argv after `-m vllm.entrypoints.openai.api_server` (matches ps)."""
+    return [
+        "--model", str(_PROFILE["vllm_model_path"]),
+        "--served-model-name", str(_PROFILE["vllm_model_primary"]),
+        "--tensor-parallel-size", str(_PROFILE.get("vllm_tp", _SERVE_DEFAULTS["vllm_tp"])),
+        "--max-model-len",
+        str(_PROFILE.get("vllm_max_model_len", _SERVE_DEFAULTS["vllm_max_model_len"])),
+        "--gpu-memory-utilization", str(_PROFILE.get("vllm_gmu", _SERVE_DEFAULTS["vllm_gmu"])),
+        "--host", "0.0.0.0",
+        "--port", str(_PROFILE.get("vllm_port", _SERVE_DEFAULTS["vllm_port"])),
+    ]
+
+
+def _vllm_model_cards() -> list[dict[str, Any]]:
+    """
+    /v1/models as vLLM's OpenAI server renders it. `created` is the request time
+    (vLLM's ModelCard default), the primary's root is the --model path, and any
+    further served id is a LoRA adapter whose parent is the primary.
+    """
+    now = int(time.time())
+    max_len = int(_PROFILE.get("vllm_max_model_len", _SERVE_DEFAULTS["vllm_max_model_len"]))
+    primary = str(_PROFILE["vllm_model_primary"])
+    path = str(_PROFILE["vllm_model_path"])
+    cards: list[dict[str, Any]] = []
+    for mid in _served_models():
+        is_base = mid == primary
+        root = path if is_base else posixpath.join(
+            posixpath.dirname(path.rstrip("/")) or "/", "adapters", mid.rsplit("/", 1)[-1]
+        )
+        card: dict[str, Any] = {
+            "id": mid,
+            "object": "model",
+            "created": now,
+            "owned_by": "vllm",
+            "root": root,
+            "parent": None if is_base else primary,
+        }
+        if is_base:
+            card["max_model_len"] = max_len
+        card["permission"] = [
+            {
+                "id": "modelperm-" + hashlib.md5(f"{mid}{now}".encode()).hexdigest(),
+                "object": "model_permission",
+                "created": now,
+                "allow_create_engine": False,
+                "allow_sampling": True,
+                "allow_logprobs": True,
+                "allow_search_indices": False,
+                "allow_view": True,
+                "allow_fine_tuning": False,
+                "organization": "*",
+                "group": None,
+                "is_blocking": False,
+            }
+        ]
+        cards.append(card)
+    return cards
+
+
+# Ollama library metadata: base name -> (family, families). Unknown names -> llama.
+_OLLAMA_FAMILIES: dict[str, tuple[str, list[str]]] = {
+    "qwen2.5": ("qwen2", ["qwen2"]),
+    "qwen2.5-coder": ("qwen2", ["qwen2"]),
+    "qwq": ("qwen2", ["qwen2"]),
+    "gemma2": ("gemma2", ["gemma2"]),
+    "phi4": ("phi3", ["phi3"]),
+    "llava": ("llama", ["llama", "clip"]),
+    "nomic-embed-text": ("nomic-bert", ["nomic-bert"]),
+}
+_OLLAMA_PARAMS: dict[str, float] = {"8x7b": 46.7, "8x22b": 140.6, "70b": 70.6, "72b": 72.7, "32b": 32.8}
+
+
+def _ollama_entry(tag: str, idx: int, loaded: bool = False) -> dict[str, Any]:
+    base, _, size_tag = tag.partition(":")
+    size_tag = size_tag or "latest"
+    family, families = _OLLAMA_FAMILIES.get(base, ("llama", ["llama"]))
+    if base == "deepseek-r1" and size_tag in ("1.5b", "7b", "14b", "32b"):
+        family, families = "qwen2", ["qwen2"]
+    if base == "nomic-embed-text":
+        params, quant, size = "137M", "F16", 274302450
+    else:
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)b", size_tag)
+        billions = _OLLAMA_PARAMS.get(size_tag) or (float(m.group(1)) if m else 7.2)
+        params, quant = f"{billions:.1f}B", "Q4_K_M"
+        size = int(billions * 0.6063e9) + int(hashlib.md5(tag.encode()).hexdigest()[:6], 16)
+    # A tag's digest is a manifest content hash: identical on every host pulling it.
+    digest = hashlib.sha256(f"ollama-manifest:{tag}".encode()).hexdigest()
+    anchor = int(_PROFILE.get("vllm_model_created") or 0) or int(_BEACON_START - 21 * 86400)
+    mod = anchor + idx * 86400 * 3 + int(digest[:4], 16) % 40000
+    frac = int(digest[4:12], 16) % 1_000_000_000
+    entry: dict[str, Any] = {
+        "name": tag if ":" in tag else f"{tag}:latest",
+        "model": tag if ":" in tag else f"{tag}:latest",
+        "modified_at": datetime.datetime.fromtimestamp(mod, tz=datetime.UTC).strftime(
+            f"%Y-%m-%dT%H:%M:%S.{frac:09d}Z"
+        ),
+        "size": size,
+        "digest": digest,
+        "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": family,
+            "families": families,
+            "parameter_size": params,
+            "quantization_level": quant,
+        },
+    }
+    if loaded:
+        entry.pop("modified_at")
+        entry["expires_at"] = datetime.datetime.fromtimestamp(
+            time.time() + 240, tz=datetime.UTC
+        ).isoformat().replace("+00:00", "Z")
+        entry["size_vram"] = size
+    return entry
+
+
+def _ollama_models() -> list[str]:
+    return [str(t) for t in (_PROFILE.get("ollama_models") or _SERVE_DEFAULTS["ollama_models"])]
 
 
 def _active_gpus() -> list[tuple[int, str, str, int, float, int, int]]:
@@ -733,7 +881,7 @@ def _synthesize_ps(tokens: list[str], ctx: dict[str, Any], exec_wrapper_cmd: str
                     "Ssl",
                     _pdate(_VLLM_STARTED),
                     "184:20",
-                    f"python3 -m vllm.entrypoints.openai.api_server --model {_PROFILE['vllm_model_path']} --tensor-parallel-size 4",
+                    "python3 -m vllm.entrypoints.openai.api_server " + " ".join(_vllm_args()),
                 ),
             ]
         )
@@ -2419,7 +2567,8 @@ def _builtin_containers() -> list[dict[str, Any]]:
             "Config": {
                 "Image": "nvcr.io/nvidia/vllm:24.09-py3",
                 "Env": [
-                    "CUDA_VISIBLE_DEVICES=0,1,2,3",
+                    "CUDA_VISIBLE_DEVICES="
+                    + ",".join(str(i) for i in range(int(_PROFILE.get("vllm_tp", 4)))),
                     "HF_HOME=/raid/cache/huggingface",
                     "VLLM_PORT=8000",
                 ],
@@ -2427,10 +2576,7 @@ def _builtin_containers() -> list[dict[str, Any]]:
                     "python3",
                     "-m",
                     "vllm.entrypoints.openai.api_server",
-                    "--model",
-                    _PROFILE["vllm_model_path"],
-                    "--tensor-parallel-size",
-                    "4",
+                    *_vllm_args(),
                 ],
             },
             "HostConfig": {
@@ -3954,28 +4100,7 @@ class VLLMHandler(_QuietBaseHandler):
             self._send_json(200, {"version": "0.6.2"})
             return
         if self.path.startswith("/v1/models"):
-            self._send_json(
-                200,
-                {
-                    "object": "list",
-                    "data": [
-                        {
-                            "id": _PROFILE["vllm_model_primary"],
-                            "object": "model",
-                            "created": 1730538720,
-                            "owned_by": "vllm",
-                            "max_model_len": 131072,
-                        },
-                        {
-                            "id": _PROFILE["vllm_model_secondary"],
-                            "object": "model",
-                            "created": 1731100200,
-                            "owned_by": _PROFILE["admin_user"],
-                            "max_model_len": 32768,
-                        },
-                    ],
-                },
-            )
+            self._send_json(200, {"object": "list", "data": _vllm_model_cards()})
             return
         self._send_json(404, {"detail": "Not Found"})
 
@@ -4125,49 +4250,13 @@ class OllamaHandler(_QuietBaseHandler):
         if p == "/api/version":
             self._send_json(200, {"version": "0.3.14"})
             return
-        if p in ("/api/tags", "/api/ps"):
-            models = [
-                {
-                    "name": "llama3.1:70b",
-                    "model": "llama3.1:70b",
-                    "modified_at": "2026-11-04T09:12:41Z",
-                    "size": 42520413916,
-                    "digest": "711a9e8463af7b74f4c09e2f2b5c8a1d9e0f3a4b5c6d7e8f9a0b1c2d3e4f5a6b",
-                    "details": {
-                        "format": "gguf",
-                        "family": "llama",
-                        "parameter_size": "70.6B",
-                        "quantization_level": "Q4_K_M",
-                    },
-                },
-                {
-                    "name": "qwen2.5:72b",
-                    "model": "qwen2.5:72b",
-                    "modified_at": "2026-11-18T14:22:09Z",
-                    "size": 47420812400,
-                    "digest": "424a6f2c1b0e9d8c7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
-                    "details": {
-                        "format": "gguf",
-                        "family": "qwen2",
-                        "parameter_size": "72.7B",
-                        "quantization_level": "Q4_K_M",
-                    },
-                },
-                {
-                    "name": "deepseek-r1:70b",
-                    "model": "deepseek-r1:70b",
-                    "modified_at": "2026-12-01T21:05:33Z",
-                    "size": 42520413916,
-                    "digest": "9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c",
-                    "details": {
-                        "format": "gguf",
-                        "family": "llama",
-                        "parameter_size": "70.6B",
-                        "quantization_level": "Q4_K_M",
-                    },
-                },
-            ]
+        if p == "/api/tags":
+            models = [_ollama_entry(t, i) for i, t in enumerate(_ollama_models())]
             self._send_json(200, {"models": models})
+            return
+        if p == "/api/ps":
+            tags = _ollama_models()
+            self._send_json(200, {"models": [_ollama_entry(tags[0], 0, loaded=True)] if tags else []})
             return
         self._send_bytes(404, b"404 page not found\n", "text/plain")
 
@@ -4190,7 +4279,7 @@ class OllamaHandler(_QuietBaseHandler):
             )
             self._send_json(200, {"status": "accepted"})
             return
-        model = "llama3.1:70b"
+        model = (_ollama_models() or ["llama3.1:8b"])[0]
         prompt = ""
         try:
             data = json.loads(body_text) if body_text else {}

@@ -53,9 +53,9 @@ services:
     enabled: false
     port: 8000
     container_name: auto
-    primary_model: Qwen/Qwen2.5-72B-Instruct
-    secondary_model: rag-72b-v2
-    model_path: /raid/models/Qwen2.5-72B-Instruct
+    primary_model: auto
+    secondary_model: auto
+    model_path: auto
   docker:
     enabled: false
     port: 2375

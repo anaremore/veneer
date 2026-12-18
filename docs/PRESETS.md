@@ -121,14 +121,40 @@ Total vCPUs are computed as `sockets * cores_per_socket * threads_per_core` (mus
 
 #### `services.vllm` (`VllmServiceSpec`)
 
+All three GPU presets (`dgx-h100-8x`, `gpu-infer-a100-4x`, `workstation-rtx4090`) default these fields to `"auto"` so no two deployments advertise the same static model or path.
+
 | Field | Type | Default | Notes |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `boolean` | `false` | Enable vLLM OpenAI-compatible beacon. Warns if enabled on a CPU-only persona. |
 | `port` | `integer` | `8000` | TCP port (`1–65535`). |
-| `container_name` | `string` | `"auto"` | Auto-derives `vllm-<model-slug>` from `primary_model`. |
-| `primary_model` | `string` | `"meta-llama/Llama-3.1-70B-Instruct"` | Primary model served on `/v1/models`. |
-| `secondary_model` | `string` | `"internal-70b-finetune"` | Secondary internal/finetuned model decoy. |
-| `model_path` | `string` | `"/raid/models/Llama-3.1-70B-Instruct"` | Model directory path mirrored in honeyfs. |
+| `container_name` | `string` | `"auto"` | `"auto"` picks from 10 realistic container layouts (e.g., `vllm-<slug>`, `<slug>-vllm`, `inference-<slug>`, `vllm-<slug>-tp<N>`). Explicit names must match `^[A-Za-z0-9][\w.-]{0,127}$`. |
+| `primary_model` | `string` | `"auto"` | `"auto"` selects a public Hugging Face model from Veneer's 21-model catalog that fits the persona's total VRAM. Explicit Hugging Face IDs are preserved verbatim. |
+| `secondary_model` | `string` | `"auto"` | `"auto"` resolves to `""` (no secondary model advertised). Set to `"auto-internal"` to synthesize a seed-derived internal finetune slug (e.g., `<team>-<slug>-<task>-<ver>`), or pass an explicit model name verbatim. |
+| `model_path` | `string` | `"auto"` | `"auto"` derives a plausible path under `/raid/...` (when `raid_tb > 0`) or `/opt/models`, `/data/models`, `/srv/models`, `/home/<admin>/models`, `/models`. Explicit values must be absolute paths starting with `/`. |
+
+When compiled into `runtime/profile.json`, Veneer also derives matching `served_models`, `tensor_parallel_size`, `max_model_len`, `gpu_memory_utilization`, `model_created`, and (for Ollama) 2–4 VRAM-appropriate `services.ollama.models` tags.
+
+### Explicit Overrides vs. `auto` Procedural Fields
+
+Every procedural field in `identity` and `services.vllm` follows the same rule:
+
+- **`"auto"`** — Deterministically synthesized from the deployment's 128-bit `seed` via SHA-256 domain-separated RNG streams (`src/veneer/entropy.py`). Changing only the `seed` rotates every `"auto"` field.
+- **Explicit value** — Kept **verbatim** across `profile.json`, `cowrie.cfg`, `honeyfs/`, `cmdoutput.json`, and HTTP beacons, while all remaining `"auto"` fields continue to vary procedurally.
+
+For example, you can pin a specific corporate-style model and hostname while leaving subnet, admin user, canaries, and decoys procedural:
+
+```yaml
+identity:
+  hostname: infer-prod-04      # explicit -> kept verbatim
+  admin_user: auto             # procedural -> derived from seed
+services:
+  vllm:
+    enabled: true
+    primary_model: Qwen/Qwen2.5-72B-Instruct   # explicit -> kept verbatim
+    secondary_model: auto-internal             # procedural -> e.g. rag-qwen25-72b-sft-v2
+    model_path: auto                           # procedural -> e.g. /raid/models/Qwen2.5-72B-Instruct
+    container_name: auto                       # procedural -> e.g. vllm-qwen25-72b-tp4
+```
 
 #### Other Beacon Endpoints (`BeaconEndpointSpec`) & ELF Emulation
 
@@ -147,8 +173,30 @@ Each of `docker`, `ray`, `jupyter`, `dcgm`, `ollama`, and `mcp` takes `{ enabled
 ### Built-In Validation Rules
 
 `PersonaSpec.validate()` enforces:
-- **Hard errors (`ValueError`)**: Unsupported `os_profile`, invalid hostname/username/subnet syntax, `ram_gb < 1`, `total_vcpus < 1`, `gpu.enabled: true` with `gpu.count < 1`, `services.dcgm.enabled: true` on a non-GPU persona, out-of-range ports, or port collisions between SSH and any enabled beacon.
+- **Hard errors (`ValueError`)**: Unsupported `os_profile`, invalid hostname/username/subnet syntax, non-absolute `services.vllm.model_path` (when not `"auto"`), invalid `services.vllm.container_name` syntax, `ram_gb < 1`, `total_vcpus < 1`, `gpu.enabled: true` with `gpu.count < 1`, `services.dcgm.enabled: true` on a non-GPU persona, out-of-range ports, or port collisions between SSH and any enabled beacon.
 - **Stealth warnings**: `services.vllm` enabled on a CPU-only host, 5 or more beacon ports enabled simultaneously, or `services.ssh.auth_min_failures < 1`.
+
+---
+
+## Private Operator Decoy Overlays (`--decoys`)
+
+By default, `veneer build` purges every static decoy from the base template and generates a fresh, seed-varied decoy tree (histories, `.env`, `~/.aws`, `~/.ssh`, scripts, notes, datasets, model configs, and logs).
+
+If you want to add bespoke, organization-specific lures without modifying tracked repository files, pass a private directory with `--decoys`:
+
+```bash
+veneer build -c persona.yaml -o runtime --decoys /path/to/private-decoys
+```
+
+### How Overlays Work
+
+- **Precedence**: Overlay files are copied onto `runtime/honeyfs/` *last*—after procedural decoy generation and *before* `runtime/fs.pickle` is compiled—so your files always override generated files at the same path.
+- **Token rendering in paths and text**: Known `{{TOKEN}}` placeholders are expanded in both UTF-8 text contents and relative path segments (for example, `home/{{ADMIN_USER}}/runbook.md` lands in the persona's resolved admin home directory). Available tokens include:
+  - Identity: `{{HOSTNAME}}`, `{{DOMAIN}}`, `{{FQDN}}`, `{{ADMIN_USER}}`, `{{SUBNET_PREFIX}}`, `{{INTERNAL_IP}}`, `{{BASTION_IP}}`, `{{BASTION_IP2}}`
+  - Canaries: `{{CANARY_AWS_ACCESS_KEY}}`, `{{CANARY_AWS_SECRET_KEY}}`, `{{CANARY_HF_TOKEN}}`, `{{CANARY_WANDB_KEY}}`, `{{CANARY_VLLM_KEY}}`
+  - vLLM: `{{PRIMARY_MODEL}}`, `{{SECONDARY_MODEL}}`, `{{MODEL_PATH}}`, `{{VLLM_CONTAINER}}`, `{{VLLM_PORT}}`
+- **Binary safety**: Files containing NUL bytes are copied verbatim without token substitution; symlinks in the overlay directory are skipped.
+- **OpSec**: Keep your private `--decoys` directory outside the Veneer git repository so custom lures are never committed publicly.
 
 ---
 

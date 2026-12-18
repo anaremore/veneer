@@ -32,31 +32,7 @@ Threat actors, botnet operators, and internet scanners like Shodan and Censys ha
 
 ![Veneer Architecture](docs/assets/veneer-architecture.png)
 
-```mermaid
-flowchart LR
-    subgraph Authoring["1. Author & Seed"]
-        P["presets/*.yaml"] -->|"veneer init"| Y["persona.yaml + 128-bit seed"]
-    end
-
-    subgraph Compiler["2. Procedural Compiler"]
-        Y -->|"veneer build"| E["Entropy Engine (SHA-256 Streams)"]
-        E --> R["runtime/ Bundle"]
-        R --> V["veneer verify (Pre-Flight Checks)"]
-    end
-
-    subgraph Runtime["3. Multi-Protocol Runtime (Read-Only Bundle)"]
-        R --> SSH["SSH / SFTP Shell (:2222 -> :22)"]
-        R --> BCN["AI & Infra Beacons (vLLM, Docker, Ray, Jupyter, Ollama, DCGM, MCP)"]
-        R --> ELF["ELF Emulation Daemon (Optional)"]
-    end
-
-    subgraph Telemetry["4. Capture & Audit"]
-        SSH --> LOG["data/log/cowrie.json + downloads/"]
-        BCN --> BLOG["data/log/beacon.jsonl"]
-        LOG --> AUD["veneer audit + fleet_digest.py"]
-        BLOG --> AUD
-    end
-```
+*`veneer init` pairs a hardware/OS preset with a fresh 128-bit seed, and `veneer build` compiles it into a read-only `runtime/` bundle (verified by `veneer verify`) with cross-surface parity across SSH/SFTP, capture-only AI/infra beacons, and optional ELF emulation. Live JSONL telemetry and captured payloads write to `data/` for `veneer audit` and `fleet_digest.py`.*
 
 ### Key Capabilities
 
@@ -178,7 +154,7 @@ Compiled Veneer runtime -> /opt/veneer/runtime
   Beacons:   [2375, 8000, 9400]
 ```
 
-Flags: `-c/--config PATH` (default `persona.yaml`), `-o/--output DIR` (default `runtime`), `--data DIR`.
+Flags: `-c/--config PATH` (default `persona.yaml`), `-o/--output DIR` (default `runtime`), `--data DIR`, `--decoys DIR`.
 
 ### `veneer verify`
 

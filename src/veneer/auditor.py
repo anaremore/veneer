@@ -34,8 +34,8 @@ def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> Audi
         if not path.is_file():
             continue
         with path.open("r", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                line = line.strip()
+            for raw_line in fh:
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:

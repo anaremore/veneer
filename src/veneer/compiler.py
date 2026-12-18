@@ -6,11 +6,14 @@ import json
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
+from veneer.decoys import generate_decoys, peer_hostnames, purge_static_decoys, write_tree
 from veneer.entropy import resolve_profile
 from veneer.hostkeys import HOST_KEY_TYPES, ensure_host_keys, host_key_paths
+from veneer.procs import render_cmdoutput
 from veneer.schema import PersonaSpec
 from veneer.vfs import (
     build_fs_pickle,
@@ -187,7 +190,7 @@ def _render_df(hw: dict[str, Any]) -> str:
         raid_used = max(1, int(raid_tb * 0.42))
         raid_avail = raid_tb - raid_used
         raid_pct = int((raid_used / raid_tb) * 100)
-        lines.append(f"/dev/md0        {raid_tb}T  {raid_used}T  {raid_avail}T  {raid_pct}% /raid")
+        lines.append(f"/dev/md127      {raid_tb}T  {raid_used}T  {raid_avail}T  {raid_pct}% /raid")
     return "\n".join(lines) + "\n"
 
 
@@ -305,15 +308,95 @@ def _strip_nvidia_module_refs(line: str) -> str:
     return " ".join(fields)
 
 
+def template_tokens(profile: dict[str, Any]) -> dict[str, str]:
+    """``{{TOKEN}}`` values available to base templates and operator decoy overlays."""
+    ident = profile["identity"]
+    can = profile["canaries"]
+    vllm = profile["services"]["vllm"]
+    return {
+        "HOSTNAME": ident["hostname"],
+        "DOMAIN": ident["domain"],
+        "FQDN": ident["fqdn"],
+        "ADMIN_USER": ident["admin_user"],
+        "SUBNET_PREFIX": ident["subnet_prefix"],
+        "INTERNAL_IP": ident["internal_ip"],
+        "BASTION_IP": ident["bastion_ip"],
+        "BASTION_IP2": ident["bastion_ip2"],
+        "CANARY_AWS_ACCESS_KEY": can["aws_access_key"],
+        "CANARY_AWS_SECRET_KEY": can["aws_secret_key"],
+        "CANARY_HF_TOKEN": can["hf_token"],
+        "CANARY_WANDB_KEY": can["wandb_key"],
+        "CANARY_VLLM_KEY": can["vllm_api_key"],
+        "PRIMARY_MODEL": vllm["primary_model"],
+        "SECONDARY_MODEL": vllm["secondary_model"],
+        "MODEL_PATH": vllm["model_path"],
+        "VLLM_CONTAINER": vllm["container_name"],
+        "VLLM_PORT": str(vllm["port"]),
+    }
+
+
+def _render_tokens(data: bytes, tokens: dict[str, str]) -> bytes:
+    for key, value in tokens.items():
+        marker = b"{{" + key.encode() + b"}}"
+        if marker in data:
+            data = data.replace(marker, value.encode())
+    return data
+
+
+def overlay_decoys(src: Path, honeyfs: Path, profile: dict[str, Any]) -> int:
+    """Copy an operator's private decoy tree over runtime/honeyfs.
+
+    Files are copied verbatim, except that known ``{{TOKEN}}`` placeholders (see
+    :func:`template_tokens`) are rendered in text contents and path segments, so
+    ``home/{{ADMIN_USER}}/notes.txt`` lands in the persona's admin home. Overlay
+    files win over anything Veneer generated. Returns the number of files copied.
+    """
+    src = Path(src)
+    if not src.is_dir():
+        raise ValueError(f"--decoys directory not found: {src}")
+    honeyfs_root = honeyfs.resolve()
+    tokens = template_tokens(profile)
+    count = 0
+    for item in sorted(src.rglob("*")):
+        if item.is_symlink():
+            continue
+        rel = item.relative_to(src).as_posix()
+        rel = _render_tokens(rel.encode(), tokens).decode().lstrip("/")
+        dest = (honeyfs_root / rel).resolve()
+        if not dest.is_relative_to(honeyfs_root):
+            raise ValueError(f"--decoys overlay path escapes honeyfs root: {rel!r}")
+        if item.is_dir():
+            if dest.exists() and not dest.is_dir():
+                dest.unlink()
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        if dest.is_dir():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        raw = item.read_bytes()
+        dest.write_bytes(raw if b"\x00" in raw else _render_tokens(raw, tokens))
+        count += 1
+    return count
+
+
 def compile_persona(
     spec: PersonaSpec,
     repo_root: Path,
     runtime_dir: Path,
     data_dir: Path | None = None,
+    decoys_dir: Path | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
-    """Compile PersonaSpec into runtime_dir and return the resolved profile."""
+    """Compile PersonaSpec into runtime_dir and return the resolved profile.
+
+    ``decoys_dir`` optionally overlays an operator's private decoy tree onto the
+    generated honeyfs before ``fs.pickle`` is built.
+    """
     spec.validate()
+    if decoys_dir is not None and not Path(decoys_dir).is_dir():
+        raise ValueError(f"--decoys directory not found: {decoys_dir}")
     profile = resolve_profile(spec)
+    now = time.time() if now is None else float(now)
 
     runtime_dir = runtime_dir.resolve()
     data_dir = (data_dir or (runtime_dir.parent / "data")).resolve()
@@ -338,7 +421,8 @@ def compile_persona(
         encoding="utf-8",
     )
 
-    # 2. Build runtime/honeyfs from base honeyfs template
+    # 2. Build runtime/honeyfs: base skeleton minus every static repo-wide decoy,
+    # then seed-varied procedural decoys on top.
     base_honeyfs = repo_root / "honeyfs"
     out_honeyfs = runtime_dir / "honeyfs"
     if out_honeyfs.exists():
@@ -347,30 +431,27 @@ def compile_persona(
         shutil.copytree(base_honeyfs, out_honeyfs)
     else:
         out_honeyfs.mkdir(parents=True, exist_ok=True)
+    purge_static_decoys(out_honeyfs)
 
     ident = profile["identity"]
     hw = profile["hardware"]
-    can = profile["canaries"]
     admin = ident["admin_user"]
 
     # Rename default admin home dir
     old_home = out_honeyfs / "home" / "mladmin"
-    new_home = out_honeyfs / "home" / admin
+    new_home = out_honeyfs / ("root" if admin == "root" else f"home/{admin}")
     if old_home.is_dir() and admin != "mladmin":
-        if new_home.exists():
-            shutil.rmtree(new_home)
-        old_home.rename(new_home)
+        if admin == "root":
+            shutil.rmtree(old_home)
+        else:
+            if new_home.exists():
+                shutil.rmtree(new_home)
+            old_home.rename(new_home)
 
-    # Substitute placeholders & default identifiers across all text files in honeyfs
+    # Substitute placeholders & legacy identifiers across the remaining base files
     replacements: list[tuple[bytes, bytes]] = [
-        (b"{{HOSTNAME}}", ident["hostname"].encode()),
-        (b"{{DOMAIN}}", ident["domain"].encode()),
-        (b"{{SUBNET_PREFIX}}", ident["subnet_prefix"].encode()),
-        (b"{{CANARY_AWS_ACCESS_KEY}}", can["aws_access_key"].encode()),
-        (b"{{CANARY_AWS_SECRET_KEY}}", can["aws_secret_key"].encode()),
-        (b"{{CANARY_HF_TOKEN}}", can["hf_token"].encode()),
-        (b"{{CANARY_WANDB_KEY}}", can["wandb_key"].encode()),
-        (b"{{CANARY_VLLM_KEY}}", can["vllm_api_key"].encode()),
+        (b"{{" + k.encode() + b"}}", v.encode()) for k, v in template_tokens(profile).items()
+    ] + [
         (b"dgx-h100-01", ident["hostname"].encode()),
         (b"10.24.1.101", ident["internal_ip"].encode()),
         (b"10.24.0.50", ident["bastion_ip"].encode()),
@@ -394,6 +475,19 @@ def compile_persona(
         if updated != raw:
             path.write_bytes(updated)
 
+    # Procedural decoys (accounts, histories, secrets, models, logs, /proc, ...)
+    skel_dir = out_honeyfs / "etc" / "skel"
+    skel = {
+        p.name: p.read_bytes() for p in sorted(skel_dir.glob(".*")) if p.is_file()
+    } if skel_dir.is_dir() else {}
+    if admin != "root":
+        new_home.mkdir(parents=True, exist_ok=True)
+        for name, data in skel.items():
+            if not (new_home / name).exists():
+                (new_home / name).write_bytes(data)
+    cmdoutput = render_cmdoutput(profile, now)
+    write_tree(out_honeyfs, generate_decoys(profile, cmdoutput["command"]["ps"], now, skel))
+
     # Write synthesized OS & hardware files into runtime/honeyfs
     (out_honeyfs / "etc").mkdir(parents=True, exist_ok=True)
     (out_honeyfs / "proc").mkdir(parents=True, exist_ok=True)
@@ -402,11 +496,20 @@ def compile_persona(
         _render_os_release(profile["os"]), encoding="utf-8"
     )
     (out_honeyfs / "etc" / "machine-id").write_text(ident["machine_id"] + "\n", encoding="utf-8")
+    peers = ""
+    if hw["gpu"]["enabled"]:
+        head, _, last = ident["internal_ip"].rpartition(".")
+        base = int(last) if last.isdigit() else 10
+        peers = "".join(
+            f"{head}.{(base + i - 1) % 250 + 2}\t{name}.{ident['domain']} {name}\n"
+            for i, name in enumerate(peer_hostnames(ident["hostname"]), start=1)
+        )
     (out_honeyfs / "etc" / "hosts").write_text(
         f"127.0.0.1\tlocalhost\n"
         f"127.0.1.1\t{ident['fqdn']} {ident['hostname']}\n"
         f"{ident['internal_ip']}\t{ident['hostname']}\n"
         f"{ident['bastion_ip']}\tbastion-01.{ident['domain']} bastion-01\n"
+        f"{peers}"
         f"::1\t\tlocalhost ip6-localhost ip6-loopback\n",
         encoding="utf-8",
     )
@@ -447,16 +550,6 @@ def compile_persona(
                 if not line.startswith("nvidia")
             ]
             modules_file.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-        # Strip NCCL/HF lines from .env on non-GPU hosts
-        env_file = out_honeyfs / "home" / admin / ".env"
-        if env_file.is_file():
-            env_file.write_text(
-                f"# Internal Service Environment ({ident['hostname']})\n"
-                f"APP_ENV=production\n"
-                f"AWS_ACCESS_KEY_ID={can['aws_access_key']}\n"
-                f"INTERNAL_API_TOKEN={can['vllm_api_key']}\n",
-                encoding="utf-8",
-            )
 
     # 3. Build runtime/txtcmds
     base_txtcmds = repo_root / "txtcmds"
@@ -481,13 +574,17 @@ def compile_persona(
     (out_txtcmds / "usr" / "bin" / "ss").write_text(_render_ss(profile), encoding="utf-8")
     (out_txtcmds / "bin" / "df").write_text(_render_df(hw), encoding="utf-8")
 
-    # 4. Copy cmdoutput.json and write cowrie.cfg + docker-compose.override.yml
-    base_cmdoutput = repo_root / "etc" / "cmdoutput.json"
-    if base_cmdoutput.is_file():
-        shutil.copy2(base_cmdoutput, runtime_dir / "cmdoutput.json")
+    # 4. Procedural cmdoutput.json (ps table); cowrie.cfg + docker-compose.override.yml
+    (runtime_dir / "cmdoutput.json").write_text(
+        json.dumps(cmdoutput, indent=2) + "\n", encoding="utf-8"
+    )
     base_userdb = repo_root / "etc" / "userdb.txt"
     if base_userdb.is_file():
         shutil.copy2(base_userdb, runtime_dir / "userdb.txt")
+
+    # 4b. Operator's private decoy overlay wins over everything generated above
+    if decoys_dir is not None:
+        overlay_decoys(Path(decoys_dir), out_honeyfs, profile)
 
     # 5. GPU manifest (colon-safe source of truth for GPU topology on any host OS)
     write_gpu_manifest(profile, runtime_dir)

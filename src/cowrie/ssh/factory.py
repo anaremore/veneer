@@ -29,6 +29,26 @@ if TYPE_CHECKING:
     from twisted.cred import portal as tp
 
 
+# [ssh] ciphers/macs/compression exactly as shipped in upstream Cowrie's
+# cowrie.cfg.dist and stock factory -- a well-known HASSH-server fingerprint.
+_STOCK_COWRIE_LISTS: dict[str, tuple[tuple[bytes, ...], ...]] = {
+    "ciphers": (
+        (
+            b"aes128-ctr", b"aes192-ctr", b"aes256-ctr", b"aes256-cbc",
+            b"aes192-cbc", b"aes128-cbc", b"3des-cbc", b"cast128-cbc",
+        ),
+        (
+            b"aes128-ctr", b"aes192-ctr", b"aes256-ctr", b"aes256-cbc",
+            b"aes192-cbc", b"aes128-cbc", b"3des-cbc", b"blowfish-cbc", b"cast128-cbc",
+        ),
+    ),
+    "macs": (
+        (b"hmac-sha2-512", b"hmac-sha2-384", b"hmac-sha2-256", b"hmac-sha1", b"hmac-md5"),
+    ),
+    "compression": ((b"zlib@openssh.com", b"zlib", b"none"),),
+}
+
+
 class CowrieSSHFactory(factory.SSHFactory):
     """
     This factory creates HoneyPotSSHTransport instances
@@ -121,71 +141,58 @@ class CowrieSSHFactory(factory.SSHFactory):
             t = shellTransport.HoneyPotSSHTransport()
 
         t.ourVersionString = self.ourVersionString
-        pub_keys: list[bytes] = []
-        for k in self.privateKeys.keys():
-            if k == b"ssh-rsa":
-                pub_keys.extend([b"rsa-sha2-512", b"rsa-sha2-256"])
-            else:
-                pub_keys.append(k)
-        t.supportedPublicKeys = pub_keys
+        # Host-key algorithms for the keys actually loaded, in sshd order.
+        t.supportedPublicKeys = shellTransport.openssh_host_key_algorithms(
+            list(self.privateKeys.keys())
+        )
 
-        # Align advertised KEX algorithms with OpenSSH 8.9p1 (no OpenSSH 9.9 ML-KEM, no legacy SHA-1)
-        ske = [
-            k
-            for k in t.supportedKeyExchanges
-            if k
-            not in (
-                b"mlkem768x25519-sha256",
-                b"diffie-hellman-group-exchange-sha1",
-                b"diffie-hellman-group14-sha1",
-            )
-        ]
+        # KEX: OpenSSH 8.9p1-9.6p1 order, restricted to what Twisted implements.
+        ske = list(shellTransport.OPENSSH_KEX)
         if not self.primes and b"diffie-hellman-group-exchange-sha256" in ske:
             ske.remove(b"diffie-hellman-group-exchange-sha256")
             self._log.info("No moduli, no diffie-hellman-group-exchange-sha256")
         t.supportedKeyExchanges = ske
 
-        try:
-            t.supportedCiphers = [
-                i.encode("utf-8") for i in CowrieConfig.get("ssh", "ciphers").split(",")
-            ]
-        except (NoOptionError, NoSectionError):
-            # Reorder supported ciphers to resemble current openssh more
-            t.supportedCiphers = [
-                b"aes128-ctr",
-                b"aes192-ctr",
-                b"aes256-ctr",
-                b"aes256-cbc",
-                b"aes192-cbc",
-                b"aes128-cbc",
-                b"3des-cbc",
-                b"blowfish-cbc",
-                b"cast128-cbc",
-            ]
-
-        try:
-            t.supportedMACs = [
-                i.encode("utf-8") for i in CowrieConfig.get("ssh", "macs").split(",")
-            ]
-        except (NoOptionError, NoSectionError):
-            # SHA1 and MD5 are considered insecure now. Use better algos
-            # like SHA-256 and SHA-384
-            t.supportedMACs = [
-                b"hmac-sha2-512",
-                b"hmac-sha2-384",
-                b"hmac-sha2-256",
-                b"hmac-sha1",
-                b"hmac-md5",
-            ]
-
-        try:
-            t.supportedCompressions = [
-                i.encode("utf-8")
-                for i in CowrieConfig.get("ssh", "compression").split(",")
-            ]
-        except (NoOptionError, NoSectionError):
-            t.supportedCompressions = [b"zlib@openssh.com", b"zlib", b"none"]
+        t.supportedCiphers = self._name_list(
+            "ciphers", shellTransport.IMPLEMENTED_CIPHERS, shellTransport.OPENSSH_CIPHERS
+        )
+        t.supportedMACs = self._name_list(
+            "macs", shellTransport.IMPLEMENTED_MACS, shellTransport.OPENSSH_MACS
+        )
+        t.supportedCompressions = self._name_list(
+            "compression",
+            shellTransport.IMPLEMENTED_COMPRESSIONS,
+            shellTransport.OPENSSH_COMPRESSIONS,
+        )
 
         t.factory = self
 
         return t
+
+    def _name_list(
+        self, option: str, implemented: frozenset[bytes], default: list[bytes]
+    ) -> list[bytes]:
+        """
+        An operator override from [ssh] <option>, minus names Twisted cannot
+        negotiate (advertising those breaks clients and fingerprints us), or
+        the OpenSSH-aligned default.
+        """
+        try:
+            raw = CowrieConfig.get("ssh", option)
+        except (NoOptionError, NoSectionError):
+            return list(default)
+        names = [i.strip().encode("utf-8") for i in raw.split(",") if i.strip()]
+        if tuple(names) in _STOCK_COWRIE_LISTS.get(option, ()):
+            # Upstream cowrie.cfg.dist values are the stock-Cowrie HASSH-server
+            # signature (and include names Twisted cannot negotiate): treat
+            # them as "not configured".
+            return list(default)
+        kept = shellTransport.filter_implemented(names, implemented, default)
+        dropped = [n for n in names if n not in implemented]
+        if dropped:
+            self._log.info(
+                "Ignoring unsupported [ssh] {option}: {dropped}",
+                option=option,
+                dropped=b",".join(dropped).decode("ascii", "replace"),
+            )
+        return kept

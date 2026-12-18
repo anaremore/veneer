@@ -9,11 +9,11 @@ Veneer supports two first-class deployment modes: **Docker Compose** (ideal for 
 | Dimension | Docker Compose (`docker/docker-compose.yml`) | Bare-Metal `systemd` (`deploy/install-systemd.sh`) |
 | :--- | :--- | :--- |
 | **Best For** | Local development, rapid evaluation, isolated lab VLANs | Production internet-facing VPS sensors |
-| **Network Fingerprint** | Traffic traverses `docker0` bridge / NAT | Native host TCP stack with `iptables` `:22 -> :2222` redirect |
-| **Services Included** | `ssh`, `beacon`, `elf-emu` (3 isolated containers) | `veneer-ssh.service`, `veneer-beacon.service` |
-| **Sandboxing** | `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs` `/tmp`, non-root `veneer` user | `User=veneer`, `ProtectSystem=strict`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ReadWritePaths=/opt/veneer/data` |
-| **Port Publishing** | Auto-generated `runtime/docker-compose.override.yml` exposes only enabled ports | Binds `0.0.0.0` directly for enabled ports; optional `VENEER_REDIRECT_PORT_22=1` |
-| **Install Footprint** | Docker Engine + Compose v2 | Python 3.11+, `venv`, `systemd`, `iptables` |
+| **Network Fingerprint** | Traffic traverses `docker0` bridge / NAT | Native host TCP stack with `veneer-redirect.service` (`nftables`/`iptables`) `:22 -> :2222` redirect |
+| **Services Included** | `data-init` (one-shot), `ssh`, `beacon`, `elf-emu` | `veneer-ssh.service`, `veneer-beacon.service`, `veneer-elf-emu.service`, optional `veneer-redirect.service` |
+| **Sandboxing** | `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs` `/tmp`, non-root `VENEER_UID`/`VENEER_GID` (`10001`) | `User=veneer`, `ProtectSystem=strict`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ReadWritePaths=/opt/veneer/data` |
+| **Port Publishing** | Auto-generated `runtime/docker-compose.override.yml` exposes only enabled ports | Binds `0.0.0.0` directly for enabled ports; optional `VENEER_REDIRECT_PORT_22=1` (with lockout pre-check) |
+| **Install Footprint** | Docker Engine + Compose v2 | Python 3.11+, `venv`, `systemd`, `nftables` or `iptables` |
 
 ---
 
@@ -45,13 +45,13 @@ docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.y
 docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.yml logs -f ssh beacon
 ```
 
-### Container Hardening Details
+### Container Hardening, `VENEER_UID`, & `data/.hostkeys`
 
-Every service in `docker/docker-compose.yml` enforces:
-- Non-root UID/GID (`veneer:veneer` created in `docker/Dockerfile`).
-- Read-only root filesystem (`read_only: true`) with `noexec,nosuid` `tmpfs` mounts for `/tmp`.
-- Compiled `../runtime` mounted read-only (`:ro`); only `../data` is mounted writable (`:rw`).
-- `cap_drop: [ALL]` and `security_opt: [no-new-privileges:true]`.
+Every runtime service in `docker/docker-compose.yml` (`ssh`, `beacon`, `elf-emu`) enforces:
+- **Configurable non-root UID/GID (`VENEER_UID` / `VENEER_GID`, default `10001`)**: Passed as build args to `docker/Dockerfile` and runtime `user:` in Compose. Override them in your shell or `docker/.env` (never commit `.env`) if you want container-written `data/` files to match a specific host UID/GID.
+- **One-shot `data-init` & `data/.hostkeys`**: Because `veneer build` writes `runtime/ssh_host_*` with `0600` host-user ownership and `runtime/` is mounted read-only (`:ro`), a short-lived `data-init` container (`network_mode: none`, minimal caps `CHOWN`, `DAC_OVERRIDE`, `FOWNER`) prepares `data/{log,downloads,tty,.hostkeys}` owned by `${VENEER_UID}:${VENEER_GID}` and copies `runtime/ssh_host_*` into `data/.hostkeys/` (`0700` dir, `0600` keys). The unprivileged `ssh` container reads host keys from `VENEER_SSH_KEY_DIR=/opt/veneer/data/.hostkeys` while keeping `runtime/` strictly read-only.
+- **Read-only root & minimal privileges**: `read_only: true`, `noexec,nosuid,nodev` `tmpfs` mounts for `/tmp`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, memory/PID limits, and `network_mode: none` on `elf-emu` (communicating with `ssh` only over a shared `tmpfs` Unix socket).
+- **Host path overrides**: Set `VENEER_HOST_RUNTIME` (default `../runtime`) and `VENEER_HOST_DATA` (default `../data`) if your compiled bundle or telemetry lives elsewhere.
 
 ---
 
@@ -59,7 +59,7 @@ Every service in `docker/docker-compose.yml` enforces:
 
 ### 1. Prepare the Host & Move Admin SSH
 
-Before redirecting port `22`, move your real administrative `sshd` to an alternate port (e.g. `22022`), enforce SSH key-only authentication, and verify access in a second terminal. See [Port-22 Redirection Without Self-Lockout](ANTI_FINGERPRINTING.md#5-port-22-redirection-without-self-lockout).
+Before redirecting port `22`, move your real administrative `sshd` to an alternate port (e.g. `22022`), enforce SSH key-only authentication, and verify access in a second terminal. See [Port-22 Redirection Without Self-Lockout](ANTI_FINGERPRINTING.md#6-port-22-redirection-without-self-lockout).
 
 ### 2. Generate `persona.yaml`
 
@@ -82,20 +82,42 @@ Optional environment variables:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VENEER_DIR` | `/opt/veneer` | Target installation directory. |
-| `VENEER_REDIRECT_PORT_22` | `0` | Set to `1` to add `iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222`. |
+| `VENEER_PYTHON` | `python3` | Python `>= 3.11` interpreter used to create `/opt/veneer/.venv`. |
+| `VENEER_REDIRECT_PORT_22` | `0` | Set to `1` to install and enable `veneer-redirect.service` (TCP `:22 ->` honeypot SSH port) after running the lockout pre-check. |
+| `VENEER_REDIRECT_FORCE` | `0` | Set to `1` to bypass the lockout pre-check (dangerous—only if you have out-of-band console access). |
+| `VENEER_FW_BACKEND` | auto (`nft` preferred) | Force `nft` or `iptables` for `veneer-redirect.service`. |
 
 The installer automatically:
-1. Creates a system user `veneer` with `/usr/sbin/nologin`.
-2. Copies Veneer source, presets, honeyfs templates, and your `persona.yaml` into `/opt/veneer`.
-3. Creates `/opt/veneer/.venv`, installs the package, compiles `/opt/veneer/runtime`, and runs `veneer verify`.
-4. Locks permissions on `/opt/veneer/runtime/canaries.json` and `/opt/veneer/persona.yaml` (`chmod 600`).
-5. Installs and starts `veneer-ssh.service` and `veneer-beacon.service`.
+1. Runs the lockout pre-check (`deploy/veneer-redirect.sh check`) *before* modifying anything when `VENEER_REDIRECT_PORT_22=1`.
+2. Creates a system user `veneer` with `/usr/sbin/nologin`.
+3. Copies Veneer source, presets, honeyfs templates, and your `persona.yaml` into `/opt/veneer` (backing up `persona.yaml` and carrying forward `runtime/ssh_host_*` keys on upgrades).
+4. Creates `/opt/veneer/.venv`, installs the package + optional `unicorn` ELF emulator, compiles `/opt/veneer/runtime`, and runs `veneer verify` (automatically rolling back to `runtime.prev` if build or verify fails).
+5. Locks permissions on `/opt/veneer/runtime/canaries.json` and `/opt/veneer/persona.yaml` (`chmod 600`, `root:root`).
+6. Installs and starts `veneer-elf-emu.service` (isolated, `PrivateNetwork=true`), `veneer-ssh.service`, `veneer-beacon.service`, and—when requested—`veneer-redirect.service`.
 
-### 4. Verify Running Units
+### Lockout-Safe Port-22 Redirect (`veneer-redirect.service`)
+
+When `VENEER_REDIRECT_PORT_22=1` is passed to `deploy/install-systemd.sh`, Veneer installs a persistent oneshot unit (`veneer-redirect.service`, ordered `Before=veneer-ssh.service`) backed by `deploy/veneer-redirect.sh`:
+
+- **Lockout pre-check**: Inspects listening `sshd` sockets (and `ssh.socket` / `sshd.socket`) and **aborts** if real `sshd` listens *only* on port `22`.
+- **Clean firewall management**: Uses an isolated `nftables` table (`inet veneer_redirect`) by default, with automatic `iptables`/`ip6tables` fallback—never clobbering your existing firewall rules and persisting cleanly across reboots without manual `iptables-persistent` saves.
+- **Easy management & removal**:
+  ```bash
+  sudo /opt/veneer/deploy/veneer-redirect.sh status
+  sudo systemctl stop veneer-redirect.service     # removes the :22 redirect immediately
+  ```
+
+### 4. Verify Running Units & Uninstall
 
 ```bash
-systemctl status veneer-ssh.service veneer-beacon.service
+systemctl status veneer-ssh.service veneer-beacon.service veneer-elf-emu.service
 journalctl -u veneer-ssh.service -u veneer-beacon.service -n 50 --no-pager
+```
+
+To remove units and code while preserving `data/`, `persona.yaml`, and `backups/`:
+```bash
+sudo ./deploy/install-systemd.sh --uninstall
+# Add --purge to also delete data/ and the veneer system user
 ```
 
 ---
@@ -106,7 +128,7 @@ journalctl -u veneer-ssh.service -u veneer-beacon.service -n 50 --no-pager
 - **Egress filtering**: Block unnecessary outbound traffic from the `veneer` user or sensor host (only allow outbound DNS/HTTPS if you explicitly need package updates, and never allow egress to RFC1918 or cloud metadata `169.254.169.254`).
 - **Admin SSH isolation**: Restrict your real admin SSH port (`22022`) via firewall (`ufw`/`nftables`) to your management IP or WireGuard tunnel, and disable `PasswordAuthentication`.
 - **Protect canary manifests**: Keep `runtime/canaries.json` and `persona.yaml` at `chmod 600` and never ship them to public storage.
-- **Persist `iptables` rules**: On Debian/Ubuntu, install `iptables-persistent` (`netfilter-persistent save`) so the `:22 -> :2222` redirect survives reboots.
+- **Persist `:22` redirect via `veneer-redirect.service`**: Using `VENEER_REDIRECT_PORT_22=1` with `deploy/install-systemd.sh` registers `veneer-redirect.service` so the `nftables`/`iptables` redirect is automatically reapplied on reboot and torn down cleanly on stop/uninstall.
 
 ---
 

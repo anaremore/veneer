@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 import secrets
 import string
 import time
@@ -31,7 +32,7 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
             ("5.15.0-119-generic", "#129-Ubuntu SMP Fri Aug 2 19:25:20 UTC 2024"),
             ("5.15.0-122-generic", "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024"),
             ("5.15.0-125-generic", "#135-Ubuntu SMP Fri Sep 27 13:53:58 UTC 2024"),
-            ("6.8.0-45-generic", "#45~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Sep 11 15:25:05 UTC 2"),
+            ("6.8.0-45-generic", "#45~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Sep 11 15:25:05 UTC 2024"),
         ],
         "ssh_banners": [
             ("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2 15 Mar 2022"),
@@ -100,14 +101,276 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
-_GPU_HOST_PREFIXES = ("gpu-node", "ml-worker", "compute", "ai-infer", "train-node", "cuda-srv", "hgx-node")
-_CPU_HOST_PREFIXES = ("srv-app", "prod-web", "api-node", "edge-gw", "ops-box", "build-srv", "bastion")
-_REGIONS = ("us", "eu", "east", "west", "prod", "stg", "lab", "dc1", "dc2")
-_ADMIN_USERS_GPU = ("mlops", "gpuops", "aiadmin", "research", "cudaops", "sysml", "trainer")
-_ADMIN_USERS_CPU = ("sysadmin", "opsadm", "deploy", "infra", "srvops", "devops", "adminops")
-_DOMAINS = ("internal.local", "corp.internal", "compute.internal", "lan.internal", "dc.local", "infra.local")
+# Naming pools are deliberately wide (30+ entries each) and combined through
+# several hostname layouts, so no wordlist or regex over the public repo can
+# single out a Veneer node by its name, user or search domain.
+_GPU_HOST_PREFIXES = (
+    "gpu-node", "ml-worker", "compute", "ai-infer", "train-node", "cuda-srv", "hgx-node",
+    "gpu", "gpusrv", "hgx", "ml", "mlsrv", "ai", "aisrv", "infer", "inference",
+    "train", "trn", "llm", "llm-serve", "serve", "dl", "dlbox", "hpc", "hpc-gpu", "node",
+    "cn", "gn", "accel", "research", "rsch-gpu", "lab-gpu", "gpub", "model-srv",
+    "batch", "worker", "kube-gpu", "k8s-gpu", "ray-worker", "slurm-gpu", "vision", "nlp",
+)
+_CPU_HOST_PREFIXES = (
+    "srv-app", "prod-web", "api-node", "edge-gw", "ops-box", "build-srv", "bastion",
+    "app", "web", "api", "db", "pg", "mysql", "redis", "cache", "mq", "kafka", "es",
+    "log", "mon", "metrics", "grafana", "ci", "runner", "build", "jenkins", "git", "repo",
+    "nfs", "files", "backup", "bkp", "proxy", "lb", "haproxy", "nginx", "vpn", "jump",
+    "jumphost", "util", "mgmt", "admin", "svc", "worker", "k8s-node", "kube", "docker",
+    "vm", "host", "srv", "linux", "deb", "stage", "dev", "test",
+)
+_REGIONS = (
+    "us", "eu", "east", "west", "prod", "stg", "lab", "dc1", "dc2", "dc3", "use1", "use2",
+    "usw2", "euw1", "euc1", "apse1", "apne1", "sjc", "iad", "ord", "dfw", "lax", "sea",
+    "ams", "fra", "lhr", "cdg", "sin", "nrt", "syd", "yyz", "gru", "dub", "mad", "waw",
+    "phx", "atl", "den", "bos", "ewr", "prd", "dev", "qa", "uat", "r1", "r2", "az1",
+    "az2", "pod1", "pod2", "rack4", "row2", "hq", "colo",
+)
+_ADMIN_USERS_GPU = (
+    "mlops", "gpuops", "aiadmin", "research", "cudaops", "sysml", "trainer", "mleng",
+    "aiops", "dlops", "hpcadmin", "hpcops", "labadmin", "mlinfra", "modelops", "llmops",
+    "datasci", "dsadmin", "svc-ml", "mluser", "airesearch", "gpuadmin", "clusterops",
+    "slurmadm", "mladm", "deeplearn", "ai-svc", "mlplatform", "inference", "rsch",
+    "jchen", "akumar", "mrodriguez", "spatel", "dkim", "lnguyen", "ewang", "tmueller",
+    "ozhang", "rsingh", "ubuntu",
+)
+_ADMIN_USERS_CPU = (
+    "sysadmin", "opsadm", "deploy", "infra", "srvops", "devops", "adminops", "ops",
+    "admin", "svcadmin", "webadmin", "appadmin", "sre", "oncall", "platform", "release",
+    "ansible", "automation", "provision", "maint", "netops", "itadmin", "linuxadm",
+    "unixadm", "sysop", "support", "deployer", "appuser", "operator1", "svc-deploy",
+    "jsmith", "mjones", "abrown", "kgarcia", "pmiller", "dlee", "cmartin", "rwhite",
+    "debian", "admin1",
+)
+_DOMAINS = (
+    "internal.local", "corp.internal", "compute.internal", "lan.internal", "dc.local",
+    "infra.local", "prod.internal", "int.corp", "corp.local", "ad.corp", "hpc.internal",
+    "cluster.local", "research.internal", "lab.internal", "mgmt.internal", "svc.internal",
+    "priv.internal", "home.arpa", "localdomain", "core.internal", "datacenter.local",
+    "colo.internal", "net.internal", "ops.internal", "infra.internal", "srv.internal",
+    "private.local", "rack.internal", "site.internal", "office.lan", "us.corp.internal",
+    "eu.corp.internal", "ml.internal", "ai.internal", "gpu.internal", "prod.local",
+    "int.lan", "dc1.internal", "dmz.internal", "backend.internal",
+)
+# Hostname layouts; most end in digits like real fleet naming schemes.
+_HOST_LAYOUTS = (
+    "{prefix}-{region}-{num:02d}",
+    "{prefix}-{region}-{num:02d}",
+    "{prefix}-{num:02d}",
+    "{prefix}{num:02d}",
+    "{region}-{prefix}-{num:02d}",
+    "{region}-{prefix}{num:03d}",
+    "{prefix}-{region}{num}",
+    "{prefix}{num:03d}-{region}",
+)
 _OUI_PREFIXES = ("b8:ce:f6", "0c:42:a1", "3c:fd:fe", "a4:bf:01", "f4:52:14")
 _PCI_BUS_SLOTS = ("1b", "2a", "43", "52", "61", "89", "9d", "b4", "c3", "d1", "df", "e6")
+
+
+def _llama_cfg(hidden: int, inter: int, layers: int, heads: int, kv: int, eos: Any = 128009,
+               max_pos: int = 131072) -> dict[str, Any]:
+    return {
+        "architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_act": "silu",
+        "hidden_size": hidden, "intermediate_size": inter, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": 128256,
+        "max_position_embeddings": max_pos, "rope_theta": 500000.0, "rms_norm_eps": 1e-05,
+        "bos_token_id": 128000, "eos_token_id": eos, "torch_dtype": "bfloat16",
+        "tie_word_embeddings": False, "transformers_version": "4.43.0.dev0",
+    }
+
+
+def _qwen_cfg(hidden: int, inter: int, layers: int, heads: int, kv: int, max_pos: int = 32768,
+              bos: int = 151643, eos: int = 151645) -> dict[str, Any]:
+    return {
+        "architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2", "hidden_act": "silu",
+        "hidden_size": hidden, "intermediate_size": inter, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": 152064,
+        "max_position_embeddings": max_pos, "rope_theta": 1000000.0, "rms_norm_eps": 1e-06,
+        "sliding_window": 131072, "use_sliding_window": False, "bos_token_id": bos,
+        "eos_token_id": eos, "torch_dtype": "bfloat16", "tie_word_embeddings": False,
+        "transformers_version": "4.43.1",
+    }
+
+
+def _mistral_cfg(hidden: int, inter: int, layers: int, heads: int, kv: int, vocab: int,
+                 max_pos: int, rope: float = 1000000.0) -> dict[str, Any]:
+    return {
+        "architectures": ["MistralForCausalLM"], "model_type": "mistral", "hidden_act": "silu",
+        "hidden_size": hidden, "intermediate_size": inter, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": vocab,
+        "max_position_embeddings": max_pos, "rope_theta": rope, "rms_norm_eps": 1e-05,
+        "bos_token_id": 1, "eos_token_id": 2, "head_dim": 128, "torch_dtype": "bfloat16",
+        "tie_word_embeddings": False, "transformers_version": "4.42.3",
+    }
+
+
+def _gemma2_cfg(hidden: int, inter: int, layers: int, heads: int, kv: int) -> dict[str, Any]:
+    return {
+        "architectures": ["Gemma2ForCausalLM"], "model_type": "gemma2",
+        "hidden_activation": "gelu_pytorch_tanh", "hidden_size": hidden,
+        "intermediate_size": inter, "num_hidden_layers": layers, "num_attention_heads": heads,
+        "num_key_value_heads": kv, "head_dim": 128, "vocab_size": 256000,
+        "max_position_embeddings": 8192, "sliding_window": 4096, "bos_token_id": 2,
+        "eos_token_id": [1, 107], "torch_dtype": "bfloat16", "transformers_version": "4.42.4",
+    }
+
+
+_AWQ = {"bits": 4, "group_size": 128, "modules_to_not_convert": None, "quant_method": "awq",
+        "version": "gemm", "zero_point": True}
+
+_L70 = _llama_cfg(8192, 28672, 80, 64, 8, eos=[128001, 128008, 128009])
+_Q32 = _qwen_cfg(5120, 27648, 64, 40, 8)
+
+# Public HuggingFace models with real config.json shapes: (params in B, bytes/param, config).
+MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "meta-llama/Llama-3.1-70B-Instruct": {"params_b": 70.6, "bytes_per_param": 2, "config": _L70},
+    "meta-llama/Llama-3.3-70B-Instruct": {"params_b": 70.6, "bytes_per_param": 2, "config": _L70},
+    "nvidia/Llama-3.1-Nemotron-70B-Instruct-HF": {"params_b": 70.6, "bytes_per_param": 2,
+                                                  "config": _L70},
+    "deepseek-ai/DeepSeek-R1-Distill-Llama-70B": {
+        "params_b": 70.6, "bytes_per_param": 2,
+        "config": _llama_cfg(8192, 28672, 80, 64, 8, eos=128001)},
+    "Qwen/Qwen2.5-72B-Instruct": {"params_b": 72.7, "bytes_per_param": 2,
+                                  "config": _qwen_cfg(8192, 29568, 80, 64, 8)},
+    "mistralai/Mistral-Large-Instruct-2407": {
+        "params_b": 122.6, "bytes_per_param": 2,
+        "config": _mistral_cfg(12288, 28672, 88, 96, 8, 32768, 131072)},
+    "mistralai/Mixtral-8x22B-Instruct-v0.1": {
+        "params_b": 140.6, "bytes_per_param": 2,
+        "config": {**_mistral_cfg(6144, 16384, 56, 48, 8, 32768, 65536),
+                   "architectures": ["MixtralForCausalLM"], "model_type": "mixtral",
+                   "num_local_experts": 8, "num_experts_per_tok": 2}},
+    "Qwen/Qwen2.5-Coder-32B-Instruct": {"params_b": 32.8, "bytes_per_param": 2, "config": _Q32},
+    "Qwen/QwQ-32B": {"params_b": 32.8, "bytes_per_param": 2,
+                     "config": {**_Q32, "max_position_embeddings": 40960}},
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B": {
+        "params_b": 32.8, "bytes_per_param": 2,
+        "config": _qwen_cfg(5120, 27648, 64, 40, 8, 131072, 151646, 151643)},
+    "google/gemma-2-27b-it": {"params_b": 27.2, "bytes_per_param": 2,
+                              "config": _gemma2_cfg(4608, 36864, 46, 32, 16)},
+    "mistralai/Mistral-Small-24B-Instruct-2501": {
+        "params_b": 23.6, "bytes_per_param": 2,
+        "config": _mistral_cfg(5120, 32768, 40, 32, 8, 131072, 32768, 100000000.0)},
+    "Qwen/Qwen2.5-14B-Instruct": {"params_b": 14.8, "bytes_per_param": 2,
+                                  "config": _qwen_cfg(5120, 13824, 48, 40, 8)},
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B": {
+        "params_b": 14.8, "bytes_per_param": 2,
+        "config": _qwen_cfg(5120, 13824, 48, 40, 8, 131072, 151646, 151643)},
+    "microsoft/phi-4": {
+        "params_b": 14.7, "bytes_per_param": 2,
+        "config": {"architectures": ["Phi3ForCausalLM"], "model_type": "phi3",
+                   "hidden_size": 5120, "intermediate_size": 17920, "num_hidden_layers": 40,
+                   "num_attention_heads": 40, "num_key_value_heads": 10, "vocab_size": 100352,
+                   "max_position_embeddings": 16384, "bos_token_id": 100257,
+                   "eos_token_id": 100265, "torch_dtype": "bfloat16"}},
+    "google/gemma-2-9b-it": {"params_b": 9.2, "bytes_per_param": 2,
+                             "config": _gemma2_cfg(3584, 14336, 42, 16, 8)},
+    "meta-llama/Llama-3.1-8B-Instruct": {
+        "params_b": 8.0, "bytes_per_param": 2,
+        "config": _llama_cfg(4096, 14336, 32, 32, 8, eos=[128001, 128008, 128009])},
+    "mistralai/Mistral-7B-Instruct-v0.3": {
+        "params_b": 7.2, "bytes_per_param": 2,
+        "config": {k: v for k, v in _mistral_cfg(4096, 14336, 32, 32, 8, 32768, 32768).items()
+                   if k != "head_dim"}},
+    "Qwen/Qwen2.5-Coder-7B-Instruct": {"params_b": 7.6, "bytes_per_param": 2,
+                                       "config": _qwen_cfg(3584, 18944, 28, 28, 4)},
+    "Qwen/Qwen2.5-Coder-32B-Instruct-AWQ": {
+        "params_b": 32.8, "bytes_per_param": 0.6,
+        "config": {**_Q32, "torch_dtype": "float16", "quantization_config": _AWQ}},
+    "Qwen/Qwen2.5-32B-Instruct-AWQ": {
+        "params_b": 32.8, "bytes_per_param": 0.6,
+        "config": {**_Q32, "torch_dtype": "float16", "quantization_config": _AWQ}},
+}
+
+# Per-preset pools: plausible serving choices for that hardware class.
+_PRESET_MODEL_POOLS: dict[str, tuple[str, ...]] = {
+    "dgx-h100-8x": (
+        "meta-llama/Llama-3.1-70B-Instruct", "meta-llama/Llama-3.3-70B-Instruct",
+        "Qwen/Qwen2.5-72B-Instruct", "mistralai/Mistral-Large-Instruct-2407",
+        "deepseek-ai/DeepSeek-R1-Distill-Llama-70B", "mistralai/Mixtral-8x22B-Instruct-v0.1",
+        "nvidia/Llama-3.1-Nemotron-70B-Instruct-HF", "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "Qwen/QwQ-32B", "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+    ),
+    "gpu-infer-a100-4x": (
+        "meta-llama/Llama-3.1-70B-Instruct", "meta-llama/Llama-3.3-70B-Instruct",
+        "Qwen/Qwen2.5-72B-Instruct", "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+        "nvidia/Llama-3.1-Nemotron-70B-Instruct-HF", "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "Qwen/QwQ-32B", "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B", "google/gemma-2-27b-it",
+        "mistralai/Mistral-Small-24B-Instruct-2501",
+    ),
+    "workstation-rtx4090": (
+        "Qwen/Qwen2.5-Coder-32B-Instruct-AWQ", "Qwen/Qwen2.5-32B-Instruct-AWQ",
+        "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B", "Qwen/Qwen2.5-14B-Instruct",
+        "microsoft/phi-4", "google/gemma-2-9b-it", "meta-llama/Llama-3.1-8B-Instruct",
+        "mistralai/Mistral-7B-Instruct-v0.3", "Qwen/Qwen2.5-Coder-7B-Instruct",
+    ),
+}
+
+# Public Ollama library tags with approximate VRAM need (GB).
+_OLLAMA_TAGS: tuple[tuple[str, int], ...] = (
+    ("llama3.1:8b", 6), ("llama3.2:3b", 3), ("qwen2.5:14b", 10), ("qwen2.5-coder:7b", 6),
+    ("qwen2.5-coder:32b", 22), ("deepseek-r1:14b", 10), ("deepseek-r1:32b", 22),
+    ("deepseek-r1:8b", 6), ("gemma2:9b", 7), ("gemma2:27b", 18), ("mistral:7b", 5),
+    ("mistral-small:24b", 16), ("phi4:14b", 10), ("llama3.3:70b", 44), ("qwq:32b", 22),
+    ("codellama:13b", 9), ("llava:13b", 9), ("mixtral:8x7b", 28),
+)
+
+_INTERNAL_TEAMS = ("support", "sec", "legal", "fin", "sales", "docs", "code", "ops", "hr", "rag",
+                   "search", "kb", "triage", "soc", "eng", "cs", "risk", "claims", "contracts")
+_INTERNAL_TASKS = ("sft", "lora", "dpo", "ft", "rag", "chat", "assist", "qa", "summ", "classify")
+
+
+def model_meta(model_id: str) -> dict[str, Any]:
+    """Catalog entry for model_id, or a generic llama-70B-shaped entry for custom ids."""
+    if model_id in MODEL_CATALOG:
+        return MODEL_CATALOG[model_id]
+    low = model_id.lower()
+    for size, params in (("405b", 405.0), ("72b", 72.7), ("70b", 70.6), ("32b", 32.8),
+                         ("14b", 14.8), ("8b", 8.0), ("7b", 7.2)):
+        if size in low:
+            base = MODEL_CATALOG["meta-llama/Llama-3.1-8B-Instruct" if params < 10
+                                 else "meta-llama/Llama-3.1-70B-Instruct"]
+            return {**base, "params_b": params}
+    return MODEL_CATALOG["meta-llama/Llama-3.1-70B-Instruct"]
+
+
+def model_pool(preset: str, total_vram_gb: float) -> tuple[str, ...]:
+    """Seed-selectable public models for a preset; custom presets filter by VRAM fit."""
+    if preset in _PRESET_MODEL_POOLS:
+        return _PRESET_MODEL_POOLS[preset]
+    fits = tuple(
+        mid for mid, m in MODEL_CATALOG.items()
+        if m["params_b"] * m["bytes_per_param"] * 1.2 <= max(total_vram_gb, 0.0)
+    )
+    return fits or ("meta-llama/Llama-3.1-8B-Instruct", "Qwen/Qwen2.5-Coder-7B-Instruct",
+                    "mistralai/Mistral-7B-Instruct-v0.3", "google/gemma-2-9b-it")
+
+
+def model_slug(model_id: str) -> str:
+    """Short docker/systemd-friendly slug: Llama-3.1-70B-Instruct -> llama31-70b."""
+    base = model_id.rstrip("/").split("/")[-1].lower().replace(".", "")
+    drop = {"instruct", "it", "hf", "awq", "chat", "distill"}
+    tokens = [
+        t for t in base.split("-")
+        if t and t not in drop and not (t.isdigit() and len(t) == 4) and not re.fullmatch(r"v\d+", t)
+    ]
+    slug = ""
+    for tok in tokens:
+        cand = f"{slug}-{tok}" if slug else tok
+        if len(cand) > 24:
+            break
+        slug = cand
+    slug = "".join(c if c.isalnum() or c == "-" else "-" for c in slug)
+    return slug.strip("-") or "model"
+
+
+def internal_model_slug(rng: random.Random, primary: str) -> str:
+    """A realistic in-house finetune name derived from the primary model."""
+    team = rng.choice(_INTERNAL_TEAMS)
+    task = rng.choice(_INTERNAL_TASKS)
+    ver = rng.choice((f"v{rng.randint(1, 6)}", f"v{rng.randint(1, 3)}.{rng.randint(0, 9)}",
+                      f"{rng.randint(2024, 2025)}{rng.randint(1, 12):02d}"))
+    return f"{team}-{model_slug(primary)}-{task}-{ver}"
 
 
 def generate_seed() -> str:
@@ -118,6 +381,11 @@ def generate_seed() -> str:
 def _rng_for(seed: str, domain: str) -> random.Random:
     digest = hashlib.sha256(f"veneer:{seed}:{domain}".encode()).digest()
     return random.Random(int.from_bytes(digest, "big"))
+
+
+def rng_for(seed: str, domain: str) -> random.Random:
+    """Deterministic per-seed RNG for one named domain (public alias)."""
+    return _rng_for(seed, domain)
 
 
 def _rand_hex(rng: random.Random, length: int) -> str:
@@ -134,6 +402,86 @@ def _uuid4_like(rng: random.Random) -> str:
     return f"{h[0:8]}-{h[8:12]}-4{h[13:16]}-{rng.choice('89ab')}{h[17:20]}-{h[20:32]}"
 
 
+def _resolve_models(
+    spec: PersonaSpec, seed: str, has_gpu: bool, admin_user: str
+) -> dict[str, Any]:
+    """Resolve vLLM model identity: ``auto`` fields come from seed-picked public
+    HuggingFace models that fit the persona's VRAM; explicit values are kept verbatim."""
+    rng = _rng_for(seed, "models")
+    vllm = spec.services.vllm
+    gpu = spec.hardware.gpu
+    gpu_count = gpu.count if has_gpu else 0
+    total_vram_gb = (gpu.memory_mib * gpu_count) / 1024 if has_gpu else 0.0
+
+    if vllm.primary_model == "auto":
+        primary = rng.choice(model_pool(spec.preset, total_vram_gb))
+    else:
+        primary = vllm.primary_model
+    meta = model_meta(primary)
+
+    if vllm.secondary_model == "auto":
+        secondary = ""
+    elif vllm.secondary_model == "auto-internal":
+        secondary = internal_model_slug(rng, primary)
+    else:
+        secondary = vllm.secondary_model
+
+    if vllm.model_path == "auto":
+        if spec.hardware.raid_tb > 0:
+            roots = ("/raid/models", "/raid/models", "/raid/hf", "/raid/llm/weights", "/raid/checkpoints/base")
+        else:
+            roots = ("/opt/models", "/data/models", "/srv/models", f"/home/{admin_user}/models", "/models")
+        model_path = f"{rng.choice(roots)}/{primary.rstrip('/').split('/')[-1]}"
+    else:
+        model_path = vllm.model_path
+
+    # Tensor parallelism: largest power of two <= GPU count that holds the weights.
+    tp = 1
+    if gpu_count > 1:
+        need_gb = meta["params_b"] * meta["bytes_per_param"] * 1.25
+        per_gpu = gpu.memory_mib / 1024
+        while tp * 2 <= gpu_count and tp * per_gpu < need_gb:
+            tp *= 2
+        if tp * 2 <= gpu_count and rng.random() < 0.35:
+            tp *= 2
+    max_pos = int(meta["config"].get("max_position_embeddings", 32768))
+    max_len = rng.choice([v for v in (max_pos, 32768, 16384, 8192) if v <= max_pos] or [max_pos])
+
+    slug = model_slug(primary)
+    if vllm.container_name == "auto":
+        layout = rng.choice(
+            ("vllm-{slug}", "vllm-{slug}", "{slug}-vllm", "vllm-openai", "vllm-{slug}-tp{tp}",
+             "inference-{slug}", "llm-serving", "vllm", "{slug}-api", "vllm-server")
+        )
+        container = layout.format(slug=slug, tp=tp)[:48].strip("-")
+    else:
+        container = vllm.container_name
+
+    served = [primary] + ([secondary] if secondary else [])
+    return {
+        "primary_model": primary,
+        "secondary_model": secondary,
+        "model_path": model_path,
+        "container_name": container,
+        "served_models": served,
+        "tensor_parallel_size": tp,
+        "max_model_len": max_len,
+        "gpu_memory_utilization": rng.choice((0.85, 0.88, 0.9, 0.9, 0.92, 0.95)),
+        "model_created": 0,  # filled from fs_ctime by resolve_profile
+    }
+
+
+def _ollama_models(seed: str, has_gpu: bool, spec: PersonaSpec) -> list[str]:
+    """2-4 seed-picked public Ollama tags that fit the persona's VRAM."""
+    rng = _rng_for(seed, "ollama")
+    vram = (spec.hardware.gpu.memory_mib * spec.hardware.gpu.count / 1024) if has_gpu else 0
+    pool = [tag for tag, need in _OLLAMA_TAGS if need <= max(vram, 8)]
+    picks = rng.sample(pool, k=min(len(pool), rng.randint(2, 4)))
+    if rng.random() < 0.5:
+        picks.append("nomic-embed-text:latest")
+    return picks
+
+
 def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
     """Compile a PersonaSpec into a fully resolved, zero-static-tell profile dict."""
     seed = generate_seed() if spec.seed == "auto" else spec.seed
@@ -148,15 +496,12 @@ def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
     if spec.identity.hostname == "auto":
         prefix = rng_id.choice(_GPU_HOST_PREFIXES if has_gpu else _CPU_HOST_PREFIXES)
         region = rng_id.choice(_REGIONS)
-        num = rng_id.randint(1, 24)
-        hostname = f"{prefix}-{region}-{num:02d}"
+        num = rng_id.randint(1, 48)
+        hostname = rng_id.choice(_HOST_LAYOUTS).format(prefix=prefix, region=region, num=num)
     else:
         hostname = spec.identity.hostname
 
-    if spec.identity.domain == "auto":
-        domain = rng_id.choice(_DOMAINS)
-    else:
-        domain = spec.identity.domain
+    domain = rng_id.choice(_DOMAINS) if spec.identity.domain == "auto" else spec.identity.domain
 
     if spec.identity.admin_user == "auto":
         admin_user = rng_id.choice(_ADMIN_USERS_GPU if has_gpu else _ADMIN_USERS_CPU)
@@ -221,13 +566,9 @@ def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
                 }
             )
 
-    # Container name
-    if spec.services.vllm.container_name == "auto":
-        model_slug = spec.services.vllm.primary_model.split("/")[-1].lower()
-        model_slug = "".join(c if c.isalnum() or c == "-" else "-" for c in model_slug)[:24].strip("-")
-        vllm_container = f"vllm-{model_slug}"
-    else:
-        vllm_container = spec.services.vllm.container_name
+    # Model identity, model path & container name (auto -> seed, explicit -> verbatim)
+    models = _resolve_models(spec, seed, has_gpu, admin_user)
+    models["model_created"] = fs_ctime + _rng_for(seed, "model-created").randint(20, 70) * 86400
 
     # Unique per-deployment canaries (NEVER shared across public deployments)
     canaries = {
@@ -316,16 +657,14 @@ def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
             "vllm": {
                 "enabled": spec.services.vllm.enabled,
                 "port": spec.services.vllm.port,
-                "container_name": vllm_container,
-                "primary_model": spec.services.vllm.primary_model,
-                "secondary_model": spec.services.vllm.secondary_model,
-                "model_path": spec.services.vllm.model_path,
+                **models,
             },
             "docker": {"enabled": spec.services.docker.enabled, "port": spec.services.docker.port},
             "ray": {"enabled": spec.services.ray.enabled, "port": spec.services.ray.port},
             "jupyter": {"enabled": spec.services.jupyter.enabled, "port": spec.services.jupyter.port},
             "dcgm": {"enabled": spec.services.dcgm.enabled, "port": spec.services.dcgm.port},
-            "ollama": {"enabled": spec.services.ollama.enabled, "port": spec.services.ollama.port},
+            "ollama": {"enabled": spec.services.ollama.enabled, "port": spec.services.ollama.port,
+                       "models": _ollama_models(seed, has_gpu, spec)},
             "mcp": {"enabled": spec.services.mcp.enabled, "port": spec.services.mcp.port},
             "beacon_ports": spec.services.enabled_beacon_ports(),
             "elf_emulation": spec.services.elf_emulation,

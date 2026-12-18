@@ -53,9 +53,9 @@ services:
     enabled: false
     port: 8000
     container_name: auto
-    primary_model: deepseek-ai/DeepSeek-R1-Distill-Llama-70B
-    secondary_model: qwen2.5-coder-32b
-    model_path: /opt/models/qwen2.5-coder-32b
+    primary_model: auto
+    secondary_model: auto
+    model_path: auto
   docker:
     enabled: false
     port: 2375

@@ -71,11 +71,17 @@ def cmd_build(args: argparse.Namespace) -> int:
     for w in warnings:
         print(f"[WARN] {w}", file=sys.stderr)
 
+    decoys = Path(args.decoys) if args.decoys else None
+    if decoys is not None and not decoys.is_dir():
+        print(f"--decoys directory not found: {decoys}", file=sys.stderr)
+        return 2
+
     profile = compile_persona(
         spec=spec,
         repo_root=_repo_root(),
         runtime_dir=Path(args.output),
         data_dir=Path(args.data) if args.data else None,
+        decoys_dir=decoys,
     )
     ident = profile["identity"]
     hw = profile["hardware"]
@@ -85,6 +91,10 @@ def cmd_build(args: argparse.Namespace) -> int:
     print(f"  OS/SSH:    {profile['os']['pretty_name']} | {profile['os']['ssh_banner']}")
     print(f"  Hardware:  {hw['cpu']['total_vcpus']} vCPU, {hw['ram_gb']} GB RAM, {gpu_str}")
     print(f"  Beacons:   {profile['services']['beacon_ports'] or 'none (SSH only)'}")
+    if profile["services"]["vllm"]["enabled"]:
+        print(f"  Model:     {profile['services']['vllm']['primary_model']}")
+    if decoys is not None:
+        print(f"  Decoys:    overlay from {decoys.resolve()}")
     return 0
 
 
@@ -139,6 +149,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("-c", "--config", default="persona.yaml", help="Path to persona.yaml.")
     p_build.add_argument("-o", "--output", default="runtime", help="Output runtime directory.")
     p_build.add_argument("--data", default="", help="Optional persistent data/log directory.")
+    p_build.add_argument(
+        "--decoys",
+        default="",
+        help="Optional private decoy tree overlaid onto runtime/honeyfs (supports {{TOKEN}} "
+        "placeholders such as {{ADMIN_USER}} in paths and text files).",
+    )
     p_build.set_defaults(func=cmd_build)
 
     p_verify = sub.add_parser("verify", help="Run anti-fingerprinting & consistency checks.")

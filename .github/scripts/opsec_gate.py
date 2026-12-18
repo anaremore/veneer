@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
 """OpSec leak gate: fail CI if tracked files leak operator secrets or static tells.
 
@@ -35,7 +34,7 @@ SELF = Path(__file__).resolve().relative_to(ROOT).as_posix()
 
 try:
     from veneer.verifier import _BANNED_PUBLIC_CANARIES as BANNED_CANARIES
-except Exception:  # pragma: no cover - keep gate usable if verifier moves
+except ImportError:  # pragma: no cover - keep gate usable if verifier moves
     BANNED_CANARIES = (
         "AKIAX7Q4M9N2R5T8W3K6",
         "hf_kR9mP2xL7vN4qT8wY1zB5cF0jH3dG6sA",

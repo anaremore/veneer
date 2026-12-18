@@ -12,13 +12,15 @@ Every sensor must have its own unique 128-bit seed generated via `veneer init`. 
 
 ### What the Seed Randomizes
 
-When `veneer build` runs, `src/veneer/entropy.py` derives four independent SHA-256 domain-separated RNG streams (`veneer:<seed>:identity`, `hardware`, `os`, `canaries`) to synthesize:
+When `veneer build` runs, `src/veneer/entropy.py`, `src/veneer/procs.py`, and `src/veneer/decoys.py` derive independent SHA-256 domain-separated RNG streams (`veneer:<seed>:<domain>`) to synthesize:
 
 | Domain | Procedurally Generated Artifacts |
 | :--- | :--- |
-| **Identity** | Hostname, internal domain & FQDN, admin username, RFC1918 `/16` prefix, internal IP, bastion IPs, `/etc/machine-id`, primary NIC MAC address (realistic OUI) |
-| **Hardware** | Chassis serial number, per-GPU UUIDs (`GPU-<uuid4>`), PCIe bus slot assignments (`0000:<bus>:00.0`), GPU serial numbers |
+| **Identity** | Hostname (40+ prefixes across 8 layouts), internal domain & FQDN, admin username, RFC1918 `/16` prefix, internal IP, bastion IPs, `/etc/machine-id`, primary NIC MAC address (realistic OUI) |
+| **Hardware & Models** | Chassis serial number, per-GPU UUIDs (`GPU-<uuid4>`), PCIe bus slot assignments (`0000:<bus>:00.0`), GPU serial numbers, VRAM-appropriate Hugging Face / Ollama models, model paths, container names, and TP/context settings |
 | **OS & Timing** | Patch-level kernel version & build string, matched OpenSSH banner & OpenSSL version, jittered boot uptime (11–97 days), filesystem creation timestamps (90–420 days ago) |
+| **Processes (`ps`)** | Full `runtime/cmdoutput.json` process table with vCPU-scaled PIDs, boot-relative `START` dates, lifetime-proportional `TIME`, and OS/service-gated daemons |
+| **Honeyfs Decoys** | Per-seed `/etc/{passwd,group,shadow}`, histories, `.env`, `~/.aws/*`, `~/.ssh/*`, model configs, datasets, launch scripts, inventories, notes, `slurm.conf`, `/proc/*`, and `auth.log`/`secure` |
 | **Canaries** | Unique `aws_access_key` (`AKIA...`), `aws_secret_key`, `hf_token` (`hf_...`), `wandb_key`, and `vllm_api_key` (`sk-<host>-...`) |
 
 ### OpSec Rules for Seeds & Canaries
@@ -45,10 +47,14 @@ Veneer locks the SSH banner (`cowrie.cfg` `version`), kernel version (`uname -a`
 
 Never manually edit `runtime/cowrie.cfg` to put an Ubuntu SSH banner on a `debian-12` or `rocky-9` persona. Always change `os_profile` in `persona.yaml` and re-run `veneer build && veneer verify`.
 
-### Cipher, MAC & HASSH Awareness
+### OpenSSH-Aligned KEX, Cipher, MAC & HASSH Ordering
 
-- Veneer pairs each `os_profile` with realistic CTR-mode ciphers (`aes128-ctr,aes192-ctr,aes256-ctr`) and SHA-2 MACs (`hmac-sha2-256,hmac-sha2-512`) rather than legacy Cowrie defaults.
-- Twisted Conch's underlying KEX/algorithm ordering still produces a distinct HASSH signature compared to stock OpenSSH. While most opportunistic botnets and human operators do not block on HASSH alone, avoid pairing a known Twisted HASSH with an implausible banner or non-standard port.
+Stock Twisted Conch / Cowrie advertises a well-known HASSH-server fingerprint (legacy SHA-1 KEX, CBC/3DES/blowfish/cast ciphers, `hmac-md5`, `ssh-rsa` SHA-1 host signatures, and Twisted's default algorithm ordering). Veneer eliminates this signature in `src/cowrie/ssh/transport.py` and `src/cowrie/ssh/factory.py`:
+
+- **OpenSSH 8.9p1–9.6p1 proposal ordering**: KEX (`OPENSSH_KEX_ORDER`), host-key algorithms (`OPENSSH_HOSTKEY_ORDER`), ciphers (`OPENSSH_CIPHER_ORDER`), MACs (`OPENSSH_MAC_ORDER`), and delayed compression (`none,zlib@openssh.com`) are ordered to match stock `sshd` defaults.
+- **Negotiable-only filtering**: Every list is filtered at import/runtime (`_implemented()` / `filter_implemented()`) to algorithms Twisted Conch actually implements. Advertising an unimplemented name would both break clients that select it and create a tell.
+- **No legacy or stock-Cowrie lists**: Legacy SHA-1 KEX, CBC/3DES/blowfish/cast ciphers, `hmac-md5`, `ssh-rsa`/`ssh-dss` signatures, and OpenSSH 9.9 ML-KEM are never advertised. If a `cowrie.cfg` contains upstream Cowrie's default cipher/MAC/compression lists (`_STOCK_COWRIE_LISTS`), `CowrieSSHFactory` automatically ignores them and falls back to the OpenSSH-aligned defaults.
+- **Residual caveat**: Twisted Conch does not implement AEAD/ETM algorithms (`chacha20-poly1305@openssh.com`, AES-GCM, `*-etm`, `umac-*`, `sntrup761`), so the resulting HASSH represents the Twisted-implemented subset of OpenSSH rather than being byte-identical to stock OpenSSH. Always pair it with a realistic `os_profile` banner and TCP `:22` redirection.
 
 ### Defeating Credential Canary Probes
 
@@ -60,7 +66,27 @@ Many modern SSH scanners send a deliberately bogus password (e.g., a random 24-c
 
 ---
 
-## 3. HTTP Beacon Header & Error Parity
+## 3. Procedural `ps` Tables, Decoys & Private Overlays
+
+Static process tables and shared decoy files in an open-source repo are easy post-login fingerprints. Veneer replaces both at compile time:
+
+### Procedural `cmdoutput.json` (`src/veneer/procs.py`)
+
+`veneer build` synthesizes `runtime/cmdoutput.json` directly from the resolved profile instead of copying a static template:
+- **CPU-scaled PIDs**: User-space daemon PIDs begin above the kernel-thread PID range for the persona's `total_vcpus` and advance with per-seed jitter so no two sensors share PID layouts.
+- **Boot-relative `START` & lifetime `TIME`**: Boot daemons derive their `START` column (`HH:MM`, `MmmDD`, or `YYYY`) from `os.boot_offset`; user-started workloads (vLLM, Ray, Jupyter, Ollama, MCP, `tmux`) start later than boot; cumulative `TIME` scales with each process's CPU% and elapsed lifetime.
+- **OS & hardware gating**: Daemons match `os_profile` (`systemd-resolved`/`snapd`/`unattended-upgrades` on Ubuntu, `chronyd`/`auditd`/`firewalld`/`tuned` on Rocky 9, minimal set on Debian 12). GPU and AI processes (`nvidia-persistenced`, `nv-fabricmanager`, `nv-hostengine`, `dcgm-exporter`, `dockerd`, vLLM workers, Ray, Ollama) appear *only* when the corresponding hardware or service is enabled.
+
+### Seed-Generated Decoys (`src/veneer/decoys.py`) & `--decoys` Overlay
+
+During compilation, Veneer purges all static template decoys (`STATIC_DECOY_PATHS`) and synthesizes unique replacements per seed:
+- **OS-consistent accounts & logs**: Per-seed `/etc/passwd`, `/etc/group`, and `/etc/shadow` (yescrypt/sha512crypt hashes and optional extra users), OS-matched `/etc/motd`, `/etc/apt` or `/etc/rocky-release`, `/proc/{version,cmdline,mounts,partitions,loadavg,net/tcp}`, DMI sysfs, `sshd_config`, and `var/log/auth.log` (or `var/log/secure` on Rocky 9; omitted on Debian 12) referencing the exact `systemd-logind` PID from `cmdoutput.json`.
+- **Varied operator artifacts**: Randomized filenames and contents for bash histories, `.env`/`.env.local`/`.env.prod`, `~/.aws/{credentials,config}`, `~/.ssh/{config,known_hosts,authorized_keys,id_ed25519*}`, model `config.json` & `model.safetensors.index.json`, datasets, launch/training scripts, Ansible inventories, runbook notes, and `slurm.conf`.
+- **Private operator overlay (`veneer build --decoys <dir>`)**: Layer your own private, non-public decoy files on top of the generated `honeyfs/` before `fs.pickle` is built. Known `{{TOKEN}}` placeholders (such as `{{ADMIN_USER}}`, `{{HOSTNAME}}`, and `{{CANARY_*}}`) are expanded in paths and text files while binaries are copied verbatim. See [PRESETS.md](PRESETS.md#private-operator-decoy-overlays---decoys).
+
+---
+
+## 4. HTTP Beacon Header & Error Parity
 
 When AI/infrastructure beacons are enabled (`scripts/gpu_ai_beacon.py`), they load `runtime/profile.json` directly so that every HTTP response agrees with the SSH shell:
 
@@ -71,7 +97,7 @@ When AI/infrastructure beacons are enabled (`scripts/gpu_ai_beacon.py`), they lo
 
 ---
 
-## 4. Avoid the "Kitchen Sink" Port Signature
+## 5. Avoid the "Kitchen Sink" Port Signature
 
 One of the fastest ways to get tagged as a honeypot on Shodan or Censys is exposing an unrealistic combination of services on a single public IP.
 
@@ -88,7 +114,7 @@ Real production hosts almost never expose Docker (`2375`), Ray (`8265`), vLLM (`
 
 ---
 
-## 5. Port-22 Redirection Without Self-Lockout
+## 6. Port-22 Redirection Without Self-Lockout
 
 Running SSH honeypots on `:2222` publicly is a textbook honeypot tell—real production servers serve SSH on TCP `:22`. However, redirecting `:22` carelessly can lock you out of your own VPS.
 
@@ -121,7 +147,7 @@ Follow this exact sequence on bare-metal Linux:
 
 ---
 
-## 6. ASN, Cloud Provider, & Reverse DNS Alignment
+## 7. ASN, Cloud Provider, & Reverse DNS Alignment
 
 Sophisticated adversaries check WHOIS, ASN, and reverse DNS (`PTR`) before investing effort in a target:
 
@@ -131,7 +157,7 @@ Sophisticated adversaries check WHOIS, ASN, and reverse DNS (`PTR`) before inves
 
 ---
 
-## 7. Continuous `veneer audit` Feedback Loops
+## 8. Continuous `veneer audit` Feedback Loops
 
 Stealth is not a one-time setup—attackers constantly probe new commands, flags, and `/proc` paths.
 

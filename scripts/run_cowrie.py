@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
 """Cross-platform foreground launcher for the Veneer SSH honeypot (Cowrie core).
 

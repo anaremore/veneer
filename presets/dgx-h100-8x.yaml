@@ -47,9 +47,9 @@ services:
     enabled: true
     port: 8000
     container_name: auto
-    primary_model: meta-llama/Llama-3.1-70B-Instruct
-    secondary_model: corp-sec-70b-finetune
-    model_path: /raid/models/Llama-3.1-70B-Instruct
+    primary_model: auto
+    secondary_model: auto
+    model_path: auto
   docker:
     enabled: true
     port: 2375

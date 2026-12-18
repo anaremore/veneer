@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
 
 """Parallel, stateful fleet health & threat-intel digest for Veneer honeypot nodes.
@@ -268,7 +267,7 @@ print(json.dumps({
 
 
 def _parse_since(spec: str, saved_since: str | None) -> str:
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     if spec == "last":
         if saved_since:
             return saved_since
@@ -334,12 +333,13 @@ def _query_node(
             text=True,
             capture_output=True,
             timeout=25,
+            check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             return name, {"error": proc.stderr.strip() or f"ssh_rc={proc.returncode}"}
         return name, json.loads(proc.stdout)
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return name, {"error": str(exc)}
 
 
@@ -357,11 +357,12 @@ def _query_local(
             text=True,
             capture_output=True,
             timeout=25,
+            check=False,
         )
         if proc.returncode != 0:
             return name, {"error": proc.stderr.strip() or f"local_rc={proc.returncode}"}
         return name, json.loads(proc.stdout)
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return name, {"error": str(exc)}
 
 
@@ -400,7 +401,7 @@ def _has_tier1(results: dict[str, dict[str, Any]]) -> bool:
 
 def _format_console(results: dict[str, dict[str, Any]], since_map: dict[str, str], redact_ips: set[str]) -> str:
     lines: list[str] = []
-    now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_str = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M UTC")
     lines.append(f"=== Veneer Fleet Digest ({now_str}) ===")
     for name, data in results.items():
         lines.append(f"\n[{name}] (since {since_map.get(name, '?')[:19]}Z)")
@@ -462,7 +463,7 @@ def _fmt_kv(d: dict[str, int], *, code: bool = False, limit: int = 8) -> str:
     if not items:
         return "none"
     if code:
-        return " · ".join(f"`{k}`×{v}" for k, v in items)
+        return " · ".join(f"`{k}`\u00d7{v}" for k, v in items)
     return " · ".join(f"{k}: {v:,}" for k, v in items)
 
 
@@ -549,7 +550,7 @@ def _post_discord(
                 "color": color,
                 "fields": fields,
                 "footer": {"text": f"Window: {window_label} · Own IPs auto-redacted"},
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
             }
         ],
     }
@@ -591,7 +592,7 @@ def main() -> None:
     if state_path.exists():
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError):
             state = {}
 
     if args.report:

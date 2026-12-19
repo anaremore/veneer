@@ -405,7 +405,7 @@ WorkingDirectory=$INSTALL_DIR
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONPATH=$INSTALL_DIR/src
 Environment=VENEER_PROFILE=$INSTALL_DIR/runtime/profile.json
-Environment=COWRIE_CFG=$INSTALL_DIR/runtime/cowrie.cfg
+Environment=VENEER_SSH_CFG=$INSTALL_DIR/runtime/ssh.cfg
 Environment=VENEER_RUNTIME_DIR=$INSTALL_DIR/runtime
 Environment=VENEER_DATA_DIR=$INSTALL_DIR/data
 ExecStart=$VENV/bin/python -u $INSTALL_DIR/scripts/run_cowrie.py

@@ -152,6 +152,7 @@ Compiled Veneer runtime -> /opt/veneer/runtime
   OS/SSH:    Ubuntu 22.04.5 LTS | SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.11
   Hardware:  224 vCPU, 2048 GB RAM, 8x H100
   Beacons:   [2375, 8000, 9400]
+  Model:     Qwen/Qwen2.5-72B-Instruct
 ```
 
 Flags: `-c/--config PATH` (default `persona.yaml`), `-o/--output DIR` (default `runtime`), `--data DIR`, `--decoys DIR`.
@@ -166,6 +167,13 @@ $ veneer verify -r runtime
 [PASS] OS & OpenSSH banner consistent (ubuntu-22.04)
 [PASS] CPU count consistent (224 vCPUs)
 [PASS] GPU topology consistent (8x H100)
+[PASS] Storage layout consistent (lsblk, df, /proc/partitions, mounts)
+[PASS] Root filesystem UUID consistent (fstab, cmdline)
+[PASS] NFS mounts consistent (fstab, mounts)
+[PASS] SSH login fingerprints match authorized_keys
+[PASS] CPU identity consistent (vendor, family, microcode)
+[PASS] Memory counters page-aligned and plausible
+[PASS] TCP listeners consistent (ss, /proc/net/tcp)
 [PASS] Zero unrendered template placeholders
 [PASS] Zero static/public canary tokens leaked
 [PASS] Exposed service surface realistic (3 beacon port(s))

@@ -91,15 +91,16 @@ The installer automatically:
 1. Runs the lockout pre-check (`deploy/veneer-redirect.sh check`) *before* modifying anything when `VENEER_REDIRECT_PORT_22=1`.
 2. Creates a system user `veneer` with `/usr/sbin/nologin`.
 3. Copies Veneer source, presets, honeyfs templates, and your `persona.yaml` into `/opt/veneer` (backing up `persona.yaml` and carrying forward `runtime/ssh_host_*` keys on upgrades).
-4. Creates `/opt/veneer/.venv`, installs the package + optional `unicorn` ELF emulator, compiles `/opt/veneer/runtime`, and runs `veneer verify` (automatically rolling back to `runtime.prev` if build or verify fails).
+4. Creates `/opt/veneer/.venv`, installs the package + optional `unicorn` ELF emulator, compiles `/opt/veneer/runtime`, and runs `veneer verify`. On upgrades, an `ERR`/`EXIT` rollback trap is armed *before* stopping units and restores `persona.yaml`, `runtime/`, code, `.venv`, and systemd units (restarting all previously active units, including `veneer-redirect.service`) if any step fails.
 5. Locks permissions on `/opt/veneer/runtime/canaries.json` and `/opt/veneer/persona.yaml` (`chmod 600`, `root:root`).
-6. Installs and starts `veneer-elf-emu.service` (isolated, `PrivateNetwork=true`), `veneer-ssh.service`, `veneer-beacon.service`, and—when requested—`veneer-redirect.service`.
+6. Installs and starts `veneer-elf-emu.service` (isolated, `PrivateNetwork=true`), `veneer-ssh.service`, `veneer-beacon.service`, and—when requested or already active prior to an upgrade—`veneer-redirect.service`.
 
 ### Lockout-Safe Port-22 Redirect (`veneer-redirect.service`)
 
 When `VENEER_REDIRECT_PORT_22=1` is passed to `deploy/install-systemd.sh`, Veneer installs a persistent oneshot unit (`veneer-redirect.service`, ordered `Before=veneer-ssh.service`) backed by `deploy/veneer-redirect.sh`:
 
-- **Lockout pre-check**: Inspects listening `sshd` sockets (and `ssh.socket` / `sshd.socket`) and **aborts** if real `sshd` listens *only* on port `22`.
+- **Lockout pre-check**: Cross-checks `sshd -T` (`port`/`listenaddress`) against non-loopback listening `sshd` sockets (plus `ssh.socket` / `sshd.socket`) so `ssh -X` / `ssh -R` loopback listeners or un-reloaded `sshd_config` edits cannot fool the check, and **aborts** if real `sshd` is only reachable on port `22`.
+- **Preserved across upgrades**: If `veneer-redirect.service` was active before an upgrade, `install-systemd.sh` automatically restarts it (following any SSH port change in `persona.yaml`) without needing `VENEER_REDIRECT_PORT_22=1` again.
 - **Clean firewall management**: Uses an isolated `nftables` table (`inet veneer_redirect`) by default, with automatic `iptables`/`ip6tables` fallback—never clobbering your existing firewall rules and persisting cleanly across reboots without manual `iptables-persistent` saves.
 - **Easy management & removal**:
   ```bash
@@ -114,7 +115,7 @@ systemctl status veneer-ssh.service veneer-beacon.service veneer-elf-emu.service
 journalctl -u veneer-ssh.service -u veneer-beacon.service -n 50 --no-pager
 ```
 
-To remove units and code while preserving `data/`, `persona.yaml`, and `backups/`:
+To remove units and code while preserving `data/`, `persona.yaml`, and `backups/` (`INSTALL_DIR` is normalized with `realpath -m`, refuses unsafe system paths, and requires a Veneer install marker before removing anything):
 ```bash
 sudo ./deploy/install-systemd.sh --uninstall
 # Add --purge to also delete data/ and the veneer system user

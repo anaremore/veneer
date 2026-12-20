@@ -10,8 +10,8 @@ Veneer supports two first-class deployment modes: **Docker Compose** (ideal for 
 | :--- | :--- | :--- |
 | **Best For** | Local development, rapid evaluation, isolated lab VLANs | Production internet-facing VPS sensors |
 | **Network Fingerprint** | Traffic traverses `docker0` bridge / NAT | Native host TCP stack with `veneer-redirect.service` (`nftables`/`iptables`) `:22 -> :2222` redirect |
-| **Services Included** | `data-init` (one-shot), `ssh`, `beacon`, `elf-emu` | `veneer-ssh.service`, `veneer-beacon.service`, `veneer-elf-emu.service`, optional `veneer-redirect.service` |
-| **Sandboxing** | `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs` `/tmp`, non-root `VENEER_UID`/`VENEER_GID` (`10001`) | `User=veneer`, `ProtectSystem=strict`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ReadWritePaths=/opt/veneer/data` |
+| **Services Included** | `data-init` (one-shot), `ssh`, `beacon`, `elf-emu` | `veneer-ssh.service`, `veneer-beacon.service`, `veneer-elf-emu.service`, `veneer-egress.service`, optional `veneer-redirect.service` |
+| **Sandboxing** | `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, per-role UIDs (`10001`/`10002`/`10003`), scoped `data/{ssh,beacon}`, `network_mode: none` on `elf-emu`, named bridges `br-veneer-ssh` & `br-veneer-bcn` | Per-role users (`veneer-ssh`, `veneer-beacon`, `veneer-emu`), `TemporaryFileSystem=/:ro` allowlist, `ProtectProc=invisible`, `PrivateUsers=true`, `SystemCallFilter`, `MemoryDenyWriteExecute=true` (ssh/beacon), UID-scoped `nftables` egress |
 | **Port Publishing** | Auto-generated `runtime/docker-compose.override.yml` exposes only enabled ports | Binds `0.0.0.0` directly for enabled ports; optional `VENEER_REDIRECT_PORT_22=1` (with lockout pre-check) |
 | **Install Footprint** | Docker Engine + Compose v2 | Python 3.11+, `venv`, `systemd`, `nftables` or `iptables` |
 
@@ -45,12 +45,12 @@ docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.y
 docker compose -f docker/docker-compose.yml -f runtime/docker-compose.override.yml logs -f ssh beacon
 ```
 
-### Container Hardening, `VENEER_UID`, & `data/.hostkeys`
+### Container Hardening, Per-Role UIDs, & Scoped Mounts
 
-Every runtime service in `docker/docker-compose.yml` (`ssh`, `beacon`, `elf-emu`) enforces:
-- **Configurable non-root UID/GID (`VENEER_UID` / `VENEER_GID`, default `10001`)**: Passed as build args to `docker/Dockerfile` and runtime `user:` in Compose. Override them in your shell or `docker/.env` (never commit `.env`) if you want container-written `data/` files to match a specific host UID/GID.
-- **One-shot `data-init` & `data/.hostkeys`**: Because `veneer build` writes `runtime/ssh_host_*` with `0600` host-user ownership and `runtime/` is mounted read-only (`:ro`), a short-lived `data-init` container (`network_mode: none`, minimal caps `CHOWN`, `DAC_OVERRIDE`, `FOWNER`) prepares `data/{log,downloads,tty,.hostkeys}` owned by `${VENEER_UID}:${VENEER_GID}` and copies `runtime/ssh_host_*` into `data/.hostkeys/` (`0700` dir, `0600` keys). The unprivileged `ssh` container reads host keys from `VENEER_SSH_KEY_DIR=/opt/veneer/data/.hostkeys` while keeping `runtime/` strictly read-only.
-- **Read-only root & minimal privileges**: `read_only: true`, `noexec,nosuid,nodev` `tmpfs` mounts for `/tmp`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, memory/PID limits, and `network_mode: none` on `elf-emu` (communicating with `ssh` only over a shared `tmpfs` Unix socket).
+Every runtime service in `docker/docker-compose.yml` (`ssh`, `beacon`, `elf-emu`) enforces strict role isolation:
+- **Per-role non-root UIDs**: `veneer-ssh` (`VENEER_SSH_UID`, default `10001`), `veneer-beacon` (`VENEER_BEACON_UID`, default `10002`), and `veneer-emu` (`VENEER_EMU_UID`, default `10003`), plus a shared `veneer-sock` GID (`VENEER_SOCK_GID`, default `10010`) used only for the `/run/cowrie-elf-emu` Unix socket between `ssh` and `elf-emu`. Override them in your shell or `docker/.env` (never commit `.env`) if needed.
+- **One-shot `data-init` & role-scoped `data/`**: `data-init` (`network_mode: none`, minimal caps `CHOWN`, `DAC_OVERRIDE`, `FOWNER`) prepares `data/ssh/{log,downloads,tty,.hostkeys}` owned by `veneer-ssh` and `data/beacon/{log,downloads}` owned by `veneer-beacon`, copying `runtime/ssh_host_*` (`0600`) only into `data/ssh/.hostkeys/`. `ssh` mounts only `data/ssh`, `beacon` mounts only `data/beacon` (never seeing SSH host keys), and `elf-emu` mounts neither `runtime/` nor `data/`.
+- **Read-only root, CPU/RAM/PID caps, & bridge egress**: `read_only: true`, `noexec,nosuid,nodev` `tmpfs` `/tmp`, `cap_drop: [ALL]`, `no-new-privileges:true`, `cpus:`/`mem_limit`/`pids_limit`, `network_mode: none` on `elf-emu`, and dedicated bridges `br-veneer-ssh` and `br-veneer-bcn` for `DOCKER-USER` egress rules (see header comments in `docker/docker-compose.yml`).
 - **Host path overrides**: Set `VENEER_HOST_RUNTIME` (default `../runtime`) and `VENEER_HOST_DATA` (default `../data`) if your compiled bundle or telemetry lives elsewhere.
 
 ---
@@ -88,14 +88,16 @@ Optional environment variables:
 | `VENEER_REDIRECT_PORT_22` | `0` | Set to `1` to install and enable `veneer-redirect.service` (TCP `:22 ->` honeypot SSH port) after running the lockout pre-check. |
 | `VENEER_REDIRECT_FORCE` | `0` | Set to `1` to bypass the lockout pre-check (dangerous—only if you have out-of-band console access). |
 | `VENEER_FW_BACKEND` | auto (`nft` preferred) | Force `nft` or `iptables` for `veneer-redirect.service`. |
+| `VENEER_DNS_RESOLVERS` | `/etc/resolv.conf` | Space-separated DNS resolver IPs that `veneer-ssh` is allowed to query under `veneer-egress.service`. |
+| `VENEER_HEALTH_TIMEOUT` | `15` | Seconds to poll post-restart unit health before disarming the upgrade rollback trap. |
 
 The installer automatically:
 1. Runs the lockout pre-check (`deploy/veneer-redirect.sh check`) *before* modifying anything when `VENEER_REDIRECT_PORT_22=1`.
-2. Creates a system user `veneer` with `/usr/sbin/nologin`.
-3. Copies Veneer source, presets, honeyfs templates, and your `persona.yaml` into `/opt/veneer` (backing up `persona.yaml` and carrying forward `runtime/ssh_host_*` keys on upgrades).
-4. Creates `/opt/veneer/.venv`, installs the package + optional `unicorn` ELF emulator, compiles `/opt/veneer/runtime`, and runs `veneer verify`. On upgrades, an `ERR`/`EXIT` rollback trap is armed *before* stopping units and restores `persona.yaml`, `runtime/`, code, `.venv`, and systemd units (restarting all previously active units, including `veneer-redirect.service`) if any step fails.
-5. Locks permissions on `/opt/veneer/runtime/canaries.json` and `/opt/veneer/persona.yaml` (`chmod 600`, `root:root`).
-6. Installs and starts `veneer-elf-emu.service` (isolated, `PrivateNetwork=true`), `veneer-ssh.service`, `veneer-beacon.service`, and—when requested or already active prior to an upgrade—`veneer-redirect.service`.
+2. Creates three role-separated system users (`veneer-ssh`, `veneer-beacon`, `veneer-emu`) and two scoped groups (`veneer-sock` for the emulator Unix socket; `veneer-runtime` for non-secret `runtime/` reads by `veneer-beacon`).
+3. Copies Veneer source, presets, honeyfs templates, and your `persona.yaml` into `/opt/veneer` (backing up `persona.yaml` and carrying forward `runtime/ssh_host_*` keys on upgrades, and migrating legacy `data/{log,downloads,tty}` into `data/ssh/`).
+4. Creates `/opt/veneer/.venv`, installs the package + optional `unicorn` ELF emulator, compiles `/opt/veneer/runtime` (`facts.json`, `persona.sqlite`, `ports.env`, `ssh.cfg`), and runs `veneer verify` (including cross-surface SSH-vs-beacon parity checks). On upgrades, an `ERR`/`EXIT` rollback trap stays armed until all active units pass consecutive post-restart health polls.
+5. Scopes permissions: `/opt/veneer/runtime/canaries.json` and `/opt/veneer/persona.yaml` are `root:root 0600`; SSH host keys, `ssh.cfg`, `userdb.txt`, and `runtime/ssh/` are `veneer-ssh 0600/0700`; `data/ssh/` is owned by `veneer-ssh`; `data/beacon/` is owned by `veneer-beacon`; `veneer-emu` has no access to `runtime/` or `data/`.
+6. Installs and starts `veneer-elf-emu.service` (`PrivateNetwork=true`, fork-per-job workers), `veneer-ssh.service`, `veneer-beacon.service` (skipped automatically when `VENEER_BEACON_ENABLED=0` in `runtime/ports.env`), `veneer-egress.service` (UID-scoped `nftables` egress policy), and—when requested or already active prior to an upgrade—`veneer-redirect.service` (local-only `:22` DNAT + direct non-DNAT `:2222` TCP reset).
 
 ### Lockout-Safe Port-22 Redirect (`veneer-redirect.service`)
 
@@ -141,16 +143,16 @@ All runtime telemetry is written under `data/` (or `/opt/veneer/data/` on bare-m
 
 | Path | Contents |
 | :--- | :--- |
-| `data/log/cowrie.json` | Structured JSONL events for SSH/SFTP connections, logins, commands, and file transfers. |
-| `data/log/beacon.jsonl` | Structured JSONL events for all enabled HTTP beacons (vLLM prompts, Docker containers, Ray jobs, Jupyter requests, Ollama, DCGM, MCP). |
-| `data/downloads/` | Captured attacker payloads and uploaded/downloaded files (stored by SHA-256). |
-| `data/tty/` | Interactive SSH session recordings for full terminal replay. |
+| `data/ssh/log/cowrie.json` | Structured JSONL events for SSH/SFTP connections, logins, commands, and file transfers. |
+| `data/beacon/log/beacon.jsonl` | Structured JSONL events for all enabled HTTP beacons (vLLM prompts, Docker containers, Ray jobs, Jupyter requests, Ollama, DCGM, MCP). |
+| `data/ssh/downloads/` & `data/beacon/downloads/` | Captured attacker payloads and uploaded/downloaded files (stored by SHA-256, per role). |
+| `data/ssh/tty/` | Interactive SSH session recordings for full terminal replay. |
 
 ### Single-Node Auditing (`veneer audit`)
 
 ```bash
 veneer audit \
-  --log /opt/veneer/data/log/cowrie.json /opt/veneer/data/log/beacon.jsonl \
+  --log /opt/veneer/data/ssh/log/cowrie.json /opt/veneer/data/beacon/log/beacon.jsonl \
   --canaries /opt/veneer/runtime/canaries.json
 ```
 

@@ -22,6 +22,7 @@ from cowrie.core.config import CowrieConfig
 from cowrie.core.download import outbound_rate_limiter
 from cowrie.core.network import outbound_bind_address, resolve_allowed
 from cowrie.shell.command import HoneyPotCommand
+from cowrie.shell.fs import OperationNotPermitted
 
 if TYPE_CHECKING:
     from twisted.internet.interfaces import ITCPTransport
@@ -376,7 +377,7 @@ Download a file via FTP
                 self.fs.getfile(self.fakeoutfile), self.artifactFile.shasumFilename
             )
             self.fs.chown(self.fakeoutfile, self.user["uid"], self.user["gid"])
-        except fs.OperationNotPermitted:
+        except OperationNotPermitted:
             self.errorWrite(
                 f"ftpget: can't open '{self.local_file}': Operation not permitted\n"
             )

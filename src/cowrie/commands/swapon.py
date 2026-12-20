@@ -233,6 +233,10 @@ class Command_swapon(HoneyPotCommand):
                     )
                     self.exit_code = 255
                 continue
+            if not self._has_swap_signature(resolved, node):
+                self.errorWrite(f"swapon: {target}: read swap header failed\n")
+                self.exit_code = 255
+                continue
             size_kb = int(node[fs.A_SIZE] or 0) // 1024
             stype = "file" if node[fs.A_TYPE] == fs.T_FILE else "partition"
             entries.append((resolved, stype, size_kb, 0, priority))
@@ -241,6 +245,19 @@ class Command_swapon(HoneyPotCommand):
 
         if changed:
             _write_swaps(self.fs, entries)
+
+    def _has_swap_signature(self, path: str, node: Any) -> bool:
+        """Block devices are trusted; a directory or a regular file without
+        the mkswap signature at the end of its first page is refused."""
+        if node[fs.A_TYPE] == fs.T_DIR:
+            return False
+        if node[fs.A_TYPE] != fs.T_FILE:
+            return True
+        try:
+            raw = self.fs.file_contents(path)
+        except Exception:
+            return False
+        return raw[4086:4096] in (b"SWAPSPACE2", b"SWAP-SPACE")
 
     def _show(self, show_bytes: bool, noheadings: bool, raw_mode: bool) -> None:
         entries = _read_swaps(self.fs)

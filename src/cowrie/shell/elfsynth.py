@@ -311,7 +311,7 @@ def _build(path: str, size: int, spec: tuple[int, str, int]) -> bytes:
 
     # ELF header.
     e_type = 3  # ET_DYN: a PIE or a shared library
-    entry = off_text + 0x40 + rng.randrange(0, max(1, min(text_size, 0x4000)) // 16) * 16
+    entry = off_text + 0x40 + rng.randrange(0, max(1, min(text_size, 0x4000) // 16)) * 16
     put(
         0,
         b"\x7fELF\x02\x01\x01\x00"

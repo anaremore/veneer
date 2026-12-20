@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import stat
 from typing import TYPE_CHECKING, Any
 
@@ -226,6 +227,14 @@ class PipeProtocol:
                 "start_size": 0,
                 "devnull": True,
             }
+        # /proc, /sys and /dev/pts are read-only for both > and >>; the
+        # append path never reaches mkfile's check, so enforce it here.
+        parent = posixpath.dirname(outfile)
+        if any(parent == sp or parent.startswith(sp + "/") for sp in fs.SPECIAL_PATHS):
+            self._emit_redirection_error(
+                f"{self.error_prefix}{outfile}: Permission denied\n"
+            )
+            return None
         try:
             self.protocol.fs.check_write(outfile, append=append)
         except fs.OperationNotPermitted:

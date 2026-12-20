@@ -503,6 +503,10 @@ _IMAGE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,382}")
 # Most text one synthesized command, variable or notebook value may hold.
 _MAX_SYNTH_BYTES = 64 * 1024
 _MAX_SYNTH_SECONDS = 2.0
+# Nested chroots that cannot be collapsed (e.g. via `sh -c`) re-parse the rest of
+# the command at every level, so both depth and the inner script are bounded.
+_CHROOT_MAX_DEPTH = 4
+_CHROOT_MAX_SCRIPT = 8192
 _MAX_ENV_BYTES = 256 * 1024
 _MAX_GREP_LINE = 1024
 
@@ -1656,14 +1660,26 @@ def _synthesize_docker_stage(
     args = tokens[1:]
 
     if cmd0 == "chroot" and len(args) >= 2:
-        target_dir = posixpath.normpath(args[0])
-        if target_dir in (ctx.get("host_mounts") or ()):
-            inner_ctx = dict(ctx, is_busybox=False, in_host_root=True)
-            inner_script, inner_wrapper = _unwrap_docker_cmd(args[1:])
-            return _synthesize_docker_segments(
-                inner_script, inner_ctx, inner_wrapper or exec_wrapper_cmd, env_vars=env_vars
-            )
-        return None
+        host_mounts = ctx.get("host_mounts") or ()
+        depth = int(ctx.get("_chroot_depth") or 0)
+        if depth >= _CHROOT_MAX_DEPTH or posixpath.normpath(args[0]) not in host_mounts:
+            return None
+        # `chroot / chroot / ... cmd` collapses to a single level in one linear pass
+        # instead of re-tokenizing the remaining command once per prefix.
+        i = 1
+        while (
+            i + 1 < len(args)
+            and args[i].rsplit("/", 1)[-1].lower() == "chroot"
+            and posixpath.normpath(args[i + 1]) in host_mounts
+        ):
+            i += 2
+        if i >= len(args):
+            return None
+        inner_ctx = dict(ctx, is_busybox=False, in_host_root=True, _chroot_depth=depth + 1)
+        inner_script, inner_wrapper = _unwrap_docker_cmd(args[i:])
+        return _synthesize_docker_segments(
+            inner_script[:_CHROOT_MAX_SCRIPT], inner_ctx, inner_wrapper or exec_wrapper_cmd, env_vars=env_vars
+        )
 
     if cmd0 == "echo":
         idx = 0
@@ -2295,8 +2311,9 @@ class _SnippetFile:
     def write(self, data: Any) -> int:
         s = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
         if self.name.startswith("/tmp/") or "/" not in self.name:
-            if len(self._store) < 32 or self.name in self._store:
-                self._store[self.name] = s[:16384]
+            with _JUPYTER_LOCK:  # store is shared by concurrent kernels from one source IP
+                if len(self._store) < 32 or self.name in self._store:
+                    self._store[self.name] = s[:16384]
         return len(s)
 
     def read(self) -> str | bytes:

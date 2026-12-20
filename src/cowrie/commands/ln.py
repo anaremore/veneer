@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 commands: dict[str, Callable[..., Any]] = {}
 
+# Same per-session node cap fs.mkfile()/fs.mkdir() enforce via fs.newcount.
+_MAX_NEW_NODES = 10000
+
 
 class Command_ln(HoneyPotCommand):
     """Create hard links and symbolic links in the emulated filesystem."""
@@ -180,6 +183,14 @@ class Command_ln(HoneyPotCommand):
             self.exit_code = 1
             return
 
+        if self.fs.newcount > _MAX_NEW_NODES:
+            kind = "symbolic link" if symbolic else "hard link"
+            self.errorWrite(
+                f"ln: failed to create {kind} '{dest_display}': No space left on device\n"
+            )
+            self.exit_code = 1
+            return
+
         if symbolic:
             if target.startswith("/"):
                 stored_target = target
@@ -199,6 +210,7 @@ class Command_ln(HoneyPotCommand):
                 None,
             ]
             self.fs.link_entry(node, parent_dir)
+            self.fs.newcount += 1
             if verbose:
                 self.write(f"'{dest_display}' -> '{target}'\n")
             return
@@ -219,6 +231,7 @@ class Command_ln(HoneyPotCommand):
         new_node = copy.deepcopy(src_node)
         new_node[fs.A_NAME] = link_name
         self.fs.link_entry(new_node, parent_dir)
+        self.fs.newcount += 1
         if verbose:
             self.write(f"'{dest_display}' => '{target}'\n")
 

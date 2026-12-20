@@ -16,13 +16,25 @@ class Command_env(HoneyPotCommand):
     def start(self) -> None:
         idx = 0
         overrides: dict[str, str] = {}
+        ignore_env = False
+        unset: list[str] = []
         while idx < len(self.args):
             a = self.args[idx]
             if a in ("-i", "--ignore-environment", "-"):
+                ignore_env = True
                 idx += 1
                 continue
             if a == "-u" and idx + 1 < len(self.args):
+                unset.append(self.args[idx + 1])
                 idx += 2
+                continue
+            if a.startswith("-u") and len(a) > 2:
+                unset.append(a[2:])
+                idx += 1
+                continue
+            if a.startswith("--unset="):
+                unset.append(a[len("--unset=") :])
+                idx += 1
                 continue
             if a == "--":
                 idx += 1
@@ -36,9 +48,13 @@ class Command_env(HoneyPotCommand):
 
         rest = self.args[idx:]
         if not rest:
-            merged = {
-                k: v for k, v in self.environ.items() if k in self.exported
-            }
+            merged = (
+                {}
+                if ignore_env
+                else {k: v for k, v in self.environ.items() if k in self.exported}
+            )
+            for name in unset:
+                merged.pop(name, None)
             merged.update(overrides)
             for name, val in merged.items():
                 self.write(f"{name}={val}\n")
@@ -55,8 +71,18 @@ class Command_env(HoneyPotCommand):
             self.exit()
             return
 
-        saved = {k: self.environ.get(k) for k in overrides}
+        # The child sees the modified environment; this shell's is restored
+        # once it has started.
+        saved_env = dict(self.environ)
+        saved_exported = set(self.exported)
+        if ignore_env:
+            self.environ.clear()
+            self.exported.clear()
+        for name in unset:
+            self.environ.pop(name, None)
+            self.exported.discard(name)
         self.environ.update(overrides)
+        self.exported.update(overrides)
         try:
             pp = PipeProtocol(
                 self.protocol,
@@ -71,11 +97,10 @@ class Command_env(HoneyPotCommand):
             pp.argv0 = cmd
             self.exec_command(pp, cmdclass, *rest[1:])
         finally:
-            for k, old in saved.items():
-                if old is None:
-                    self.environ.pop(k, None)
-                else:
-                    self.environ[k] = old
+            self.environ.clear()
+            self.environ.update(saved_env)
+            self.exported.clear()
+            self.exported.update(saved_exported)
 
 
 commands["/usr/bin/env"] = Command_env

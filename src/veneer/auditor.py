@@ -33,7 +33,16 @@ def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> Audi
         summary.missing_paths.append(canaries_path)
     elif canaries_path:
         data = json.loads(canaries_path.read_text(encoding="utf-8"))
-        for name, token in (data.get("tokens") or {}).items():
+        tokens = dict(data.get("tokens") or {})
+        # canary_domain/sensor_tag are lookup metadata, not secrets: the bare zone or
+        # an 8-hex tag would match unrelated events. The per-sensor callback hosts are
+        # the real tripwires (an attacker curl-ing one from the shell is a hit).
+        tokens.pop("canary_domain", None)
+        tokens.pop("sensor_tag", None)
+        callbacks = tokens.pop("callback_hosts", None)
+        if isinstance(callbacks, dict):
+            tokens.update({f"callback_{k}": v for k, v in callbacks.items()})
+        for name, token in tokens.items():
             if isinstance(token, str) and token:
                 canary_tokens[token] = name
 

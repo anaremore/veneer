@@ -11,7 +11,9 @@ in-memory virtual filesystem and simulated process table:
 from __future__ import annotations
 
 import gzip
+import io
 import posixpath
+import shlex
 import stat as pystat
 import time
 import zlib
@@ -65,6 +67,23 @@ _STAT_DEFAULT_DEVICE = _STAT_DEFAULT.replace(
     "Links: %h\n", "Links: %-5h Device type: %t,%T\n"
 )
 _STAT_TERSE = "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n"
+
+# Upper bound on printf-style field widths such as stat -c '%999999999n'.
+_MAX_FIELD_WIDTH = 4096
+# Upper bound on gzip/gunzip/zcat output, so a small gzip bomb cannot
+# exhaust memory.
+_MAX_DECOMPRESS = 16 * 1024 * 1024
+# Upper bound on the commands one xargs -I run starts.
+_XARGS_MAX_ITEMS = 1024
+
+
+def _gunzip_bounded(raw: bytes) -> bytes:
+    """Decompress gzip data, refusing output larger than _MAX_DECOMPRESS."""
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+        out = gz.read(_MAX_DECOMPRESS + 1)
+    if len(out) > _MAX_DECOMPRESS:
+        raise ValueError("decompressed data too large")
+    return out
 
 
 def _mount_of(path: str) -> tuple[str, int]:
@@ -318,8 +337,8 @@ def _apply_width(value: str, spec: str) -> str:
     numbers = spec.lstrip("-+ #0'")
     width_text, _, precision_text = numbers.partition(".")
     if precision_text:
-        value = value[: int(precision_text)]
-    width = int(width_text) if width_text else 0
+        value = value[: min(int(precision_text), _MAX_FIELD_WIDTH)]
+    width = min(int(width_text), _MAX_FIELD_WIDTH) if width_text else 0
     if len(value) >= width:
         return value
     if left:
@@ -464,7 +483,7 @@ class Command_pgrep(HoneyPotCommand):
                 continue
             if a.startswith("-") and len(a) > 1:
                 body = a[1:]
-                if self.kills and (body.isdigit() or body.upper().lstrip("SIG") in ("KILL", "TERM", "HUP", "INT", "QUIT", "USR1", "USR2", "STOP", "CONT")):
+                if self.kills and (body.isdigit() or body.upper().removeprefix("SIG") in ("KILL", "TERM", "HUP", "INT", "QUIT", "USR1", "USR2", "STOP", "CONT")):
                     signal = body
                     continue
                 for flag in body:
@@ -816,15 +835,29 @@ class Command_file(HoneyPotCommand):
 class Command_gzip(HoneyPotCommand):
     consumes_stdin = True
     decompress_default: bool = False
+    stdout_default: bool = False
 
     def call(self) -> None:
-        decompress = self.decompress_default or ("-d" in self.args)
-        to_stdout = "-c" in self.args or self.decompress_default
-        files = [a for a in self.args if not a.startswith("-") or a == "-"]
+        decompress = self.decompress_default
+        to_stdout = self.stdout_default
+        keep = False
+        files: list[str] = []
+        for a in self.args:
+            if a == "-" or not a.startswith("-"):
+                files.append(a)
+            elif a.startswith("--"):
+                decompress |= a in ("--decompress", "--uncompress")
+                to_stdout |= a in ("--stdout", "--to-stdout")
+                keep |= a == "--keep"
+            else:
+                # Short flags may be clustered: -dc, -cd, -dkf ...
+                decompress |= "d" in a[1:]
+                to_stdout |= "c" in a[1:]
+                keep |= "k" in a[1:]
         if not files:
             data = self.input_data or b""
             try:
-                out = gzip.decompress(data) if decompress else gzip.compress(data)
+                out = _gunzip_bounded(data) if decompress else gzip.compress(data)
                 self.writeBytes(out)
             except Exception:
                 self.errorWrite("gzip: stdin: not in gzip format\n")
@@ -836,9 +869,13 @@ class Command_gzip(HoneyPotCommand):
                 self.errorWrite(f"gzip: {f}: No such file or directory\n")
                 self.exit_code = 1
                 continue
+            if decompress and not to_stdout and not p.endswith(".gz"):
+                self.errorWrite(f"gzip: {f}: unknown suffix -- ignored\n")
+                self.exit_code = 2
+                continue
             raw = self.fs.file_contents(p)
             try:
-                out = gzip.decompress(raw) if decompress else gzip.compress(raw)
+                out = _gunzip_bounded(raw) if decompress else gzip.compress(raw)
             except Exception:
                 self.errorWrite(f"gzip: {f}: not in gzip format\n")
                 self.exit_code = 1
@@ -846,8 +883,8 @@ class Command_gzip(HoneyPotCommand):
             if to_stdout:
                 self.writeBytes(out)
             else:
-                dest = p[:-3] if (decompress and p.endswith(".gz")) else (p + ".gz")
-                dest_disp = f[:-3] if (decompress and f.endswith(".gz")) else (f + ".gz")
+                dest = p[:-3] if decompress else (p + ".gz")
+                dest_disp = f[:-3] if decompress else (f + ".gz")
                 try:
                     self.fs.mkfile(dest, self.user["uid"], self.user["gid"], len(out), 33188)
                 except fs.OperationNotPermitted:
@@ -858,10 +895,20 @@ class Command_gzip(HoneyPotCommand):
                 if fobj is not None:
                     fobj[fs.A_CONTENTS] = out
                     fobj[fs.A_SIZE] = len(out)
+                if not keep:
+                    try:
+                        self.fs.remove(p)
+                    except Exception:
+                        pass
 
 
 class Command_gunzip(Command_gzip):
     decompress_default = True
+
+
+class Command_zcat(Command_gzip):
+    decompress_default = True
+    stdout_default = True
 
 
 class Command_xargs(HoneyPotCommand):
@@ -869,19 +916,31 @@ class Command_xargs(HoneyPotCommand):
 
     def start(self) -> None:
         idx = 0
+        replace: str | None = None
         while idx < len(self.args) and self.args[idx].startswith("-"):
             opt = self.args[idx]
             idx += 1
-            if opt in ("-n", "-I", "-P", "-d") and idx < len(self.args):
+            if opt == "-I" and idx < len(self.args):
+                replace = self.args[idx]
+                idx += 1
+            elif opt.startswith("-I") and len(opt) > 2:
+                replace = opt[2:]
+            elif opt.startswith("--replace="):
+                replace = opt[len("--replace=") :]
+            elif opt in ("-n", "-P", "-d") and idx < len(self.args):
                 idx += 1
             elif opt == "--":
                 break
         cmd_parts = self.args[idx:] or ["echo"]
-        stdin_tokens = (self.input_data or b"").decode("utf-8", errors="replace").split()
-        if not stdin_tokens and "-r" in self.args:
+        text = (self.input_data or b"").decode("utf-8", errors="replace")
+        if replace is not None:
+            # -I: one command per input line, each placeholder substituted.
+            stdin_tokens = [ln.lstrip() for ln in text.splitlines() if ln.strip()]
+        else:
+            stdin_tokens = text.split()
+        if not stdin_tokens and ("-r" in self.args or replace is not None):
             self.exit()
             return
-        full_args = cmd_parts[1:] + stdin_tokens
         cmd = cmd_parts[0]
         cmdclass = self.protocol.getCommand(
             cmd, self.environ.get("PATH", "").split(":"), self.cwd
@@ -891,6 +950,33 @@ class Command_xargs(HoneyPotCommand):
             self.exit_code = 127
             self.exit()
             return
+        if replace is not None:
+            invocations = [
+                [part.replace(replace, item) for part in cmd_parts]
+                for item in stdin_tokens[:_XARGS_MAX_ITEMS]
+            ]
+            if len(invocations) > 1:
+                # Several commands run in sequence through a quoted sh -c
+                # script, so items are passed literally, never re-parsed.
+                shclass = self.protocol.getCommand("sh", ["/bin"], self.cwd)
+                if shclass:
+                    script = "\n".join(shlex.join(argv) for argv in invocations)
+                    sh_args = ["-c", script]
+                    pp = PipeProtocol(
+                        self.protocol,
+                        shclass,
+                        sh_args,
+                        b"",
+                        self.pp.targets,
+                        cwd=self.cwd,
+                        user=self.user,
+                    )
+                    pp.argv0 = "sh"
+                    self.exec_command(pp, shclass, *sh_args)
+                    return
+            full_args = invocations[0][1:]
+        else:
+            full_args = cmd_parts[1:] + stdin_tokens
         pp = PipeProtocol(
             self.protocol,
             cmdclass,
@@ -917,7 +1003,7 @@ for _name, _cls in (
     ("file", Command_file),
     ("gzip", Command_gzip),
     ("gunzip", Command_gunzip),
-    ("zcat", Command_gunzip),
+    ("zcat", Command_zcat),
     ("xargs", Command_xargs),
 ):
     commands[_name] = _cls

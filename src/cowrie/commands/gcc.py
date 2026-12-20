@@ -161,7 +161,6 @@ compilation terminated.\n"""
 
         # Generate version number
         version = ".".join([str(v) for v in Command_gcc.APP_VERSION[:3]])
-        version_short = ".".join([str(v) for v in Command_gcc.APP_VERSION[:2]])
 
         if short:
             data = f"""{Command_gcc.APP_NAME} (Ubuntu {version}-1ubuntu1~22.04) {version}
@@ -193,10 +192,6 @@ gcc version {version} (Ubuntu {version}-1ubuntu1~22.04)"""
                 data = data + Command_gcc.RANDOM_DATA[::-1]
             else:
                 data = data + Command_gcc.RANDOM_DATA
-
-        # Write random data
-        with open(safeoutfile, "wb") as f:
-            f.write(data)
 
         # Output file
         orig_outfile = outfile

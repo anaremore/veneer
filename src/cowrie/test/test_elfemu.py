@@ -17,6 +17,17 @@ from cowrie.test.fake_server import FakeAvatar, FakeServer
 from cowrie.test.fake_transport import FakeTransport
 
 os.environ["COWRIE_HONEYPOT_DATA_PATH"] = "data"
+
+
+def _threads_inline():
+    """Run deferToThread work inline: unit tests have no running reactor."""
+    from unittest.mock import patch
+
+    from twisted.internet import defer, threads
+
+    return patch.object(
+        threads, "deferToThread", side_effect=lambda f, *a, **kw: defer.maybeDeferred(f, *a, **kw)
+    )
 os.environ["COWRIE_SHELL_FILESYSTEM"] = "src/cowrie/data/fs.pickle"
 
 
@@ -251,7 +262,7 @@ class ElfEmuTests(unittest.TestCase):
         assert node is not None
         node[fsmod.A_CONTENTS] = elf
         tr = FakeTransport("", "31337")
-        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket):
+        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket), _threads_inline():
             proto.makeConnection(tr)
         out = tr.value()
         proto.connectionLost()
@@ -610,7 +621,7 @@ class ElfEmuTests(unittest.TestCase):
         assert node is not None
         node[fsmod.A_CONTENTS] = elf
         tr = FakeTransport("", "31337")
-        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket):
+        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket), _threads_inline():
             proto.makeConnection(tr)
         proto.connectionLost()
 
@@ -677,7 +688,7 @@ class ElfEmuTests(unittest.TestCase):
         node = proto.fs.getfile("/tmp/evprobe")
         assert node is not None
         node[fsmod.A_CONTENTS] = elf
-        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket):
+        with patch.object(elfemu, "emulate_via_socket", side_effect=fake_via_socket), _threads_inline():
             proto.lineReceived(b"/tmp/evprobe\n")
         proto.connectionLost()
 
@@ -690,6 +701,152 @@ class ElfEmuTests(unittest.TestCase):
         self.assertEqual(ev["exit_code"], 0)
         # Must be cleanly JSON-serialisable for cowrie.json
         json.dumps(ev)
+
+
+
+_EXIT_WITH_EAX = b"\x89\xc7" b"\xb8\x3c\x00\x00\x00" b"\x0f\x05"  # mov edi,eax; exit(edi)
+_EXIT_IF_RAX_EQ = (  # sete dil; movzx edi,dil; exit(edi)
+    b"\x40\x0f\x94\xc7" b"\x40\x0f\xb6\xff" b"\xb8\x3c\x00\x00\x00" b"\x0f\x05"
+)
+
+
+class ElfEmuHardeningTests(unittest.TestCase):
+    """Guest-controlled sizes, pointers and offsets must never crash or
+    exhaust the emulator: they fail the way Linux fails them."""
+
+    def test_huge_pt_load_memsz_is_rejected_before_mapping(self) -> None:
+        elf = bytearray(_make_elf64(b"\xf4"))
+        struct.pack_into("<Q", elf, 64 + 40, 1 << 40)  # p_memsz = 1 TiB
+        res = elfemu.emulate_elf(bytes(elf))
+        self.assertEqual(res.status, "error")
+        self.assertTrue(res.error.startswith("load_failed"), res.error)
+
+    def test_oversized_argv_is_rejected(self) -> None:
+        res = elfemu.emulate_elf(_make_elf64(b"\xf4"), argv=["x" * (elfemu.MAX_ARGENV_BYTES + 1)])
+        self.assertEqual(res.error, "load_failed:argv_envp_too_large")
+
+    def test_mmap_beyond_guest_budget_returns_enomem(self) -> None:
+        mmap_16m = (
+            b"\xb8\x09\x00\x00\x00"  # mov eax, 9 (mmap)
+            b"\x31\xff"  # xor edi, edi
+            b"\xbe\x00\x00\x00\x01"  # mov esi, 16 MiB
+            b"\x0f\x05"
+        )
+        res = elfemu.emulate_elf(_make_elf64(mmap_16m * 2 + _EXIT_WITH_EAX))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, (-12) & 0xFF)  # second mmap: -ENOMEM
+
+    def test_mmap_hint_overlapping_a_mapping_is_relocated(self) -> None:
+        code = (
+            b"\xb8\x09\x00\x00\x00"  # mov eax, 9 (mmap)
+            b"\xbf\x00\x00\x40\x00"  # mov edi, 0x400000 (the ELF image)
+            b"\xbe\x00\x10\x00\x00"  # mov esi, 0x1000
+            b"\x0f\x05"
+            b"\x48\x3d\x00\x00\x40\x00"  # cmp rax, 0x400000
+            + _EXIT_IF_RAX_EQ
+        )
+        res = elfemu.emulate_elf(_make_elf64(code))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 0)
+
+    def test_bad_syscall_pointer_returns_efault(self) -> None:
+        code = (
+            b"\xb8\x3f\x00\x00\x00"  # mov eax, 63 (uname)
+            b"\xbf\x10\x00\x00\x00"  # mov edi, 0x10 (unmapped)
+            b"\x0f\x05" + _EXIT_WITH_EAX
+        )
+        res = elfemu.emulate_elf(_make_elf64(code))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, (-14) & 0xFF)
+
+    def test_lseek_offset_is_signed(self) -> None:
+        code = (
+            b"\xb8\x02\x00\x00\x00"  # mov eax, 2 (open)
+            b"\x48\x8d\x3d\x2c\x00\x00\x00"  # lea rdi, [rip+44] -> path
+            b"\x31\xf6"  # xor esi, esi
+            b"\x0f\x05"
+            b"\x89\xc7"  # mov edi, eax (fd)
+            b"\x48\xc7\xc6\xfe\xff\xff\xff"  # mov rsi, -2
+            b"\xba\x02\x00\x00\x00"  # mov edx, 2 (SEEK_END)
+            b"\xb8\x08\x00\x00\x00"  # mov eax, 8 (lseek)
+            b"\x0f\x05"
+            b"\x48\x83\xf8\x04"  # cmp rax, 4
+            + _EXIT_IF_RAX_EQ
+        )
+        res = elfemu.emulate_elf(_make_elf64(code, b"/tmp/f\x00"), vfiles={"/tmp/f": b"abcdef"})
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(res.exit_code, 1)
+
+    def test_sockaddr_uses_linux_af_inet6(self) -> None:
+        raw = struct.pack("<H", 10) + struct.pack("!H", 443) + bytes(4) + bytes(15) + b"\x01"
+        self.assertEqual(elfemu._parse_sockaddr(raw), "[::1]:443")
+
+    def test_daemon_answers_busy_without_reading_payload(self) -> None:
+        import importlib.util
+        import socket
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[3] / "scripts" / "elf_emu_daemon.py"
+        spec = importlib.util.spec_from_file_location("elf_emu_daemon", path)
+        assert spec is not None and spec.loader is not None
+        daemon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(daemon)
+
+        client, server = socket.socketpair()
+        self.addCleanup(client.close)
+        self.assertTrue(daemon._EMU_LOCK.acquire(blocking=False))
+        try:
+            # The client never sends: a daemon that buffered the request
+            # before checking capacity would sit in recv() here.
+            daemon._handle_client(server)
+        finally:
+            daemon._EMU_LOCK.release()
+        client.settimeout(1.0)
+        reply = elfemu.EmuResult.from_dict(__import__("json").loads(client.recv(65536)))
+        self.assertEqual(reply.status, "busy")
+
+    def test_protocol_emulation_runs_off_the_reactor_thread(self) -> None:
+        from unittest.mock import patch
+
+        from twisted.internet import defer, threads
+
+        from cowrie.shell.protocol import HoneyPotInteractiveProtocol
+
+        msg = b"late\n"
+        code = (
+            b"\xb8\x01\x00\x00\x00\xbf\x01\x00\x00\x00"
+            b"\x48\x8d\x35\x13\x00\x00\x00"
+            + struct.pack("<BI", 0xBA, len(msg))
+            + b"\x0f\x05\xb8\x3c\x00\x00\x00\xbf\x00\x00\x00\x00\x0f\x05"
+        )
+        elf = _make_elf64(code, msg)
+        proto = HoneyPotInteractiveProtocol(FakeAvatar(FakeServer()))
+        tr = FakeTransport("", "31337")
+        proto.makeConnection(tr)
+        self.addCleanup(proto.connectionLost)
+        proto.fs._ensure_private_fs()
+        proto.fs.mkfile("/tmp/slow", 0, 0, len(elf), stat.S_IFREG | 0o755)
+        node = proto.fs.getfile("/tmp/slow")
+        assert node is not None
+        node[fsmod.A_CONTENTS] = elf
+        tr.clear()
+
+        pending: list[tuple[defer.Deferred[elfemu.EmuResult], bytes]] = []
+
+        def fake_defer(func: object, raw: bytes, **kw: object) -> defer.Deferred[elfemu.EmuResult]:
+            d: defer.Deferred[elfemu.EmuResult] = defer.Deferred()
+            pending.append((d, raw))
+            return d
+
+        with patch.object(threads, "deferToThread", side_effect=fake_defer):
+            proto.lineReceived(b"/tmp/slow\n")
+        # The command is waiting on the daemon; the prompt has not come back.
+        self.assertEqual(len(pending), 1)
+        self.assertNotIn(b"# ", tr.value())
+        d, raw = pending[0]
+        d.callback(elfemu.emulate_elf(raw))
+        self.assertTrue(tr.value().startswith(msg), tr.value())
+        self.assertTrue(tr.value().endswith(b"# "), tr.value())
 
 
 if __name__ == "__main__":

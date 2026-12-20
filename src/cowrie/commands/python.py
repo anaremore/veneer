@@ -19,6 +19,33 @@ from cowrie.shell.command import HoneyPotCommand
 
 commands = {}
 
+# Bounds for the tiny print() evaluator: attacker input must not be able to
+# build huge ints or strings (e.g. print(9**9**9) or print('a'*10**9)).
+_MAX_SEQ_LEN = 65536
+_MAX_INT_BITS = 4096
+_MAX_OUTPUT = 65536
+
+
+def _bounded_mul(left: Any, right: Any) -> Any:
+    for seq, n in ((left, right), (right, left)):
+        if isinstance(seq, str) and isinstance(n, int):
+            if len(seq) * max(n, 0) > _MAX_SEQ_LEN:
+                raise ValueError("sequence too long")
+            return operator.mul(left, right)
+    if isinstance(left, int) and isinstance(right, int):
+        if left.bit_length() + right.bit_length() > _MAX_INT_BITS:
+            raise ValueError("integer too large")
+    return operator.mul(left, right)
+
+
+def _bounded_pow(base: Any, exp: Any) -> Any:
+    if isinstance(exp, (int, float)) and abs(exp) > 100:
+        raise ValueError("exponent too large")
+    if isinstance(base, int) and isinstance(exp, int) and exp > 0:
+        if base.bit_length() > _MAX_INT_BITS or base.bit_length() * exp > _MAX_INT_BITS:
+            raise ValueError("integer too large")
+    return operator.pow(base, exp)
+
 
 class Command_python(HoneyPotCommand):
     def version(self) -> None:
@@ -65,14 +92,19 @@ class Command_python(HoneyPotCommand):
 
     @staticmethod
     def _safe_eval_node(node: ast.AST) -> Any:
+        def _bounded_mod(left: Any, right: Any) -> Any:
+            if isinstance(left, str):
+                raise ValueError("unsupported")
+            return operator.mod(left, right)
+
         bin_ops = {
             ast.Add: operator.add,
             ast.Sub: operator.sub,
-            ast.Mult: operator.mul,
+            ast.Mult: _bounded_mul,
             ast.Div: operator.truediv,
             ast.FloorDiv: operator.floordiv,
-            ast.Mod: operator.mod,
-            ast.Pow: operator.pow,
+            ast.Mod: _bounded_mod,
+            ast.Pow: _bounded_pow,
         }
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool)):
             return node.value
@@ -82,9 +114,17 @@ class Command_python(HoneyPotCommand):
         if isinstance(node, ast.BinOp) and type(node.op) in bin_ops:
             left = Command_python._safe_eval_node(node.left)
             right = Command_python._safe_eval_node(node.right)
-            if isinstance(node.op, ast.Pow) and isinstance(right, (int, float)) and abs(right) > 100:
-                raise ValueError("exponent too large")
-            return bin_ops[type(node.op)](left, right)
+            for v in (left, right):
+                if isinstance(v, int) and v.bit_length() > _MAX_INT_BITS:
+                    raise ValueError("integer too large")
+                if isinstance(v, str) and len(v) > _MAX_SEQ_LEN:
+                    raise ValueError("sequence too long")
+            result = bin_ops[type(node.op)](left, right)
+            if isinstance(result, int) and result.bit_length() > _MAX_INT_BITS:
+                raise ValueError("integer too large")
+            if isinstance(result, str) and len(result) > _MAX_SEQ_LEN:
+                raise ValueError("sequence too long")
+            return result
         raise ValueError("unsupported")
 
     def _eval_safe_prints(self, code: str) -> None:
@@ -101,7 +141,7 @@ class Command_python(HoneyPotCommand):
             ):
                 try:
                     vals = [str(self._safe_eval_node(a)) for a in stmt.value.args]
-                    self.write(" ".join(vals) + "\n")
+                    self.write(" ".join(vals)[:_MAX_OUTPUT] + "\n")
                 except Exception:
                     return
 

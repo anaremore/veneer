@@ -47,10 +47,17 @@ class Command_top(HoneyPotCommand):
         from cowrie.commands.uptime import load_text, users_text
 
         show_args = "-c" in self.args or any(a.startswith("-") and "c" in a[1:] and not a.startswith("--") for a in self.args)
-        limit = 0
+        # -n N is the number of frames to show, not a row limit: with it (or
+        # in batch mode) top prints the whole table instead of one screenful.
+        batch = any(
+            a in ("-b", "--batch") or (a.startswith("-") and not a.startswith("--") and "b" in a[1:] and not a[1:].isdigit())
+            for a in self.args
+        )
         for i, a in enumerate(self.args):
             if a == "-n" and i + 1 < len(self.args) and self.args[i + 1].isdigit():
-                limit = int(self.args[i + 1])
+                batch = True
+            elif a.startswith("-n") and a[2:].isdigit():
+                batch = True
         rows = process_table(self)
         nproc = procfs.cpu_count(self.fs)
         running = [r for r in rows if r["stat"].startswith("R")]
@@ -86,9 +93,7 @@ class Command_top(HoneyPotCommand):
         from cowrie.shell.jobs import top_time
 
         ordered = sorted(rows, key=lambda r: (-r["cpu"], r["pid"]))
-        if limit:
-            ordered = ordered[:limit]
-        else:
+        if not batch:
             try:
                 height = int(self.protocol.user.windowSize[0])
             except (AttributeError, IndexError, TypeError, ValueError):

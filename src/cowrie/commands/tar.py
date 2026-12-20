@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import bz2
+import gzip
 import io
+import lzma
 import posixpath
 import tarfile
 
@@ -15,6 +18,40 @@ from cowrie.shell.command import HoneyPotCommand
 from cowrie.shell.fs import A_REALFILE, FileNotFound, OperationNotPermitted
 
 commands = {}
+
+# Archives are decompressed into memory under these bounds, so a small
+# compressed bomb cannot burn CPU or RAM while tar walks its members.
+_MAX_TAR_BYTES = 64 * 1024 * 1024
+_MAX_TAR_MEMBERS = 10000
+
+
+class _TooLarge(Exception):
+    pass
+
+
+def _open_bounded(raw: bytes) -> tarfile.TarFile | None:
+    """Open a (possibly compressed) tar archive held in memory, decompressing
+    at most _MAX_TAR_BYTES. Returns None when it is not a tar archive."""
+    opener = None
+    if raw.startswith(b"\x1f\x8b"):
+        opener = gzip.open
+    elif raw.startswith(b"BZh"):
+        opener = bz2.open
+    elif raw.startswith(b"\xfd7zXZ\x00"):
+        opener = lzma.open
+    data = raw
+    if opener is not None:
+        try:
+            with opener(io.BytesIO(raw), "rb") as fh:
+                data = fh.read(_MAX_TAR_BYTES + 1)
+        except Exception:
+            return None
+    if len(data) > _MAX_TAR_BYTES:
+        raise _TooLarge
+    try:
+        return tarfile.open(fileobj=io.BytesIO(data), mode="r:")
+    except Exception:
+        return None
 
 
 class Command_tar(HoneyPotCommand):
@@ -101,34 +138,32 @@ class Command_tar(HoneyPotCommand):
         t = None
         if hpf[A_REALFILE]:
             try:
-                t = tarfile.open(hpf[A_REALFILE])
-            except Exception:
-                t = None
-            if t is None:
-                try:
-                    with open(hpf[A_REALFILE], "rb") as fh:
-                        is_empty = len(fh.read(1)) == 0
-                except OSError:
-                    is_empty = False
-                self._report_bad_archive(use_gzip, is_empty)
-                return
+                with open(hpf[A_REALFILE], "rb") as fh:
+                    raw = fh.read(_MAX_TAR_BYTES + 1)
+            except OSError:
+                raw = b""
         else:
             try:
                 raw = self.fs.file_contents(path)
             except (FileNotFound, IsADirectoryError):
                 raw = b""
+        try:
             if raw:
-                try:
-                    t = tarfile.open(fileobj=io.BytesIO(raw))
-                except Exception:
-                    t = None
-            if t is None:
-                self._report_bad_archive(use_gzip, len(raw) == 0)
-                return
+                t = _open_bounded(raw)
+        except _TooLarge:
+            self.errorWrite("tar: Error is not recoverable: exiting now\n")
+            self.exit_code = 2
+            return
+        if t is None:
+            self._report_bad_archive(use_gzip, len(raw) == 0)
+            return
 
         had_error = False
         try:
-            for f in t:
+            for count, f in enumerate(t):
+                if count >= _MAX_TAR_MEMBERS:
+                    had_error = True
+                    break
                 dest = self.fs.resolve_path(f.name.strip("/"), self.cwd)
                 if verbose:
                     self.write(f"{f.name}\n")

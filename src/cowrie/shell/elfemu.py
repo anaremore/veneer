@@ -41,6 +41,15 @@ MAX_STDOUT_BYTES = 65536
 DEFAULT_MAX_INSNS = 5_000_000
 DEFAULT_TIMEOUT_US = 2_000_000  # 2.0 s
 DEFAULT_SOCKET_PATH = "/run/cowrie-elf-emu/emu.sock"
+# Cumulative cap on guest pages mapped by PT_LOAD, stack, brk and mmap, so a
+# crafted p_memsz or allocation loop cannot exhaust the 192M daemon.
+MAX_GUEST_MEM_BYTES = 32 * 1024 * 1024
+# Cap on argv/envp string bytes copied onto the initial guest stack.
+MAX_ARGENV_BYTES = 64 * 1024
+
+# Linux address-family numbers (host socket.* constants differ on non-Linux).
+_LINUX_AF_INET = 2
+_LINUX_AF_INET6 = 10
 
 # Explicit Linux errno values (independent of host OS)
 _EPERM = 1
@@ -66,6 +75,10 @@ _DT_REG = 8
 _DT_LNK = 10
 
 _HEAVY_RUNTIME_MARKERS = (b"Go build", b"go.buildid", b"rustc", b"/rustc/")
+
+
+class _GuestMemError(Exception):
+    """A mapping request exceeds the guest memory budget or address space."""
 
 
 @dataclass
@@ -179,6 +192,10 @@ def _align_up(addr: int, page: int = 0x1000) -> int:
     return (addr + page - 1) & ~(page - 1)
 
 
+def word_sz_for(is_64: bool) -> int:
+    return 8 if is_64 else 4
+
+
 def _read_cstr(mu: Any, addr: int, limit: int = 4096) -> str:
     if addr == 0:
         return ""
@@ -200,11 +217,11 @@ def _parse_sockaddr(raw: bytes) -> str:
     if len(raw) < 2:
         return ""
     (family,) = struct.unpack("<H", raw[:2])
-    if family == socket.AF_INET and len(raw) >= 8:
+    if family == _LINUX_AF_INET and len(raw) >= 8:
         (port,) = struct.unpack("!H", raw[2:4])
         ip = socket.inet_ntop(socket.AF_INET, raw[4:8])
         return f"{ip}:{port}"
-    if family == socket.AF_INET6 and len(raw) >= 24:
+    if family == _LINUX_AF_INET6 and len(raw) >= 24:
         (port,) = struct.unpack("!H", raw[2:4])
         ip = socket.inet_ntop(socket.AF_INET6, raw[8:24])
         return f"[{ip}]:{port}"
@@ -442,6 +459,7 @@ def emulate_elf(
         e_entry, e_phoff = struct.unpack("<QQ", raw[24:40])
         e_phentsize, e_phnum = struct.unpack("<HH", raw[54:58])
         load_bias = 0x555555554000 if e_type == ET_DYN else 0
+        addr_limit = 1 << 47
         stack_top = 0x7FFFFFFFE000
         stack_size = 0x100000
         mmap_cursor = [0x7F0000000000]
@@ -449,15 +467,33 @@ def emulate_elf(
         e_entry, e_phoff = struct.unpack("<II", raw[24:32])
         e_phentsize, e_phnum = struct.unpack("<HH", raw[42:46])
         load_bias = 0x08048000 if e_type == ET_DYN else 0
+        addr_limit = 1 << 32
         stack_top = 0xBFFFE000
         stack_size = 0x100000
         mmap_cursor = [0xB7000000]
 
     mapped_pages: set[int] = set()
 
-    def ensure_mapped(addr: int, size: int) -> None:
+    def _range_pages(addr: int, size: int) -> tuple[int, int]:
         start = _align_down(addr)
         end = _align_up(addr + max(1, size))
+        if addr < 0 or size < 0 or end > addr_limit or end - start > MAX_GUEST_MEM_BYTES:
+            raise _GuestMemError(f"bad_range:0x{addr:x}+0x{size:x}")
+        return start, end
+
+    def range_is_free(addr: int, size: int) -> bool:
+        try:
+            start, end = _range_pages(addr, size)
+        except _GuestMemError:
+            return False
+        return all(p not in mapped_pages for p in range(start, end, 0x1000))
+
+    def ensure_mapped(addr: int, size: int) -> None:
+        """Map [addr, addr+size) or raise _GuestMemError before touching Unicorn."""
+        start, end = _range_pages(addr, size)
+        new_pages = sum(1 for p in range(start, end, 0x1000) if p not in mapped_pages)
+        if (len(mapped_pages) + new_pages) * 0x1000 > MAX_GUEST_MEM_BYTES:
+            raise _GuestMemError("guest_mem_budget")
         cur = start
         while cur < end:
             if cur not in mapped_pages:
@@ -472,75 +508,82 @@ def emulate_elf(
             else:
                 cur += 0x1000
 
-    max_vaddr = 0
-    for i in range(min(e_phnum, 64)):
-        off = e_phoff + i * e_phentsize
-        if is_64:
-            if off + 56 > len(raw):
-                break
-            p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = (
-                struct.unpack("<IIQQQQQQ", raw[off : off + 56])
-            )
-        else:
-            if off + 32 > len(raw):
-                break
-            p_type, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_flags, _p_align = (
-                struct.unpack("<IIIIIIII", raw[off : off + 32])
-            )
-        if p_type != PT_LOAD or p_memsz == 0:
-            continue
-        vaddr = p_vaddr + load_bias
-        ensure_mapped(vaddr, p_memsz)
-        if p_filesz > 0 and p_offset < len(raw):
-            seg = raw[p_offset : p_offset + p_filesz]
-            mu.mem_write(vaddr, seg)
-        max_vaddr = max(max_vaddr, vaddr + p_memsz)
-
-    brk_cur = [_align_up(max(max_vaddr, 0x600000))]
-    ensure_mapped(brk_cur[0], 0x20000)
-
-    # Map stack and build initial Linux argv/envp/auxv layout
-    ensure_mapped(stack_top - stack_size, stack_size)
     argv_list = [a.encode("utf-8", "surrogateescape") for a in (argv or ["./prog"])]
     envp_list = [
         e.encode("utf-8", "surrogateescape")
         for e in (envp or ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f"HOME={cwd}"])
     ]
+    argenv_bytes = sum(len(s) + 1 + word_sz_for(is_64) for s in (*argv_list, *envp_list))
+    if argenv_bytes > MAX_ARGENV_BYTES:
+        return EmuResult("error", error="load_failed:argv_envp_too_large")
 
-    sp = stack_top - 0x200
-    rand_addr = sp
-    mu.mem_write(rand_addr, hashlib.sha256(raw[:256]).digest()[:16])
+    max_vaddr = 0
+    try:
+        for i in range(min(e_phnum, 64)):
+            off = e_phoff + i * e_phentsize
+            if is_64:
+                if off + 56 > len(raw):
+                    break
+                p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = (
+                    struct.unpack("<IIQQQQQQ", raw[off : off + 56])
+                )
+            else:
+                if off + 32 > len(raw):
+                    break
+                p_type, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_flags, _p_align = (
+                    struct.unpack("<IIIIIIII", raw[off : off + 32])
+                )
+            if p_type != PT_LOAD or p_memsz == 0:
+                continue
+            vaddr = p_vaddr + load_bias
+            ensure_mapped(vaddr, p_memsz)
+            if p_filesz > 0 and p_offset < len(raw):
+                seg = raw[p_offset : p_offset + min(p_filesz, p_memsz)]
+                mu.mem_write(vaddr, seg)
+            max_vaddr = max(max_vaddr, vaddr + p_memsz)
 
-    def push_bytes(b: bytes) -> int:
-        nonlocal sp
-        sp -= len(b)
-        mu.mem_write(sp, b)
-        return sp
+        brk_cur = [_align_up(max(max_vaddr, 0x600000))]
+        ensure_mapped(brk_cur[0], 0x20000)
 
-    argv_ptrs = [push_bytes(a + b"\x00") for a in argv_list]
-    envp_ptrs = [push_bytes(e + b"\x00") for e in envp_list]
+        # Map stack and build initial Linux argv/envp/auxv layout
+        ensure_mapped(stack_top - stack_size, stack_size)
 
-    word_fmt = "<Q" if is_64 else "<I"
-    word_sz = 8 if is_64 else 4
-    sp &= ~0xF
+        sp = stack_top - 0x200
+        rand_addr = sp
+        mu.mem_write(rand_addr, hashlib.sha256(raw[:256]).digest()[:16])
 
-    auxv = [
-        (6, 0x1000),  # AT_PAGESZ
-        (11, uid),  # AT_UID
-        (12, uid),  # AT_EUID
-        (13, gid),  # AT_GID
-        (14, gid),  # AT_EGID
-        (23, 0),  # AT_SECURE
-        (25, rand_addr),  # AT_RANDOM
-        (0, 0),  # AT_NULL
-    ]
-    words: list[int] = [len(argv_ptrs), *argv_ptrs, 0, *envp_ptrs, 0]
-    for k, v in auxv:
-        words.extend((k, v))
-    if (len(words) * word_sz) % 16 != 0:
-        sp -= word_sz
-    sp -= len(words) * word_sz
-    mu.mem_write(sp, b"".join(struct.pack(word_fmt, w) for w in words))
+        def push_bytes(b: bytes) -> int:
+            nonlocal sp
+            sp -= len(b)
+            mu.mem_write(sp, b)
+            return sp
+
+        argv_ptrs = [push_bytes(a + b"\x00") for a in argv_list]
+        envp_ptrs = [push_bytes(e + b"\x00") for e in envp_list]
+
+        word_fmt = "<Q" if is_64 else "<I"
+        word_sz = word_sz_for(is_64)
+        sp &= ~0xF
+
+        auxv = [
+            (6, 0x1000),  # AT_PAGESZ
+            (11, uid),  # AT_UID
+            (12, uid),  # AT_EUID
+            (13, gid),  # AT_GID
+            (14, gid),  # AT_EGID
+            (23, 0),  # AT_SECURE
+            (25, rand_addr),  # AT_RANDOM
+            (0, 0),  # AT_NULL
+        ]
+        words: list[int] = [len(argv_ptrs), *argv_ptrs, 0, *envp_ptrs, 0]
+        for k, v in auxv:
+            words.extend((k, v))
+        if (len(words) * word_sz) % 16 != 0:
+            sp -= word_sz
+        sp -= len(words) * word_sz
+        mu.mem_write(sp, b"".join(struct.pack(word_fmt, w) for w in words))
+    except (UcError, _GuestMemError, struct.error) as exc:
+        return EmuResult("error", error=f"load_failed:{exc}")
 
     if is_64:
         mu.reg_write(UC_X86_REG_RSP, sp)
@@ -861,17 +904,32 @@ def emulate_elf(
             return -_EISDIR
         chunk = fdata[foff : foff + max(0, min(count, 65536))]
         if chunk:
-            mu.mem_write(buf_addr, chunk)
+            try:
+                mu.mem_write(buf_addr, chunk)
+            except UcError:
+                return -_EFAULT
             open_fds[fd] = (fpath, fdata, foff + len(chunk), None)
         return len(chunk)
 
-    def handle_lseek(fd: int, offset: int, whence: int) -> int:
+    def handle_lseek(fd: int, raw_offset: int, whence: int, bits: int) -> int:
         if fd not in open_fds:
             return -_EBADF
+        mask = (1 << bits) - 1
+        offset = raw_offset & mask
+        if offset >> (bits - 1):
+            offset -= 1 << bits
         fp, fd_data, foff, dir_entries = open_fds[fd]
         length = len(dir_entries) if dir_entries is not None else len(fd_data)
-        noff = offset if whence == 0 else (foff + offset if whence == 1 else length + offset)
-        noff = max(0, noff)
+        if whence == 0:
+            noff = offset
+        elif whence == 1:
+            noff = foff + offset
+        elif whence == 2:
+            noff = length + offset
+        else:
+            return -_EINVAL
+        if noff < 0:
+            return -_EINVAL
         open_fds[fd] = (fp, fd_data, noff, dir_entries)
         return noff
 
@@ -890,14 +948,37 @@ def emulate_elf(
         return 0
 
     def handle_mmap(addr: int, length: int) -> int:
-        length = _align_up(max(0x1000, min(length, 16 * 1024 * 1024)))
-        if addr and (addr % 0x1000 == 0):
+        if length == 0 or length > 16 * 1024 * 1024:
+            return -_EINVAL if length == 0 else -_ENOMEM
+        length = _align_up(length)
+        # Without MAP_FIXED the address is only a hint: honour it when it is
+        # page aligned and free, otherwise fall back to the mmap cursor.
+        if addr and addr % 0x1000 == 0 and range_is_free(addr, length):
             base = addr
         else:
-            mmap_cursor[0] -= length
-            base = _align_down(mmap_cursor[0])
-        ensure_mapped(base, length)
+            base = _align_down(mmap_cursor[0] - length)
+            if not range_is_free(base, length):
+                return -_ENOMEM
+        try:
+            ensure_mapped(base, length)
+        except _GuestMemError:
+            return -_ENOMEM
+        if base != addr:
+            mmap_cursor[0] = base
         return base
+
+    def handle_brk(new_brk: int) -> int:
+        if new_brk == 0 or new_brk < brk_cur[0]:
+            return brk_cur[0]
+        if new_brk - brk_cur[0] > 16 * 1024 * 1024:
+            return brk_cur[0]
+        try:
+            ensure_mapped(brk_cur[0], new_brk - brk_cur[0])
+        except _GuestMemError:
+            # Linux brk reports failure by returning the unchanged break.
+            return brk_cur[0]
+        brk_cur[0] = new_brk
+        return new_brk
 
     def dispatch_x86_64() -> None:
         nr = mu.reg_read(UC_X86_REG_RAX)
@@ -932,20 +1013,13 @@ def emulate_elf(
             else:
                 ret = -_EBADF
         elif nr == 8:  # lseek
-            ret = handle_lseek(a1, a2, a3)
+            ret = handle_lseek(a1, a2, a3, 64)
         elif nr == 9:  # mmap
             ret = handle_mmap(a1, a2)
         elif nr in (10, 11):  # mprotect / munmap
             ret = 0
         elif nr == 12:  # brk
-            if a1 == 0 or a1 < brk_cur[0]:
-                ret = brk_cur[0]
-            elif a1 - brk_cur[0] <= 16 * 1024 * 1024:
-                ensure_mapped(brk_cur[0], a1 - brk_cur[0])
-                brk_cur[0] = a1
-                ret = a1
-            else:
-                ret = -_ENOMEM
+            ret = handle_brk(a1)
         elif nr in (13, 14):  # rt_sigaction / rt_sigprocmask
             ret = 0
         elif nr == 16:  # ioctl
@@ -1092,7 +1166,7 @@ def emulate_elf(
                 mu.mem_write(a1, struct.pack("<I", t))
             ret = t
         elif nr == 19:  # lseek
-            ret = handle_lseek(a1, a2, a3)
+            ret = handle_lseek(a1, a2, a3, 32)
         elif nr == 20:  # getpid
             ret = pid
         elif nr in (24, 49, 199, 201):  # getuid / geteuid / getuid32 / geteuid32
@@ -1107,14 +1181,7 @@ def emulate_elf(
         elif nr in (47, 50, 200, 202):  # getgid / getegid / getgid32 / getegid32
             ret = gid
         elif nr == 45:  # brk
-            if a1 == 0 or a1 < brk_cur[0]:
-                ret = brk_cur[0]
-            elif a1 - brk_cur[0] <= 16 * 1024 * 1024:
-                ensure_mapped(brk_cur[0], a1 - brk_cur[0])
-                brk_cur[0] = a1
-                ret = a1
-            else:
-                ret = -_ENOMEM
+            ret = handle_brk(a1)
         elif nr == 85:  # readlink
             ret = handle_readlink(_read_cstr(mu, a1), a2, a3)
         elif nr in (106, 107, 195, 196):  # stat / lstat / stat64 / lstat64
@@ -1184,12 +1251,21 @@ def emulate_elf(
         _spoof_cpuid(uc, is_64)
         return 1
 
+    # Any guest pointer a syscall dereferences may be unmapped; Linux answers
+    # EFAULT instead of killing the process, so do the same for every handler
+    # (stat, readlink, read, uname, fstat, writev, getcwd, time, getrandom...).
     def hook_syscall(uc: Any, _user_data: Any) -> None:
-        dispatch_x86_64()
+        try:
+            dispatch_x86_64()
+        except (UcError, struct.error):
+            mu.reg_write(UC_X86_REG_RAX, -_EFAULT & 0xFFFFFFFFFFFFFFFF)
 
     def hook_intr(uc: Any, intno: int, _user_data: Any) -> None:
         if intno == 0x80:
-            dispatch_x86()
+            try:
+                dispatch_x86()
+            except (UcError, struct.error):
+                mu.reg_write(UC_X86_REG_EAX, -_EFAULT & 0xFFFFFFFF)
         else:
             uc.emu_stop()
 

@@ -737,15 +737,21 @@ def _expand_param_sub(value: str, operator: str, operand: str) -> str:
     ):
         return value
 
+    try:
+        regex = re.compile(regex_src, re.DOTALL)
+    except re.error:
+        # An invalid bracket expression such as [z-a] matches nothing in
+        # bash, so the value is left unchanged.
+        return value
+
     if operator == "/#":
-        m = re.match(regex_src, value, re.DOTALL)
+        m = regex.match(value)
         return (rep + value[m.end() :]) if m else value
 
     if operator == "/%":
         m = re.search(regex_src + r"\Z", value, re.DOTALL)
         return (value[: m.start()] + rep) if m else value
 
-    regex = re.compile(regex_src, re.DOTALL)
     if operator == "/":
         m = regex.match(value) if pattern.startswith("*") else regex.search(value)
         if m is None:

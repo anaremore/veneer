@@ -22,6 +22,8 @@ import functools
 import random
 import stat
 import time
+import types
+from collections.abc import Callable
 from typing import Any
 
 from cowrie.shell import fs
@@ -112,7 +114,10 @@ def cpu_list(cpus: int) -> str:
 
 def reading_process(protocol: Any) -> Any:
     """The process that is reading /proc/self: the top of the cmdstack.
-    A shell builtin runs inside its shell process, not as a child."""
+    A shell builtin runs inside its shell process, not as a child.
+
+    Raises IndexError when the session has no process left; callers reached
+    through ``session_generator`` get that case handled for them."""
     proc = protocol.cmdstack[-1]
     shell = getattr(proc, "shell", None)
     if (
@@ -530,8 +535,8 @@ def register_shell_proc(protocol: Any, shell: Any) -> None:
 
 
 def unregister_shell_proc(protocol: Any, shell: Any) -> None:
-    """Remove /proc/<shell.pid>/ and its generated_files entries when a nested
-    shell exits."""
+    """Remove /proc/<shell.pid>/ and its generated_files entries when a
+    shell exits or its session disconnects."""
     filesystem = getattr(protocol, "fs", None)
     if filesystem is None:
         return
@@ -544,6 +549,101 @@ def unregister_shell_proc(protocol: Any, shell: Any) -> None:
             filesystem.unlink_entry(entry, "/proc")
         except (ValueError, fs.FileNotFound):
             pass
+
+
+# Sessions from one source IP share a CowrieServer and so one filesystem and
+# one generated_files table. Callbacks that need a session therefore resolve
+# a live protocol when read instead of capturing the one that registered
+# them, so a disconnecting session never leaves the survivors (or an SFTP
+# reader) holding a torn-down protocol.
+
+
+def track_protocol(protocol: Any) -> None:
+    """Record ``protocol`` as a live session of its server."""
+    server = getattr(getattr(protocol, "user", None), "server", None)
+    if server is None:
+        return
+    live = getattr(server, "live_protocols", None)
+    if not isinstance(live, list):
+        live = []
+        server.live_protocols = live
+    if protocol not in live:
+        live.append(protocol)
+
+
+def untrack_protocol(protocol: Any, server: Any) -> None:
+    """Forget ``protocol`` once its connection is lost."""
+    live = getattr(server, "live_protocols", None)
+    if isinstance(live, list) and protocol in live:
+        live.remove(protocol)
+
+
+def _usable(protocol: Any, needs_process: bool) -> bool:
+    if getattr(protocol, "fs", None) is None or getattr(protocol, "user", None) is None:
+        return False
+    return bool(getattr(protocol, "cmdstack", None)) or not needs_process
+
+
+class _DetachedSession:
+    """Stands in for a session when none is live (e.g. an SFTP-only reader),
+    for generators that only need the machine: fs, hostname, boot time."""
+
+    def __init__(self, server: Any, origin: Any) -> None:
+        self.fs = server.fs
+        self.user = types.SimpleNamespace(server=server)
+        self.hostname = getattr(server, "hostname", "localhost")
+        self.cmdstack: list[Any] = []
+        self.terminal = None
+        self.last_pid = getattr(server, "last_pid", None) or getattr(origin, "last_pid", 4120)
+        self._origin = origin
+
+    def boot_time(self) -> float:
+        try:
+            return float(self._origin.boot_time())
+        except Exception:
+            return time.time()
+
+    def uptime(self) -> float:
+        return time.time() - self.boot_time()
+
+    def proc_uptime(self) -> bytes:
+        uptime = self.uptime()
+        cpus = cpu_count(self.fs)
+        return f"{uptime:.2f} {uptime * cpus * 0.97:.2f}\n".encode()
+
+    def proc_loadavg(self) -> bytes:
+        from cowrie.shell import jobs as jobmod
+
+        return jobmod.proc_loadavg(self.user.server, self.last_pid)
+
+
+def resolve_session(origin: Any, server: Any, needs_process: bool = False) -> Any:
+    """The session to answer a generated read with: ``origin`` while it is
+    live, else the newest live session on ``server``, else (for machine-wide
+    files) a detached stand-in, else None."""
+    if _usable(origin, needs_process):
+        return origin
+    for candidate in reversed(getattr(server, "live_protocols", None) or []):
+        if _usable(candidate, needs_process):
+            return candidate
+    if needs_process or getattr(server, "fs", None) is None:
+        return None
+    return _DetachedSession(server, origin)
+
+
+def session_generator(
+    protocol: Any, generate: Callable[[Any], bytes], needs_process: bool = False
+) -> Callable[[], bytes]:
+    """A generated_files callback running ``generate`` against a live session."""
+    server = protocol.user.server
+
+    def generated() -> bytes:
+        session = resolve_session(protocol, server, needs_process)
+        if session is None:
+            return b""
+        return generate(session)
+
+    return generated
 
 
 def kernel_hostname(protocol: Any) -> bytes:
@@ -578,7 +678,9 @@ def boot_id(protocol: Any) -> bytes:
     import uuid
 
     boot = int(protocol.boot_time()) if hasattr(protocol, "boot_time") else 0
-    digest = hashlib.sha256(f"{protocol.user.server.hostname}\0{boot}".encode()).digest()
+    server = getattr(getattr(protocol, "user", None), "server", None)
+    host = getattr(server, "hostname", None) or getattr(protocol, "hostname", "localhost")
+    digest = hashlib.sha256(f"{host}\0{boot}".encode()).digest()
     return f"{uuid.UUID(bytes=digest[:16], version=4)}\n".encode()
 
 

@@ -1,29 +1,55 @@
 #!/usr/bin/env python3
-"""Automated Read-Only Static Triage Across All 3 Live Honeypot VPSes.
+"""Read-only static triage of files captured by deployed Veneer sensors.
+
+Sensors are reached over the operator's admin SSH and configured only through
+the environment (never commit live IPs or key paths):
+
+  VENEER_NODES     Comma-separated ``label=host`` pairs, e.g.
+                   ``sensor-1=192.0.2.10,sensor-2=192.0.2.11`` (required).
+  VENEER_SSH_KEY   Private key for the admin sshd (optional; ssh defaults otherwise).
+  VENEER_SSH_PORT  Admin sshd port (default 22022).
+  VENEER_SSH_USER  Admin login (default root).
 
 Inspects every captured file in /opt/cowrie/app/var/lib/cowrie/downloads/
 strictly read-only (never executes captured artifacts):
   - File type, size, Shannon entropy
   - Runtime/packer/family signatures (UPX, Go/CGO, Rust, GCC, XMRig/RandomX, PAM, CUDA)
-  - Plaintext + single-byte XOR (0x01..0xff) scan for Monero wallets and stratum/pool IOCs
+  - Plaintext scan for Monero wallets and stratum/pool IOCs, plus a single-byte
+    XOR scan (keys 0x01..0xff, first 2 MB) for wallets in ELFs > 50 KB that carry
+    no plaintext wallet
+
+Remote output is attacker-influenced (file names, ``file`` descriptions), so every
+terminal control character is escaped before it is printed.
 """
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import sys
 
-import os
+_UNSAFE_TERM_RE = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
-# Configure via environment variables or CLI flags (never commit live IPs/keys):
-#   VENEER_SSH_KEY=/path/to/key
-#   VENEER_NODES="sensor-1=192.0.2.10,sensor-2=192.0.2.11"
-SSH_KEY = os.environ.get("VENEER_SSH_KEY", "")
-NODES: list[tuple[str, str]] = [
-    tuple(item.split("=", 1))  # type: ignore[misc]
-    for item in os.environ.get("VENEER_NODES", "").split(",")
-    if "=" in item
-]
+
+def term_safe(text: object) -> str:
+    """Escape every terminal control character as a visible ``\\xNN``/``\\uNNNN``."""
+
+    def _esc(m: re.Match[str]) -> str:
+        cp = ord(m.group(0))
+        return f"\\x{cp:02x}" if cp <= 0xFF else f"\\u{cp:04x}"
+
+    return _UNSAFE_TERM_RE.sub(_esc, str(text))
+
+
+def _nodes() -> list[tuple[str, str]]:
+    nodes = []
+    for item in os.environ.get("VENEER_NODES", "").split(","):
+        label, sep, host = item.partition("=")
+        if sep and label.strip() and host.strip():
+            nodes.append((label.strip(), host.strip()))
+    return nodes
+
 
 REMOTE_SCRIPT = r'''
 python3 - << 'PY'
@@ -69,15 +95,15 @@ for path in files:
     wallets = sorted({m.group(0).decode("ascii", "ignore") for m in XMR_RE.finditer(data)})
     pools = sorted({m.group(0).decode("ascii", "ignore") for m in POOL_RE.finditer(data)})
 
-    # Fast single-byte XOR check for obfuscated Monero addresses if ELF > 50KB and no plaintext wallet
+    # Single-byte XOR scan for obfuscated Monero addresses (ELF > 50KB, no plaintext wallet).
+    # bytes.translate with a per-key table XORs at C speed, so all 255 keys stay cheap.
     xor_wallets = []
     if not wallets and size > 50_000 and data[:4] == b"\x7fELF":
-        XOR_XMR_RE = re.compile(rb"\x5a[48][0-9AB][1-9A-HJ-NP-Za-km-z]{93}\x5a")
-        for key in (0x5A, 0x42, 0xFF, 0xAA, 0x33, 0x22, 0x13, 0x37, 0x69):
-            xored = bytes(b ^ key for b in data[:2_000_000])
-            for m in re.finditer(rb"(?:^|[^1-9A-HJ-NP-Za-km-z])([48][0-9AB][1-9A-HJ-NP-Za-km-z]{93})(?:$|[^1-9A-HJ-NP-Za-km-z])", xored):
-                xor_wallets.append(f"xor=0x{key:02x}:{m.group(1).decode('ascii', 'ignore')}")
-                break
+        head = data[:2_000_000]
+        for key in range(0x01, 0x100):
+            m = XMR_RE.search(head.translate(bytes(b ^ key for b in range(256))))
+            if m:
+                xor_wallets.append(f"xor=0x{key:02x}:{m.group(0).decode('ascii', 'ignore')}")
 
     print(f"  [{name[:12]}] {size:,} B | ent={ent:.2f} | {ftype[:90]}")
     if hits:
@@ -93,33 +119,25 @@ PY
 
 
 def main() -> int:
-    for label, host in NODES:
+    nodes = _nodes()
+    if not nodes:
+        print("Set VENEER_NODES='label=host[,label=host...]' (see module docstring).", file=sys.stderr)
+        return 2
+    key = os.environ.get("VENEER_SSH_KEY", "").strip()
+    port = os.environ.get("VENEER_SSH_PORT", "").strip() or "22022"
+    user = os.environ.get("VENEER_SSH_USER", "").strip() or "root"
+    for label, host in nodes:
         print("=" * 78)
-        print(f"{label} [{host}] — Static Triage (Read-Only)")
+        print(term_safe(f"{label} [{host}] — Static Triage (Read-Only)"))
         print("=" * 78)
-        res = subprocess.run(
-            [
-                "ssh",
-                "-i",
-                SSH_KEY,
-                "-p",
-                "22022",
-                "-o",
-                "ConnectTimeout=8",
-                "-o",
-                "BatchMode=yes",
-                f"root@{host}",
-                "tr -d '\\r' | bash -s",
-            ],
-            input=REMOTE_SCRIPT,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        cmd = ["ssh", *(["-i", key] if key else []), "-p", port,
+               "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
+               f"{user}@{host}", "tr -d '\\r' | bash -s"]
+        res = subprocess.run(cmd, input=REMOTE_SCRIPT, text=True, capture_output=True, check=False)
         if res.stdout:
-            print(res.stdout.rstrip())
+            print("\n".join(term_safe(line) for line in res.stdout.rstrip().splitlines()))
         if res.returncode != 0 and res.stderr:
-            print(f"  [ssh error] {res.stderr.strip()}", file=sys.stderr)
+            print(f"  [ssh error] {term_safe(res.stderr.strip())}", file=sys.stderr)
     return 0
 
 

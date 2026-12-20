@@ -159,8 +159,10 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
 
         self.events.dispatch("cowrie.session.params", "", arch=self.user.server.arch)
         self._server = self.user.server
-        self.fs.generated_files["/proc/uptime"] = self.proc_uptime
-        self.fs.generated_files["/proc/loadavg"] = self.proc_loadavg
+        procfs.track_protocol(self)
+        session = functools.partial(procfs.session_generator, self)
+        self.fs.generated_files["/proc/uptime"] = session(lambda p: p.proc_uptime())
+        self.fs.generated_files["/proc/loadavg"] = session(lambda p: p.proc_loadavg())
         # Character devices: reads return their endless stream, cut to a
         # size that serves head -c, dd count=N and od -N.
         self.fs.generated_files["/dev/zero"] = lambda: bytes(1 << 20)
@@ -168,28 +170,23 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
         self.fs.generated_files["/dev/random"] = lambda: os.urandom(1 << 20)
         self.fs.generated_files["/dev/null"] = lambda: b""
         devices.stamp_boot_times(self.fs, self.boot_time())
-        self.fs.generated_files["/proc/self/stat"] = functools.partial(
-            procfs.self_stat, self
-        )
-        self.fs.generated_files["/proc/self/status"] = functools.partial(
-            procfs.self_status, self
-        )
-        self.fs.generated_files["/proc/self/cmdline"] = functools.partial(
-            procfs.self_cmdline, self
-        )
-        self.fs.generated_files["/proc/self/comm"] = functools.partial(
-            procfs.self_comm, self
-        )
         for path, generate in (
+            ("/proc/self/stat", procfs.self_stat),
+            ("/proc/self/status", procfs.self_status),
+            ("/proc/self/cmdline", procfs.self_cmdline),
+            ("/proc/self/comm", procfs.self_comm),
             ("/proc/self/cgroup", procfs.self_cgroup),
             ("/proc/self/loginuid", procfs.self_loginuid),
             ("/proc/self/sessionid", procfs.self_sessionid),
+        ):
+            self.fs.generated_files[path] = session(generate, needs_process=True)
+        for path, generate in (
             ("/proc/sys/kernel/hostname", procfs.kernel_hostname),
             ("/proc/sys/kernel/random/boot_id", procfs.boot_id),
             ("/proc/meminfo", procfs.meminfo),
             ("/swap.img", procfs.swap_image),
         ):
-            self.fs.generated_files[path] = functools.partial(generate, self)
+            self.fs.generated_files[path] = session(generate)
         self.fs.generated_files["/proc/sys/kernel/osrelease"] = procfs.kernel_osrelease
         self.fs.generated_files["/proc/sys/kernel/version"] = procfs.kernel_version_string
         self.fs.generated_files["/proc/sys/kernel/random/uuid"] = procfs.random_uuid
@@ -267,6 +264,16 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
         for cmd in self.cmdstack:
             if isinstance(cmd, command.HoneyPotCommand):
                 cmd.connectionLost()
+            elif isinstance(cmd, honeypot.HoneyPotShell) and getattr(
+                cmd, "_proc_registered", False
+            ):
+                # /proc/<pid>/ callbacks capture this protocol; drop them
+                # before the shared filesystem outlives the session.
+                procfs.unregister_shell_proc(self, cmd)
+                cmd._proc_registered = False
+        server = getattr(self, "_server", None)
+        if server is not None:
+            procfs.untrack_protocol(self, server)
         self.cmdstack = []
         self.fs = None
         self.pp = None
@@ -349,7 +356,7 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                 except Exception:
                     raw = b""
                 if is_uploaded and raw[:4] == b"\x7fELF":
-                    if self._try_emulate_elf(path, raw, prefix):
+                    if self._try_emulate_elf(path, raw, prefix, fnode):
                         return
                     self._start_job(path, raw, fnode)
                     return
@@ -365,12 +372,24 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                     ),
                 )
 
-            def _try_emulate_elf(self, path: str, raw: bytes, prefix: str) -> bool:
-                """Handle foreign-arch ELF errors and safe Unicorn emulation of small static probes."""
-                import hashlib
+            def connectionLost(self) -> None:
+                self._lost = True
+                super().connectionLost()
+
+            def _try_emulate_elf(
+                self, path: str, raw: bytes, prefix: str, fnode: Any = None
+            ) -> bool:
+                """Handle foreign-arch ELF errors and safe Unicorn emulation of small static probes.
+
+                Returns True when the command is handled here: either at once
+                (Exec format error) or by an emulation request running off the
+                reactor thread, which finishes the command (or falls back to
+                ``_start_job``) when the daemon answers.
+                """
                 import posixpath
                 from cowrie.commands import ps as psmod
                 from cowrie.shell import elfemu
+                from twisted.internet import threads
 
                 cls = elfemu.classify_elf(raw)
                 if cls.action == "exec_format_error":
@@ -444,7 +463,11 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                         }
                     )
 
-                res = elfemu.emulate_via_socket(
+                # The daemon round trip can take seconds: never block the
+                # reactor on it.
+                self._waiting = True
+                d = threads.deferToThread(
+                    elfemu.emulate_via_socket,
                     raw,
                     argv=emu_argv,
                     hostname=self.protocol.hostname,
@@ -455,6 +478,43 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                     vfiles=vfiles,
                     procs=procs,
                 )
+                d.addErrback(
+                    lambda f: elfemu.EmuResult("error", error=f"thread:{f.getErrorMessage()}")
+                )
+                d.addCallback(self._emu_finished, path, raw, fnode, str(cls.arch), emu_uid)
+                d.addErrback(self._emu_crashed)
+                return True
+
+            def _emu_crashed(self, f: failure.Failure) -> None:
+                from twisted.python import log as twisted_log
+
+                twisted_log.err(f, "ELF emulation result handling failed")
+                if not getattr(self, "_lost", False) and not self.exited:
+                    self.exit(126)
+
+            def _emu_finished(
+                self,
+                res: Any,
+                path: str,
+                raw: bytes,
+                fnode: Any,
+                arch: str,
+                emu_uid: int,
+            ) -> None:
+                if getattr(self, "_lost", False) or self.exited:
+                    return
+                self._waiting = False
+                if self._apply_emu_result(res, raw, arch, emu_uid):
+                    self.exit()
+                    return
+                self._start_job(path, raw, fnode)
+                if not self._waiting:
+                    self.exit()
+
+            def _apply_emu_result(self, res: Any, raw: bytes, arch: str, emu_uid: int) -> bool:
+                import hashlib
+                from cowrie.commands import ps as psmod
+
                 if res.kills and emu_uid == 0 and res.status in ("ok", "timeout"):
                     server = self.protocol.user.server
                     for kpid, ksig in res.kills:
@@ -468,7 +528,7 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                             "stdout=%(stdout_len)dB, connects=%(connects)s)"
                         ),
                         sha256=hashlib.sha256(raw).hexdigest(),
-                        arch=str(cls.arch),
+                        arch=arch,
                         status=str(res.status),
                         exit_code=int(res.exit_code),
                         stdout_len=len(res.stdout),

@@ -783,7 +783,10 @@ def test_verifier_catches_cross_surface_drift(rocky_gpu, tmp_path: Path) -> None
         assert needle in errors
 
 
-@pytest.mark.parametrize("bad", ["https://canary.example.net", "localhost", "a/b.com", "bad domain.net"])
+@pytest.mark.parametrize(
+    "bad",
+    ["https://canary.example.net", "localhost", "a/b.com", "bad domain.net", "192.0.2.10", ("a" * 60 + ".") * 4 + "net"],
+)
 def test_canary_domain_validation_rejects_invalid_values(bad: str) -> None:
     spec = load_persona(PRESETS_DIR / "linux-server-cpu.yaml")
     spec.canary_domain = bad
@@ -810,8 +813,30 @@ def test_canary_domain_wires_per_seed_passive_callbacks(tmp_path: Path) -> None:
     assert f"https://{cb['k8s']}:6443" in kube
     assert f"https://{cb['registry']}" in docker_cfg
 
+    # `veneer audit` flags shell use of a callback host, but not mere mentions of the zone.
+    log = tmp_path / "cowrie.json"
+    log.write_text(
+        json.dumps({"eventid": "cowrie.command.input", "input": f"curl -k https://{cb['k8s']}:6443/api"}) + "\n"
+        + json.dumps({"eventid": "cowrie.command.input", "input": "dig canary.example.net"}) + "\n",
+        encoding="utf-8",
+    )
+    hits = audit_logs([log], rt_a / "canaries.json").canary_hits
+    assert [h["canary"] for h in hits] == ["callback_k8s"]
+
     spec_b = load_persona(PRESETS_DIR / "dgx-h100-8x.yaml")
     spec_b.seed = "b" * 32
     spec_b.canary_domain = "canary.example.net"
     prof_b = resolve_profile(spec_b)
     assert prof_b["canaries"]["sensor_tag"] != tag_a
+
+
+@pytest.mark.parametrize("depth", [1, 300])
+def test_beacon_nested_chroot_collapses_linearly(depth: int) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("beacon_chroot", REPO_ROOT / "scripts" / "gpu_ai_beacon.py")
+    assert spec and spec.loader
+    beacon = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(beacon)
+    # Previously one re-parse per prefix: deep chains hit the synth deadline and printed nothing.
+    assert beacon._synthesize_shell_reply("chroot / " * depth + "id -u") == "0\n"

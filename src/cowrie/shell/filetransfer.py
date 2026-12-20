@@ -137,6 +137,7 @@ class CowrieSFTPFile:
         s = self.sftpserver.fs.stat(self.filename)
         return self.sftpserver._getAttrs(s)
 
+    @translate_fs_errors
     def setAttrs(self, attrs):
         return self.sftpserver._setAttrs(self.filename, attrs)
 

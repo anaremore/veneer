@@ -446,7 +446,7 @@ class HoneyPotShell:
         self.last_exit_code = code
         if self in self.protocol.cmdstack:
             self.protocol.cmdstack.remove(self)
-        if self._proc_registered and self.protocol.cmdstack:
+        if self._proc_registered:
             procfs.unregister_shell_proc(self.protocol, self)
             self._proc_registered = False
         self._complete_child()
@@ -765,7 +765,7 @@ class HoneyPotShell:
             # (wget/curl) leaves this shell mid-stack until it later resumes and
             # drains us.
             self.protocol.cmdstack.remove(self)
-            if self._proc_registered and self.protocol.cmdstack:
+            if self._proc_registered:
                 procfs.unregister_shell_proc(self.protocol, self)
                 self._proc_registered = False
             if self.protocol.cmdstack:
@@ -1163,7 +1163,10 @@ class HoneyPotShell:
                 if isinstance(node, _Continuation) and node.on_discard is not None:
                     node.on_discard()
             if not self.cmdpending:
-                self.showPrompt()
+                # No enclosing function body: `return` ends the script, the
+                # subshell or `$(...)` like bash; only an interactive shell
+                # goes back to the prompt.
+                self._finish()
                 return
 
         # A pending break / continue: drop the rest of the current loop body up
@@ -1621,7 +1624,7 @@ class HoneyPotShell:
         self.last_exit_code = code
         if self in self.protocol.cmdstack:
             self.protocol.cmdstack.remove(self)
-        if self._proc_registered and self.protocol.cmdstack:
+        if self._proc_registered:
             procfs.unregister_shell_proc(self.protocol, self)
             self._proc_registered = False
         if self.done is not None:

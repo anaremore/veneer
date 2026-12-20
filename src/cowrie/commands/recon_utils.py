@@ -73,18 +73,22 @@ class Command_readlink(HoneyPotCommand):
         newline = True
         targets: list[str] = []
         for a in self.args:
-            if a.startswith("-") and len(a) > 1 and not targets:
-                for letter in a.lstrip("-"):
-                    if letter in "fem":
-                        mode = letter
-                    elif letter == "n":
-                        newline = False
-                if a in ("--canonicalize",):
+            if a.startswith("--") and len(a) > 2 and not targets:
+                if a == "--canonicalize":
                     mode = "f"
                 elif a == "--canonicalize-existing":
                     mode = "e"
                 elif a == "--canonicalize-missing":
                     mode = "m"
+                elif a == "--no-newline":
+                    newline = False
+                continue
+            if a.startswith("-") and len(a) > 1 and not targets:
+                for letter in a[1:]:
+                    if letter in "fem":
+                        mode = letter
+                    elif letter == "n":
+                        newline = False
                 continue
             targets.append(a)
         if not targets:
@@ -149,7 +153,15 @@ class Command_dirname(HoneyPotCommand):
     def call(self) -> None:
         targets = [a for a in self.args if not a.startswith("-")]
         for t in targets:
-            self.write(f"{posixpath.dirname(t) or '.'}\n")
+            # GNU dirname ignores trailing slashes: dirname /usr/bin/ -> /usr
+            stripped = t.rstrip("/")
+            if not stripped:
+                self.write("/\n" if t else ".\n")
+                continue
+            parent = posixpath.dirname(stripped)
+            if parent:
+                parent = parent.rstrip("/") or "/"
+            self.write(f"{parent or '.'}\n")
 
 
 class Command_basename(HoneyPotCommand):

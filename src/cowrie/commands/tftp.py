@@ -25,6 +25,7 @@ from cowrie.core.network import (
 )
 from cowrie.shell.command import HoneyPotCommand
 from cowrie.shell.customparser import CustomParser, ExitException, OptionNotFound
+from cowrie.shell.fs import OperationNotPermitted
 
 if TYPE_CHECKING:
     from twisted.internet.interfaces import IDelayedCall
@@ -502,7 +503,7 @@ class Command_tftp(HoneyPotCommand):
                     self.fs.getfile(self.fakeoutfile), self.artifactFile.shasumFilename
                 )
                 self.fs.chown(self.fakeoutfile, self.user["uid"], self.user["gid"])
-            except fs.OperationNotPermitted:
+            except OperationNotPermitted:
                 self.errorWrite(
                     f"tftp: can't open '{self.fakeoutfile}': Operation not permitted\n"
                 )

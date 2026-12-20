@@ -47,8 +47,8 @@ def _ssh_ports() -> set[int]:
     cfg_path = Path(
         os.environ.get("VENEER_SSH_CFG")
         or os.environ.get("COWRIE_CFG")
-        or (RUNTIME / "ssh.cfg")
-    )
+        or next((p for p in (RUNTIME / "ssh.cfg", RUNTIME / "cowrie.cfg") if p.is_file()), RUNTIME / "ssh.cfg")
+    )  # same resolution order as scripts/run_cowrie.py
     parser = configparser.ConfigParser(interpolation=None)
     parser.read(cfg_path, encoding="utf-8")
     endpoints = parser.get("ssh", "listen_endpoints", fallback="")

@@ -271,6 +271,97 @@ def _emacs_to_python_regex(pattern: str) -> str:
     return "".join(out)
 
 
+# -regex runs attacker-supplied patterns through Python's backtracking engine,
+# so patterns that can backtrack catastrophically are refused up front and the
+# matched path length is capped to bound polynomial blow-up.
+_REGEX_MAX_PATTERN = 256
+_REGEX_MAX_UNBOUNDED = 3
+_REGEX_MAX_PATH = 512
+# Upper bound on -printf field widths such as %999999999p.
+_PRINTF_MAX_WIDTH = 4096
+
+
+def _regex_is_dangerous(pattern: str) -> bool:
+    """Return True for a Python regex that risks catastrophic backtracking:
+    a quantified group containing a quantifier or alternation, or too many
+    variable-length quantifiers / alternations."""
+    if len(pattern) > _REGEX_MAX_PATTERN:
+        return True
+    branching = 0
+    # Each open group tracks whether it contains a quantifier or alternation.
+    stack: list[bool] = []
+    last_group_risky = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            last_group_risky = False
+            continue
+        if ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 2 if pattern[j] == "\\" else 1
+            i = j + 1
+            last_group_risky = False
+            continue
+        if ch == "(":
+            stack.append(False)
+            i += 1
+            last_group_risky = False
+            continue
+        if ch == ")":
+            risky = stack.pop() if stack else False
+            if stack and risky:
+                stack[-1] = True
+            last_group_risky = risky
+            i += 1
+            continue
+        if ch == "|":
+            branching += 1
+            if branching > _REGEX_MAX_UNBOUNDED:
+                return True
+            if stack:
+                stack[-1] = True
+            i += 1
+            continue
+        if ch in "*+?{":
+            is_variable = ch in "*+?"
+            if ch == "{":
+                close = pattern.find("}", i)
+                body = pattern[i + 1 : close] if close != -1 else ""
+                if close == -1 or not re.fullmatch(r"\d*(,\d*)?", body):
+                    i += 1
+                    last_group_risky = False
+                    continue
+                if "," in body:
+                    lo_s, hi_s = body.split(",", 1)
+                    is_variable = (not hi_s) or (lo_s != hi_s)
+                else:
+                    is_variable = False
+                i = close + 1
+            else:
+                i += 1
+            if last_group_risky:
+                return True
+            if is_variable:
+                branching += 1
+                if branching > _REGEX_MAX_UNBOUNDED:
+                    return True
+            if stack:
+                stack[-1] = True
+            last_group_risky = False
+            continue
+        last_group_risky = False
+        i += 1
+    return False
+
+
 def _parse_size(spec: str) -> tuple[str, int, int]:
     """Parse GNU find -size '[+-]N[cwbkMG]' -> (op, count, unit_bytes)."""
     if not spec:
@@ -547,8 +638,13 @@ class Command_find(HoneyPotCommand):
         if tok in ("-regex", "-iregex"):
             pat = self._expect_arg(tok)
             flags = re.IGNORECASE if tok == "-iregex" else 0
+            py_pat = _emacs_to_python_regex(pat)
+            if _regex_is_dangerous(py_pat):
+                raise _ParseError(
+                    f"find: Invalid regular expression '{pat}': Regular expression too big"
+                )
             try:
-                compiled = re.compile(_emacs_to_python_regex(pat), flags)
+                compiled = re.compile(py_pat, flags)
             except re.error as err:
                 raise _ParseError(f"find: Invalid regular expression '{pat}': {err}") from None
             return _Pred("regex", compiled)
@@ -829,6 +925,8 @@ class Command_find(HoneyPotCommand):
         if kind == "ipath":
             return fnmatch.fnmatchcase(display_path.lower(), arg)
         if kind == "regex":
+            if len(display_path) > _REGEX_MAX_PATH:
+                return False
             return arg.fullmatch(display_path) is not None
         if kind == "type":
             return node[A_TYPE] in arg
@@ -1005,13 +1103,13 @@ class Command_find(HoneyPotCommand):
             if width_spec:
                 try:
                     if width_spec.startswith("-"):
-                        w = int(width_spec[1:])
+                        w = min(int(width_spec[1:]), _PRINTF_MAX_WIDTH)
                         val = val.ljust(w)
                     elif width_spec.startswith("0") and width_spec[1:].isdigit():
-                        w = int(width_spec[1:])
+                        w = min(int(width_spec[1:]), _PRINTF_MAX_WIDTH)
                         val = val.zfill(w)
                     elif width_spec.isdigit():
-                        w = int(width_spec)
+                        w = min(int(width_spec), _PRINTF_MAX_WIDTH)
                         val = val.rjust(w)
                 except ValueError:
                     pass

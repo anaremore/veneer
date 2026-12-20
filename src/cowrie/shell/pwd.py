@@ -9,6 +9,7 @@ import hashlib
 import sys
 import time
 from binascii import crc32
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 from twisted.logger import Logger
@@ -21,9 +22,11 @@ if TYPE_CHECKING:
 # Accounts created for logins whose name is not in <honeyfs>/etc/passwd (see
 # Passwd.setpwentry), by name. Every Passwd() and Group() of this process
 # includes them, so a session's files resolve to its user's name in ls, id
-# and the rest, as they would for an account useradd had created.
-_session_users: dict[str, dict[str, Any]] = {}
-_session_groups: dict[str, dict[str, Any]] = {}
+# and the rest, as they would for an account useradd had created. Bounded:
+# past MAX_SESSION_USERS names the least recently used account is forgotten.
+_session_users: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_session_groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+MAX_SESSION_USERS = 4096
 
 # useradd's UID_MIN and UID_MAX from a stock /etc/login.defs.
 _UID_MIN = 1000
@@ -160,6 +163,11 @@ class Passwd:
             _session_groups.setdefault(
                 name, {"gr_name": name, "gr_gid": uid, "gr_mem": ""}
             )
+            while len(_session_users) > MAX_SESSION_USERS:
+                old, _ = _session_users.popitem(last=False)
+                _session_groups.pop(old, None)
+        else:
+            _session_users.move_to_end(name)
         if entry not in self.passwd:
             self.passwd.append(entry)
         return entry

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 
 from cowrie.shell.command import HoneyPotCommand
-from cowrie.shell.fs import FileNotFound, OperationNotPermitted
+from cowrie.shell.fs import A_CONTENTS, A_SIZE, FileNotFound, OperationNotPermitted
 
 commands = {}
 
@@ -100,8 +100,8 @@ class Command_dd(HoneyPotCommand):
                     )
                     fobj = self.fs.getfile(opath)
                     if fobj is not None:
-                        fobj[8] = data
-                        fobj[3] = len(data)
+                        fobj[A_CONTENTS] = data
+                        fobj[A_SIZE] = len(data)
                 except OperationNotPermitted:
                     self.errorWrite(
                         f"dd: failed to open '{oname}': Operation not permitted\n"

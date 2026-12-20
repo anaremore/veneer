@@ -99,7 +99,11 @@ class Command_tac(HoneyPotCommand):
             return
         sep = self.sep
         if sep == b"\n" and not self.before:
-            lines = data.splitlines(keepends=True)
+            # Only "\n" ends a line: splitlines() would also split on "\r".
+            parts = data.split(b"\n")
+            lines = [p + b"\n" for p in parts[:-1]]
+            if parts[-1]:
+                lines.append(parts[-1])
             lines.reverse()
             self.writeBytes(b"".join(lines))
             return

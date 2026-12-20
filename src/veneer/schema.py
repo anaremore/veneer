@@ -17,6 +17,8 @@ _CUDA_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}$")
 _CANARY_DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
+# Callback hosts prepend up to 19 chars ("artifacts-<8 hex>."); a DNS name is <= 253.
+_CANARY_DOMAIN_MAX_LEN = 253 - len("artifacts-00000000.")
 
 # One distinct PCI bus slot per GPU; no shipping server exposes more.
 MAX_GPUS = 16
@@ -167,10 +169,16 @@ class PersonaSpec:
                 f"Invalid subnet_prefix {self.identity.subnet_prefix!r} (expected RFC1918 like '10.42' or '172.18')"
             )
 
-        if self.canary_domain and not _CANARY_DOMAIN_RE.fullmatch(self.canary_domain):
+        cdom = self.canary_domain
+        if cdom and (
+            not _CANARY_DOMAIN_RE.fullmatch(cdom)
+            or cdom.rsplit(".", 1)[-1].isdigit()  # an IPv4 address, not a DNS zone
+            or len(cdom) > _CANARY_DOMAIN_MAX_LEN
+        ):
             raise ValueError(
                 f"Invalid canary_domain {self.canary_domain!r} "
-                "(expected bare lowercase DNS domain like 'canary.example.net', no scheme or path)"
+                f"(expected bare lowercase DNS domain like 'canary.example.net', no scheme, path or IP, "
+                f"at most {_CANARY_DOMAIN_MAX_LEN} chars)"
             )
 
         vllm = self.services.vllm

@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 
 commands: dict[str, Callable[..., Any]] = {}
 
-_DEFAULT_ATTRS = "--------------e-------"
 
 
 class Command_lsattr(HoneyPotCommand):

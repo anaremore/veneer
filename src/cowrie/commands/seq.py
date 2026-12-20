@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 commands: dict[str, Callable[..., Any]] = {}
 
 _MAX_ITEMS = 100_000
+# Operands beyond these bounds would make Decimal formatting allocate huge
+# strings (seq 1e800000) or spin without progress (seq 1e4000 1e4000).
+_MAX_MAGNITUDE = Decimal(10) ** 18
+_MAX_PRECISION = 18
 
 
 def _looks_like_number(s: str) -> bool:
@@ -109,11 +113,16 @@ class Command_seq(HoneyPotCommand):
         vals: list[Decimal] = []
         for op in operands:
             try:
-                vals.append(Decimal(op))
+                v = Decimal(op)
             except InvalidOperation:
                 self.errorWrite(f"seq: invalid floating point argument: '{op}'\n")
                 self.exit_code = 1
                 return
+            if not v.is_finite() or abs(v) > _MAX_MAGNITUDE:
+                self.errorWrite(f"seq: invalid floating point argument: '{op}'\n")
+                self.exit_code = 1
+                return
+            vals.append(v)
 
         if len(vals) == 1:
             first, step, last = Decimal(1), Decimal(1), vals[0]
@@ -132,6 +141,7 @@ class Command_seq(HoneyPotCommand):
             -v.as_tuple().exponent if isinstance(v.as_tuple().exponent, int) and v.as_tuple().exponent < 0 else 0
             for v in (first, step, last)
         )
+        prec = min(prec, _MAX_PRECISION)
         width = 0
         if equal_width:
             width = max(len(f"{first:.{prec}f}"), len(f"{last:.{prec}f}"))
@@ -157,7 +167,10 @@ class Command_seq(HoneyPotCommand):
                     out.append(s.zfill(width))
             else:
                 out.append(f"{cur:.{prec}f}" if prec > 0 else str(int(cur)))
-            cur += step
+            nxt = cur + step
+            if nxt == cur:
+                break
+            cur = nxt
             count += 1
 
         if out:

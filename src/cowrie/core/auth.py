@@ -34,8 +34,11 @@ _USERDB_DEFAULTS: list[str] = [
     "phil:x:fout",
 ]
 
-# Per-client-instance password overrides set via `passwd` or `chpasswd` inside an instance.
-_IP_PASSWORDS: dict[tuple[str, bytes], bytes] = {}
+# Per-client-instance password overrides set via `passwd` or `chpasswd` inside
+# an instance, bounded LRU so attacker-driven `chpasswd` loops cannot grow it
+# without limit.
+_IP_PASSWORDS: OrderedDict[tuple[str, bytes], bytes] = OrderedDict()
+MAX_IP_PASSWORDS = 4096
 
 
 def client_instance_key(ip: str) -> str:
@@ -73,6 +76,9 @@ def set_ip_password(
     u = username.encode("utf-8") if isinstance(username, str) else username
     p = password.encode("utf-8") if isinstance(password, str) else password
     _IP_PASSWORDS[(key, u)] = p
+    _IP_PASSWORDS.move_to_end((key, u))
+    while len(_IP_PASSWORDS) > MAX_IP_PASSWORDS:
+        _IP_PASSWORDS.popitem(last=False)
 
 
 def clear_ip_passwords() -> None:

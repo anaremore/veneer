@@ -55,7 +55,8 @@ class ReconnectingConnectionPool(adbapi.ConnectionPool):
                 "output_mysql: got error {error!r}, retrying operation", error=e
             )
             conn = self.connections.get(self.threadID())
-            self.disconnect(conn)
+            if conn is not None:
+                self.disconnect(conn)
             # Try the interaction again
             return adbapi.ConnectionPool._runInteraction(self, interaction, *args, **kw)
 
@@ -72,25 +73,19 @@ class Output(cowrie.core.output.Output):
     def start(self):
         self.debug = CowrieConfig.getboolean("output_mysql", "debug", fallback=False)
         port = CowrieConfig.getint("output_mysql", "port", fallback=3306)
-        try:
-            self.db = ReconnectingConnectionPool(
-                "mysql.connector",
-                host=CowrieConfig.get("output_mysql", "host"),
-                db=CowrieConfig.get("output_mysql", "database"),
-                user=CowrieConfig.get("output_mysql", "username"),
-                passwd=CowrieConfig.get("output_mysql", "password", raw=True),
-                port=port,
-                cp_min=1,
-                cp_max=1,
-                charset="utf8mb4",
-                cp_reconnect=True,
-                use_unicode=True,
-            )
-        # except (MySQLdb.Error, MySQLdb._exceptions.Error) as e:
-        except Exception as e:
-            self._log.info(
-                "output_mysql: Error connecting to database: {error!r}", error=e
-            )
+        self.db = ReconnectingConnectionPool(
+            "mysql.connector",
+            host=CowrieConfig.get("output_mysql", "host"),
+            db=CowrieConfig.get("output_mysql", "database"),
+            user=CowrieConfig.get("output_mysql", "username"),
+            passwd=CowrieConfig.get("output_mysql", "password", raw=True),
+            port=port,
+            cp_min=1,
+            cp_max=1,
+            charset="utf8mb4",
+            cp_reconnect=True,
+            use_unicode=True,
+        )
 
     def stop(self):
         if hasattr(self, "db") and self.db.running:
@@ -159,7 +154,7 @@ class Output(cowrie.core.output.Output):
                     event["session"],
                     1,
                     event["username"],
-                    event["password"],
+                    event.get("password", ""),
                     event["time"],
                 ),
             )
@@ -172,7 +167,7 @@ class Output(cowrie.core.output.Output):
                     event["session"],
                     0,
                     event["username"],
-                    event["password"],
+                    event.get("password", ""),
                     event["time"],
                 ),
             )

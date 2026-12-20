@@ -34,6 +34,42 @@ commands = {}
 ftpget_rate_limiter = outbound_rate_limiter("ftpget")
 
 
+# Finite fallback for [honeypot] download_limit_size: an unset or non-positive
+# limit must not let one transfer fill the disk.
+DEFAULT_LIMIT_SIZE = 10 * 1024 * 1024
+
+
+def configured_limit_size() -> int:
+    limit: int = CowrieConfig.getint("honeypot", "download_limit_size", fallback=0)
+    return limit if limit > 0 else DEFAULT_LIMIT_SIZE
+
+
+class PinnedFTPClient(FTPClient):
+    """An FTPClient whose passive data connections go to the address the control
+    connection is connected to, from the configured outbound source address.
+
+    Twisted would otherwise let the server's ``227`` reply steer the data
+    channel, and connect it from an unbound source address. The control
+    connection's peer was validated by resolve_allowed(), so it is the only
+    host the data channel may reach."""
+
+    def connectFactory(self, host, port, factory, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if self.transport is None or not 1 <= port <= 65535:
+            raise ValueError("refusing FTP data connection")
+        return reactor.connectTCP(
+            self.transport.getPeer().host,
+            port,
+            factory,
+            timeout=30,
+            bindAddress=(outbound_bind_address(), 0),
+        )
+
+
+def has_line_break(*values: str) -> bool:
+    """True if any value could inject an extra FTP command (CR or LF)."""
+    return any("\r" in value or "\n" in value for value in values)
+
+
 class FTPFileReceiver(Protocol):
     """
     Protocol to receive FTP file data
@@ -69,7 +105,7 @@ class Command_ftpget(HoneyPotCommand):
     """
 
     download_path = CowrieConfig.get("honeypot", "download_path", fallback=".")
-    limit_size: int = CowrieConfig.getint("honeypot", "download_limit_size", fallback=0)
+    limit_size: int = configured_limit_size()
     verbose: bool
     host: str
     port: int
@@ -130,14 +166,24 @@ Download a file via FTP
                 self.password = opt[1]
             elif opt[0] == "-P":
                 try:
-                    self.port = int(opt[1])
+                    port = int(opt[1])
                 except ValueError:
-                    pass
+                    port = 0
+                if not 1 <= port <= 65535:
+                    self.errorWrite(f"ftpget: bad port '{opt[1]}'\n")
+                    self.exit(1)
+                    return
+                self.port = port
 
         if len(args) == 2:
             self.host, self.remote_path = args
         elif len(args) >= 3:
             self.host, self.local_file, self.remote_path = args[:3]
+
+        if has_line_break(self.username, self.password, self.remote_path):
+            self.errorWrite("ftpget: invalid characters in argument\n")
+            self.exit(1)
+            return
 
         self.remote_dir = posixpath.dirname(self.remote_path)
         self.remote_file = posixpath.basename(self.remote_path)
@@ -171,6 +217,8 @@ Download a file via FTP
         # again at connect time lets a malicious DNS server answer the check
         # and the connection differently.
         self.resolved_host = yield resolve_allowed(self.host)
+        if self.exited:
+            return
         if self.resolved_host is None:
             self.exit(1)
             return
@@ -212,7 +260,9 @@ Download a file via FTP
         username = self.username or "anonymous"
         password = self.password or "busybox@"
 
-        creator = ClientCreator(reactor, FTPClient, username, password, passive=True)
+        creator = ClientCreator(
+            reactor, PinnedFTPClient, username, password, passive=True
+        )
 
         # Connect
         if self.verbose:

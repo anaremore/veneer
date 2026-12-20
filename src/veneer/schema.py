@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -17,6 +18,11 @@ _CUDA_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}$")
 _CANARY_DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
+# identity.domain: lowercase multi-label DNS name (also lands in /etc/hosts and ssh.cfg).
+_DOMAIN_RE = _CANARY_DOMAIN_RE
+# Any C0 control character or DEL: these would let a value break out of an INI line
+# in ssh.cfg (\r / \n) or truncate C strings (\0).
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Callback hosts prepend up to 19 chars ("artifacts-<8 hex>."); a DNS name is <= 253.
 _CANARY_DOMAIN_MAX_LEN = 253 - len("artifacts-00000000.")
 
@@ -150,6 +156,7 @@ class PersonaSpec:
         """Validate schema and return non-fatal stealth warnings. Raises ValueError on errors."""
         warnings: list[str] = []
         _check_types(self)
+        _check_control_chars(self)
 
         if self.os_profile not in SUPPORTED_OS_PROFILES:
             raise ValueError(
@@ -168,6 +175,31 @@ class PersonaSpec:
             raise ValueError(
                 f"Invalid subnet_prefix {self.identity.subnet_prefix!r} (expected RFC1918 like '10.42' or '172.18')"
             )
+
+        ident = self.identity
+        if ident.domain != "auto" and (
+            not _DOMAIN_RE.fullmatch(ident.domain)
+            or ident.domain.rsplit(".", 1)[-1].isdigit()
+            or len(ident.domain) > 253
+        ):
+            raise ValueError(
+                f"Invalid identity.domain {ident.domain!r} (expected lowercase DNS name like 'corp.internal')"
+            )
+        for name in ("internal_ip", "bastion_ip", "bastion_ip2"):
+            value = getattr(ident, name)
+            if value == "auto":
+                continue
+            try:
+                ipaddress.IPv4Address(value)
+            except ValueError:
+                raise ValueError(f"Invalid identity.{name} {value!r} (expected IPv4 address)") from None
+        if ident.internal_ip != "auto" and ident.subnet_prefix != "auto" and not (
+            ident.internal_ip.startswith(ident.subnet_prefix + ".")
+        ):
+            raise ValueError(
+                f"identity.internal_ip {ident.internal_ip!r} is outside subnet_prefix {ident.subnet_prefix!r}"
+            )
+        _check_timezone(ident.timezone)
 
         cdom = self.canary_domain
         if cdom and (
@@ -271,6 +303,29 @@ def _check_types(obj: Any, prefix: str = "") -> None:
         if not isinstance(value, allowed) or (isinstance(value, bool) and f.type != "bool"):
             hint = " (quote it in YAML)" if f.type == "str" else ""
             raise ValueError(f"{name} must be of type {f.type}{hint}, got {value!r}")
+
+
+def _check_control_chars(obj: Any, prefix: str = "") -> None:
+    """Reject control characters in every string field (blocks ssh.cfg INI injection)."""
+    for f in fields(obj):
+        value, name = getattr(obj, f.name), f"{prefix}{f.name}"
+        if is_dataclass(value):
+            _check_control_chars(value, f"{name}.")
+        elif isinstance(value, str) and _CONTROL_CHARS_RE.search(value):
+            raise ValueError(f"{name} must not contain control characters: {value!r}")
+
+
+def _check_timezone(name: str) -> None:
+    if name == "UTC":  # always valid, even without a tz database
+        return
+    if not name or name.startswith("/") or ".." in name.split("/"):
+        raise ValueError(f"Invalid identity.timezone {name!r}")
+    try:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ValueError(f"Invalid identity.timezone {name!r} (expected IANA name like 'Europe/Berlin')") from None
 
 
 def _mapping(data: Any, name: str) -> dict[str, Any]:

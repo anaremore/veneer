@@ -169,7 +169,7 @@ class HoneyPotSSHUserAuthServer(userauth.SSHUserAuthServer):
         if self._pamDeferred is not None:
             self.transport.sendDisconnect(  # type: ignore[union-attr]
                 DISCONNECT_PROTOCOL_ERROR,
-                "only one keyboard interactive attempt at a time",
+                b"only one keyboard interactive attempt at a time",
             )
             return defer.fail(error.IgnoreAuthentication())
         src_ip = self.transport.transport.getPeer().host  # type: ignore[union-attr]
@@ -228,7 +228,7 @@ class HoneyPotSSHUserAuthServer(userauth.SSHUserAuthServer):
             # sequence violations here do.
             self.transport.sendDisconnect(  # type: ignore[union-attr]
                 DISCONNECT_PROTOCOL_ERROR,
-                "unexpected keyboard interactive response",
+                b"unexpected keyboard interactive response",
             )
             return
 

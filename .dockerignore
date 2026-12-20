@@ -26,6 +26,10 @@ persona.yaml
 **/*.key
 **/id_rsa*
 **/id_ed25519*
+# Host keys, compiled VFS and generated config that a local build may leave in etc/
+etc/ssh_host_*
+etc/fs.pickle
+etc/cowrie.cfg
 
 # Stale Twisted plugin cache (regenerated during the image build)
 src/twisted/plugins/dropin.cache

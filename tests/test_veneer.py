@@ -628,7 +628,7 @@ def test_meminfo_is_reserved_aligned_and_seeded() -> None:  # B6
     for seed in map(str, range(20)):
         text = render_meminfo(resolve_profile(_spec("linux-server-cpu", seed)))
         mem = {k: int(v) for k, v in re.findall(r"(\w+):\s+(\d+) kB", text)}
-        assert all(v % 4 == 0 for v in mem.values())
+        assert all(v % 4 == 0 for k, v in mem.items() if k != "VmallocTotal")
         assert 0.95 < mem["MemTotal"] / (64 * 1024 * 1024) < 0.985
         assert mem["MemFree"] < mem["MemAvailable"] < mem["MemTotal"]
         ratios.add(round(mem["MemFree"] / mem["MemTotal"], 3))
@@ -838,5 +838,124 @@ def test_beacon_nested_chroot_collapses_linearly(depth: int) -> None:
     assert spec and spec.loader
     beacon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(beacon)
+    beacon.state.reset()
     # Previously one re-parse per prefix: deep chains hit the synth deadline and printed nothing.
     assert beacon._synthesize_shell_reply("chroot / " * depth + "id -u") == "0\n"
+
+
+# --- OCR batch 1/2 Medium findings ------------------------------------------------------
+
+
+def _load_script(name: str):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(f"_veneer_{name}", REPO_ROOT / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_fixed_now_makes_time_derived_fields_deterministic(compiled_presets) -> None:
+    from datetime import UTC, datetime
+
+    spec = _spec("dgx-h100-8x", seed="det-now")
+    a = resolve_profile(spec, now=FIXED_NOW)
+    b = resolve_profile(spec, now=datetime.fromtimestamp(FIXED_NOW, UTC))
+    assert a["os"]["fs_ctime"] == b["os"]["fs_ctime"] < FIXED_NOW
+    assert a["services"]["vllm"]["model_created"] == b["services"]["vllm"]["model_created"]
+    # compile_persona threads its `now` into resolve_profile.
+    _rt, prof = compiled_presets["dgx-h100-8x"]
+    spec2 = load_persona(PRESETS_DIR / "dgx-h100-8x.yaml")
+    spec2.seed = "dgx-h100-8x-fixed-seed-0000000000"[:32]
+    assert prof["os"]["fs_ctime"] == resolve_profile(spec2, now=FIXED_NOW)["os"]["fs_ctime"]
+
+
+@pytest.mark.parametrize("os_profile", ["ubuntu-22.04", "ubuntu-24.04", "debian-12", "rocky-9"])
+def test_meminfo_has_full_consistent_kernel_key_set(os_profile: str) -> None:
+    text = render_meminfo(resolve_profile(_spec("dgx-h100-8x", os_profile=os_profile)))
+    lines = text.splitlines()
+    assert 45 <= len(lines) <= 56
+    mem = {k: int(v) for k, v in re.findall(r"^([\w()]+):\s+(\d+)", text, re.M)}
+    for key in ("Active(anon)", "Dirty", "Writeback", "AnonPages", "Mapped", "Shmem", "Slab",
+                "SReclaimable", "SUnreclaim", "KernelStack", "PageTables", "CommitLimit",
+                "Committed_AS", "VmallocTotal", "HugePages_Total", "Hugepagesize", "DirectMap4k"):
+        assert key in mem, key
+    assert mem["Active"] == mem["Active(anon)"] + mem["Active(file)"]
+    assert mem["Inactive"] == mem["Inactive(anon)"] + mem["Inactive(file)"]
+    assert mem["Slab"] == mem["SReclaimable"] + mem["SUnreclaim"]
+    assert mem["Active(anon)"] + mem["Inactive(anon)"] == mem["AnonPages"] + mem["Shmem"]
+    assert mem["MemFree"] <= mem["MemAvailable"] <= mem["MemTotal"]
+    assert mem["Mlocked"] <= mem["Unevictable"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("domain", "corp.internal\n[output_jsonlog]"),
+        ("domain", "Bad_Domain"),
+        ("timezone", "UTC\r\nenabled = false"),
+        ("timezone", "Not/AZone"),
+        ("internal_ip", "10.1.2.300"),
+        ("internal_ip", "10.1.2.3\x00"),
+        ("bastion_ip", "bastion"),
+        ("bastion_ip2", "::1"),
+    ],
+)
+def test_schema_rejects_bad_identity_and_ini_injection(field: str, value: str) -> None:
+    spec = _spec("linux-server-cpu")
+    setattr(spec.identity, field, value)
+    with pytest.raises(ValueError):
+        spec.validate()
+
+
+def test_schema_rejects_control_chars_anywhere_and_ip_outside_subnet() -> None:
+    spec = _spec("linux-server-cpu")
+    spec.hardware.cpu.model = "Xeon\n[honeypot]\nhostname = x"
+    with pytest.raises(ValueError, match="control characters"):
+        spec.validate()
+    spec = _spec("linux-server-cpu")
+    spec.identity.subnet_prefix, spec.identity.internal_ip = "10.42", "10.43.1.5"
+    with pytest.raises(ValueError, match="outside subnet_prefix"):
+        spec.validate()
+    spec.identity.internal_ip, spec.identity.timezone, spec.identity.domain = (
+        "10.42.1.5", "Europe/Berlin", "corp.internal")
+    spec.validate()
+
+
+def test_missing_base_pickle_and_repo_root_fail_loudly(tmp_path: Path, monkeypatch) -> None:
+    import veneer.cli as cli
+
+    fake = tmp_path / "fake-repo"
+    (fake / "presets").mkdir(parents=True)
+    (fake / "honeyfs").mkdir()
+    with pytest.raises(ValueError, match="base virtual filesystem"):
+        compile_persona(_spec("linux-server-cpu"), fake, tmp_path / "rt", tmp_path / "data")
+    assert not (tmp_path / "rt" / "profile.json").exists()
+
+    monkeypatch.setattr(cli, "__file__", str(tmp_path / "a" / "b" / "c" / "cli.py"))
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="cannot locate the Veneer repository"):
+        cli._repo_root()
+    assert cli_main(["presets"]) == 2
+
+
+def test_fleet_digest_redaction_is_boundary_aware() -> None:
+    redact = _load_script("fleet_digest")._redact
+    text = "10.0.0.1 10.0.0.12 110.0.0.1 ip=10.0.0.1. sensor-1 sensor-10 mysensor-1 127.0.0.1"
+    out = redact(text, {"10.0.0.1", "sensor-1", "127.0.0.1"})
+    assert out == ("[REDACTED] 10.0.0.12 110.0.0.1 ip=[REDACTED]. [REDACTED] sensor-10 "
+                   "mysensor-1 127.0.0.1")
+
+
+def test_triage_admin_port_and_download_dir(monkeypatch) -> None:
+    triage = _load_script("triage_captures")
+    monkeypatch.delenv("VENEER_ADMIN_SSH_PORT", raising=False)
+    monkeypatch.setenv("VENEER_SSH_PORT", "2222")
+    assert triage._admin_port() == "2222"
+    monkeypatch.setenv("VENEER_ADMIN_SSH_PORT", "22022")
+    assert triage._admin_port() == "22022"
+    assert "DOWNLOAD_DIR = '/opt/veneer/data/downloads'" in triage.REMOTE_SCRIPT
+    assert "DOWNLOAD_DIR = \"/x/'q\"" in triage.remote_script("/x/'q")
+    for bad in ("relative/dir", "/tmp/x\nPY\nrm -rf /"):
+        with pytest.raises(ValueError):
+            triage.remote_script(bad)

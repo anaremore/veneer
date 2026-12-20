@@ -455,6 +455,8 @@ class FrontendSSHTransport(KexMessageTransport, TimeoutMixin):
         @param desc: a description of the reason for the disconnection.
         @type desc: C{str}
         """
+        if isinstance(desc, str):
+            desc = desc.encode("utf-8", errors="replace")
         if b"bad packet length" not in desc:
             self.sendPacket(
                 transport.MSG_DISCONNECT,

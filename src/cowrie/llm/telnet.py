@@ -101,17 +101,23 @@ class TelnetSessionProcessProtocol(protocol.ProcessProtocol):
         self.lostOutOrErrFlag = False
 
     def outReceived(self, data: bytes) -> None:
+        if self.session is None:
+            return
         self.session.write(data)
 
     def errReceived(self, data: bytes) -> None:
-        self._log.info("Error received: {data}", data=data.decode())
+        self._log.info(
+            "Error received: {data}", data=data.decode("utf-8", errors="replace")
+        )
 
     def outConnectionLost(self) -> None:
         """
-        EOF should only be sent when both STDOUT and STDERR have been closed.
+        Close the session once both STDOUT and STDERR have been closed.
         """
+        if self.session is None:
+            return
         if self.lostOutOrErrFlag:
-            self.session.conn.sendEOF(self.session)
+            self.session.loseConnection()
         else:
             self.lostOutOrErrFlag = True
 
@@ -119,6 +125,8 @@ class TelnetSessionProcessProtocol(protocol.ProcessProtocol):
         self.outConnectionLost()
 
     def connectionLost(self, reason=None):
+        if self.session is None:
+            return
         self.session.loseConnection()
         self.session = None
 
@@ -131,19 +139,31 @@ class TelnetSessionProcessProtocol(protocol.ProcessProtocol):
             )
         else:
             self._log.info("Process ended. Telnet session disconnected")
+        if self.session is None:
+            return
         self.session.loseConnection()
 
     def getHost(self):
+        if self.session is None:
+            return None
         return self.session.transport.getHost()
 
     def getPeer(self):
+        if self.session is None:
+            return None
         return self.session.transport.getPeer()
 
     def write(self, data):
+        if self.session is None:
+            return
         self.session.write(data)
 
     def writeSequence(self, seq):
+        if self.session is None:
+            return
         self.session.write(b"".join(seq))
 
     def loseConnection(self):
+        if self.session is None:
+            return
         self.session.loseConnection()

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from typing import Any
 
 from twisted.enterprise import adbapi
@@ -37,17 +36,14 @@ class Output(cowrie.core.output.Output):
         connection as the INSERT they follow.
         """
         sqliteFilename = CowrieConfig.get("output_sqlite", "db_file")
-        try:
-            self.db = adbapi.ConnectionPool(
-                "sqlite3",
-                database=sqliteFilename,
-                check_same_thread=False,
-                cp_min=1,
-                cp_max=1,
-            )
-            self.db.start()
-        except sqlite3.OperationalError as e:
-            self._log.info("{error}", error=e)
+        self.db = adbapi.ConnectionPool(
+            "sqlite3",
+            database=sqliteFilename,
+            check_same_thread=False,
+            cp_min=1,
+            cp_max=1,
+        )
+        self.db.start()
 
     def stop(self):
         """
@@ -96,7 +92,7 @@ class Output(cowrie.core.output.Output):
                     event["session"],
                     1,
                     event["username"],
-                    event["password"],
+                    event.get("password", ""),
                     event["timestamp"],
                 ),
             )
@@ -109,7 +105,7 @@ class Output(cowrie.core.output.Output):
                     event["session"],
                     0,
                     event["username"],
-                    event["password"],
+                    event.get("password", ""),
                     event["timestamp"],
                 ),
             )
@@ -141,7 +137,7 @@ class Output(cowrie.core.output.Output):
                 (
                     event["session"],
                     event["timestamp"],
-                    event["url"],
+                    event.get("url", ""),
                     event["outfile"],
                     event["shasum"],
                 ),
@@ -151,7 +147,13 @@ class Output(cowrie.core.output.Output):
             self.simpleQuery(
                 "INSERT INTO `downloads` (`session`, `timestamp`, `url`, `outfile`, `shasum`) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (event["session"], event["timestamp"], event["url"], None, None),
+                (
+                    event["session"],
+                    event["timestamp"],
+                    event.get("url", ""),
+                    None,
+                    None,
+                ),
             )
 
         elif event["eventid"] == "cowrie.session.file_upload":

@@ -7,8 +7,10 @@
 #   veneer-redirect.sh down  [PORT]   # remove redirect rules (idempotent)
 #   veneer-redirect.sh status
 #
-# PORT defaults to $VENEER_SSH_PORT or 2222. Backend: $VENEER_FW_BACKEND=nft|iptables
-# (auto-detected when unset). Normally driven by veneer-redirect.service.
+# PORT defaults to $VENEER_SSH_PORT or 2222 (the HONEYPOT port; never the admin sshd port).
+# Backend: $VENEER_FW_BACKEND=nft|iptables (auto-detected when unset). Only traffic
+# addressed to this host is redirected (routed/forwarded :22 traffic is untouched).
+# Normally driven by veneer-redirect.service.
 set -euo pipefail
 
 ACTION="${1:-status}"
@@ -120,7 +122,7 @@ nft_up() {
 table inet $NFT_TABLE {
   chain prerouting {
     type nat hook prerouting priority dstnat; policy accept;
-    tcp dport 22 redirect to :$TO_PORT comment "$COMMENT"
+    fib daddr type local tcp dport 22 redirect to :$TO_PORT comment "$COMMENT"
   }
 }
 EOF
@@ -132,7 +134,10 @@ nft_down() {
   fi
 }
 
-IPT_RULE=(PREROUTING -p tcp --dport 22 -m comment --comment "$COMMENT" -j REDIRECT --to-ports "$TO_PORT")
+IPT_RULE=(PREROUTING -p tcp --dport 22 -m addrtype --dst-type LOCAL
+          -m comment --comment "$COMMENT" -j REDIRECT --to-ports "$TO_PORT")
+# Pre-addrtype rule shape from older releases; removed on 'down' so upgrades leave no strays.
+IPT_RULE_LEGACY=(PREROUTING -p tcp --dport 22 -m comment --comment "$COMMENT" -j REDIRECT --to-ports "$TO_PORT")
 
 ipt_up() {
   local bin
@@ -152,6 +157,9 @@ ipt_down() {
     while "$bin" -t nat -C "${IPT_RULE[@]}" 2>/dev/null; do
       "$bin" -t nat -D "${IPT_RULE[@]}"
     done
+    while "$bin" -t nat -C "${IPT_RULE_LEGACY[@]}" 2>/dev/null; do
+      "$bin" -t nat -D "${IPT_RULE_LEGACY[@]}"
+    done
   done
 }
 
@@ -162,6 +170,12 @@ case "$ACTION" in
     check
     ;;
   up)
+    # Redirecting :22 onto the REAL sshd would expose the admin daemon to every scanner
+    # (and the honeypot would never see a session). Never allowed, not even with FORCE.
+    if grep -qx "$TO_PORT" <<<"$(sshd_ports || true)"; then
+      die "honeypot port $TO_PORT is a real sshd port; refusing to redirect :22 onto admin sshd.
+       Set VENEER_SSH_PORT to the honeypot's listen port (e.g. 2222)."
+    fi
     if [[ "${VENEER_REDIRECT_FORCE:-0}" != "1" && "${VENEER_REDIRECT_SKIP_CHECK:-0}" != "1" ]]; then
       check
     fi

@@ -14,12 +14,22 @@ from veneer.verifier import verify_runtime
 
 
 def _repo_root() -> Path:
+    """Locate the Veneer checkout (must contain both ``presets/`` and ``honeyfs/``).
+
+    Raises ``ValueError`` (reported as a clean CLI error) instead of silently
+    falling back to an unrelated working directory.
+    """
     # src/veneer/cli.py -> repo root is 2 levels up from src
     here = Path(__file__).resolve()
-    for candidate in (here.parent.parent.parent, Path.cwd()):
-        if (candidate / "presets").is_dir():
+    candidates = (here.parent.parent.parent, Path.cwd())
+    for candidate in candidates:
+        if (candidate / "presets").is_dir() and (candidate / "honeyfs").is_dir():
             return candidate
-    return Path.cwd()
+    tried = ", ".join(str(c) for c in candidates)
+    raise ValueError(
+        f"cannot locate the Veneer repository (need presets/ and honeyfs/); tried: {tried}. "
+        "Run veneer from the repository root."
+    )
 
 
 def cmd_presets(_args: argparse.Namespace) -> int:

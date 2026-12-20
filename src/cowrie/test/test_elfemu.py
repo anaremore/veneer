@@ -848,6 +848,79 @@ class ElfEmuHardeningTests(unittest.TestCase):
         self.assertTrue(tr.value().startswith(msg), tr.value())
         self.assertTrue(tr.value().endswith(b"# "), tr.value())
 
+    def test_open_fds_and_fork_caps_return_emfile_and_eagain(self) -> None:
+        # Loop opening sockets MAX_OPEN_FDS + 2 times; final syscall returns -EMFILE (-24).
+        count = elfemu.MAX_OPEN_FDS + 2
+        sock_body = (
+            b"\xb8\x29\x00\x00\x00"  # mov eax, 41 (socket)
+            b"\xbf\x02\x00\x00\x00"  # mov edi, 2
+            b"\xbe\x01\x00\x00\x00"  # mov esi, 1
+            b"\x31\xd2"  # xor edx, edx
+            b"\x0f\x05"  # syscall
+            b"\x41\xff\xcc"  # dec r12d
+        )
+        sock_loop = (
+            b"\x41\xbc" + struct.pack("<I", count)  # mov r12d, count
+            + sock_body
+            + struct.pack("<Bb", 0x75, -(len(sock_body) + 2))  # jnz sock_body
+            + b"\xf7\xd8"  # neg eax
+            + _EXIT_WITH_EAX
+        )
+        res_fd = elfemu.emulate_elf(_make_elf64(sock_loop))
+        self.assertEqual(res_fd.status, "ok", res_fd.error)
+        self.assertEqual(res_fd.exit_code, 24)  # EMFILE
+
+        # Loop forking MAX_FAKE_CHILDREN + 2 times; final syscall returns -EAGAIN (-11).
+        fcount = elfemu.MAX_FAKE_CHILDREN + 2
+        fork_body = (
+            b"\xb8\x39\x00\x00\x00"  # mov eax, 57 (fork)
+            b"\x0f\x05"  # syscall
+            b"\x41\xff\xcc"  # dec r12d
+        )
+        fork_loop = (
+            b"\x41\xbc" + struct.pack("<I", fcount)  # mov r12d, fcount
+            + fork_body
+            + struct.pack("<Bb", 0x75, -(len(fork_body) + 2))  # jnz fork_body
+            + b"\xf7\xd8"  # neg eax
+            + _EXIT_WITH_EAX
+        )
+        res_fork = elfemu.emulate_elf(_make_elf64(fork_loop))
+        self.assertEqual(res_fork.status, "ok", res_fork.error)
+        self.assertEqual(res_fork.exit_code, 11)  # EAGAIN
+        self.assertEqual(res_fork.forks, elfemu.MAX_FAKE_CHILDREN)
+
+    def test_connects_log_is_capped(self) -> None:
+        sa = struct.pack("<HH4s8s", 2, 0x5C11, bytes([1, 2, 3, 4]), b"\x00" * 8)
+        base = 0x400000
+        count = elfemu.MAX_CONNECTS_LOG + 10
+        init_code = b"\x41\xbc" + struct.pack("<I", count)  # mov r12d, count
+        exit_code = (
+            b"\xb8\x3c\x00\x00\x00"  # mov eax, 60 (exit)
+            b"\x31\xff"  # xor edi, edi
+            b"\x0f\x05"  # syscall
+        )
+        # loop_body length: 5 + 5 + 5 + 5 + 2 + 3 = 25, plus 2-byte jnz = 27
+        code_len = len(init_code) + 27 + len(exit_code)
+        sa_addr = base + 64 + 56 + code_len
+        loop_body = (
+            b"\xb8\x2a\x00\x00\x00"  # mov eax, 42 (connect)
+            b"\xbf\x03\x00\x00\x00"  # mov edi, 3
+            + struct.pack("<BI", 0xBE, sa_addr)  # mov esi, sa_addr
+            + b"\xba\x10\x00\x00\x00"  # mov edx, 16
+            b"\x0f\x05"  # syscall
+            b"\x41\xff\xcc"  # dec r12d
+        )
+        code = (
+            init_code
+            + loop_body
+            + struct.pack("<Bb", 0x75, -(len(loop_body) + 2))
+            + exit_code
+        )
+        assert len(code) == code_len
+        res = elfemu.emulate_elf(_make_elf64(code, sa, base=base))
+        self.assertEqual(res.status, "ok", res.error)
+        self.assertEqual(len(res.connects), elfemu.MAX_CONNECTS_LOG)
+
 
 if __name__ == "__main__":
     unittest.main()

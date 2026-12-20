@@ -332,8 +332,10 @@ def build_fs_pickle(
     gpu = profile["hardware"]["gpu"]
     gpu_enabled = bool(gpu["enabled"])
 
-    if base_pickle is not None and base_pickle.is_file():
-        with base_pickle.open("rb") as f:
+    if base_pickle is not None:
+        if not Path(base_pickle).is_file():
+            raise ValueError(f"base virtual filesystem not found: {base_pickle}")
+        with Path(base_pickle).open("rb") as f:
             tree = pickle.load(f)  # trusted, repo-shipped base tree
     else:
         tree = _empty_root(fs_ctime)

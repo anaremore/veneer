@@ -12,6 +12,7 @@ import hashlib
 import os
 import posixpath
 import re
+from collections import deque
 
 from cowrie.core.artifact import temp_download_path
 from cowrie.core.config import CowrieConfig
@@ -19,6 +20,11 @@ from cowrie.shell import fs
 from cowrie.shell.command import HoneyPotCommand
 
 commands = {}
+
+# `scp -r` queues the whole tree in memory before sending any of it.
+_MAX_SOURCE_DEPTH = 32
+_MAX_SOURCE_ENTRIES = 10_000
+_MAX_SOURCE_BYTES = 64 * 1024 * 1024
 
 
 class Command_scp(HoneyPotCommand):
@@ -40,7 +46,10 @@ class Command_scp(HoneyPotCommand):
     out_dir: str = ""
     target_file: str = ""
     source_mode: bool = False
-    _source_frames: list[bytes]
+    _source_frames: deque[bytes]
+    _source_entries: int = 0
+    _source_bytes: int = 0
+    _source_dirs: set[int]
     _source_had_error: bool = False
 
     def help(self) -> None:
@@ -64,7 +73,7 @@ class Command_scp(HoneyPotCommand):
         recursive = any(opt[0] == "-r" for opt in optlist)
 
         if self.source_mode:
-            self._source_frames = []
+            self._source_frames = deque()
             self._source_had_error = False
             self._build_source_frames(args, recursive)
             return
@@ -244,14 +253,41 @@ class Command_scp(HoneyPotCommand):
             self._source_frames.append(b"\x01scp: ambiguous target\n")
             self._source_had_error = True
             return
+        self._source_entries = 0
+        self._source_bytes = 0
+        self._source_dirs = set()
         for raw_target in targets:
             resolved = self.fs.resolve_path(raw_target, self.cwd)
             name = posixpath.basename(resolved.rstrip("/")) or "root"
             self._enqueue_source_path(resolved, name, raw_target, recursive)
 
+    def _source_limit_hit(self, display: str, depth: int) -> bool:
+        """True (after queueing an error) once the tree is too big to send."""
+        self._source_entries += 1
+        if depth > _MAX_SOURCE_DEPTH or self._source_entries > _MAX_SOURCE_ENTRIES:
+            if self._source_entries <= _MAX_SOURCE_ENTRIES + 1:
+                msg = f"scp: {display}: Too many files\n".encode(
+                    "utf-8", errors="replace"
+                )
+                self._source_frames.append(b"\x01" + msg)
+                self._source_had_error = True
+            return True
+        return False
+
     def _enqueue_source_path(
-        self, resolved: str, name: str, display: str, recursive: bool
+        self,
+        resolved: str,
+        name: str,
+        display: str,
+        recursive: bool,
+        depth: int = 0,
     ) -> None:
+        if self._source_limit_hit(display, depth):
+            return
+        # Within a recursive copy a symlinked directory is not followed: it
+        # could lead back to a directory above it.
+        if depth > 0 and self.fs.islink(resolved) and self.fs.isdir(resolved):
+            return
         if not self.fs.exists(resolved):
             msg = f"scp: {display}: No such file or directory\n".encode(
                 "utf-8", errors="replace"
@@ -272,12 +308,22 @@ class Command_scp(HoneyPotCommand):
                 mode = (st.st_mode & 0o7777) or 0o755
             except OSError:
                 mode = 0o755
+            node = self.fs.getfile(resolved)
+            if node is None or id(node) in self._source_dirs:
+                return
+            self._source_dirs.add(id(node))
             safe_name = name.encode("utf-8", errors="replace")
             self._source_frames.append(f"D{mode:04o} 0 ".encode() + safe_name + b"\n")
             for child in sorted(self.fs.listdir(resolved)):
+                if self._source_entries > _MAX_SOURCE_ENTRIES:
+                    break
                 child_path = posixpath.join(resolved, child)
                 self._enqueue_source_path(
-                    child_path, child, posixpath.join(display, child), recursive
+                    child_path,
+                    child,
+                    posixpath.join(display, child),
+                    recursive,
+                    depth + 1,
                 )
             self._source_frames.append(b"E\n")
             return
@@ -291,6 +337,13 @@ class Command_scp(HoneyPotCommand):
             )
             self._source_frames.append(b"\x01" + msg)
             self._source_had_error = True
+            return
+        self._source_bytes += len(body)
+        if self._source_bytes > _MAX_SOURCE_BYTES:
+            msg = f"scp: {display}: File too large\n".encode("utf-8", errors="replace")
+            self._source_frames.append(b"\x01" + msg)
+            self._source_had_error = True
+            self._source_entries = _MAX_SOURCE_ENTRIES + 2
             return
         safe_name = name.encode("utf-8", errors="replace")
         if getattr(self.protocol, "events", None) is not None:
@@ -312,7 +365,7 @@ class Command_scp(HoneyPotCommand):
             if ch not in (b"\x00", b"\x01", b"\x02"):
                 continue
             if self._source_frames:
-                frame = self._source_frames.pop(0)
+                frame = self._source_frames.popleft()
                 self.writeBytes(frame)
                 if frame.startswith((b"\x01", b"\x02")) and not self._source_frames:
                     self._cleanup_stdinlog()

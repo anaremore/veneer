@@ -9,6 +9,7 @@ import re
 
 from influxdb import InfluxDBClient
 from influxdb.exceptions import InfluxDBClientError
+from twisted.internet import threads
 from twisted.logger import Logger
 
 import cowrie.core.output
@@ -26,10 +27,13 @@ class Output(cowrie.core.output.Output):
         host = CowrieConfig.get("output_influx", "host", fallback="")
         port = CowrieConfig.getint("output_influx", "port", fallback=8086)
         ssl = CowrieConfig.getboolean("output_influx", "ssl", fallback=False)
+        timeout = CowrieConfig.getint("output_influx", "timeout", fallback=10)
 
         self.client = None
         try:
-            self.client = InfluxDBClient(host=host, port=port, ssl=ssl, verify_ssl=ssl)
+            self.client = InfluxDBClient(
+                host=host, port=port, ssl=ssl, verify_ssl=ssl, timeout=timeout
+            )
         except InfluxDBClientError as e:
             self._log.info(
                 "output_influx: I/O error({code}): '{msg}'", code=e.code, msg=e.message
@@ -147,7 +151,7 @@ class Output(cowrie.core.output.Output):
             m["fields"].update(
                 {
                     "username": event["username"],
-                    "password": event["password"],
+                    "password": event.get("password", ""),
                 }
             )
 
@@ -175,9 +179,12 @@ class Output(cowrie.core.output.Output):
             m["fields"].update({"duration_ms": event["duration_ms"]})
 
         elif eventid == "cowrie.client.version":
+            version = event["version"]
             m["fields"].update(
                 {
-                    "version": ",".join(event["version"]),
+                    "version": version
+                    if isinstance(version, str)
+                    else ",".join(version),
                 }
             )
 
@@ -222,10 +229,20 @@ class Output(cowrie.core.output.Output):
             )
             return
 
-        result = self.client.write_points([m])
+        d = threads.deferToThread(self.client.write_points, [m])
+        d.addCallback(self._on_write_done, eventid)
+        d.addErrback(self._on_write_error, eventid)
 
+    def _on_write_done(self, result, eventid):
         if not result:
             self._log.info(
                 "output_influx: error when writing '{eventid}' measurement in the db.",
                 eventid=eventid,
             )
+
+    def _on_write_error(self, failure, eventid):
+        self._log.warn(
+            "output_influx: exception writing '{eventid}' measurement: {error}",
+            eventid=eventid,
+            error=failure.getErrorMessage(),
+        )

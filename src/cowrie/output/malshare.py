@@ -10,6 +10,7 @@ More info https://malshare.com/doc.php
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -46,7 +47,7 @@ class Output(cowrie.core.output.Output):
 
     def write(self, event):
         if event["eventid"] == "cowrie.session.file_download":
-            p = urlparse(event["url"]).path
+            p = urlparse(event.get("url", "")).path
             if p == "":
                 fileName = event["shasum"]
             else:
@@ -55,23 +56,39 @@ class Output(cowrie.core.output.Output):
                     fileName = event["shasum"]
                 else:
                     fileName = b
+            fileName = re.sub(r"[^A-Za-z0-9._-]", "_", fileName) or event["shasum"]
 
-            self.postfile(event["outfile"], fileName)
+            d = self.postfile(event["outfile"], fileName)
+            d.addErrback(
+                lambda f: self._log.warn(
+                    "MalShare Request error: {error}", error=f.getErrorMessage()
+                )
+            )
 
         elif event["eventid"] == "cowrie.session.file_upload":
-            self.postfile(event["outfile"], event["filename"])
+            fileName = (
+                re.sub(r"[^A-Za-z0-9._-]", "_", event.get("filename", ""))
+                or event["shasum"]
+            )
+            d = self.postfile(event["outfile"], fileName)
+            d.addErrback(
+                lambda f: self._log.warn(
+                    "MalShare Request error: {error}", error=f.getErrorMessage()
+                )
+            )
 
     @defer.inlineCallbacks
     def postfile(self, artifact, fileName):
         """
         Send a file to MalShare
         """
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", str(fileName)) or "sample"
         url = (
             f"https://malshare.com/api.php?api_key={self.apiKey}&action=upload"
         ).encode()
         try:
             with open(artifact, "rb") as upload:
-                files: Any = {"upload": (fileName, upload)}
+                files: Any = {"upload": (safe_name, upload)}
                 response = yield treq.post(
                     url=url,
                     files=files,
@@ -90,7 +107,10 @@ class Output(cowrie.core.output.Output):
             return
 
         # Drain the body so the connection returns to the pool.
-        yield response.text()
+        try:
+            yield response.text()
+        except Exception as e:
+            self._log.info("MalShare response read failed: {error}", error=e)
 
         if 200 <= response.code < 300:
             self._log.info("Submitted to MalShare")

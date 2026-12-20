@@ -6,12 +6,16 @@ the environment (never commit live IPs or key paths):
 
   VENEER_NODES     Comma-separated ``label=host`` pairs, e.g.
                    ``sensor-1=192.0.2.10,sensor-2=192.0.2.11`` (required).
-  VENEER_SSH_KEY   Private key for the admin sshd (optional; ssh defaults otherwise).
-  VENEER_SSH_PORT  Admin sshd port (default 22022).
-  VENEER_SSH_USER  Admin login (default root).
+  VENEER_SSH_KEY         Private key for the admin sshd (optional; ssh defaults otherwise).
+  VENEER_ADMIN_SSH_PORT  Admin (real) sshd port (default 22022). The legacy
+                         VENEER_SSH_PORT is honoured only when VENEER_ADMIN_SSH_PORT
+                         is unset; note that elsewhere VENEER_SSH_PORT means the
+                         *honeypot* port, so prefer VENEER_ADMIN_SSH_PORT.
+  VENEER_SSH_USER        Admin login (default root).
+  VENEER_DOWNLOAD_DIR    Remote capture directory (default /opt/veneer/data/downloads).
 
-Inspects every captured file in /opt/cowrie/app/var/lib/cowrie/downloads/
-strictly read-only (never executes captured artifacts):
+Inspects every captured file in the remote capture directory strictly
+read-only (never executes captured artifacts):
   - File type, size, Shannon entropy
   - Runtime/packer/family signatures (UPX, Go/CGO, Rust, GCC, XMRig/RandomX, PAM, CUDA)
   - Plaintext scan for Monero wallets and stratum/pool IOCs, plus a single-byte
@@ -51,12 +55,17 @@ def _nodes() -> list[tuple[str, str]]:
     return nodes
 
 
-REMOTE_SCRIPT = r'''
+DEFAULT_DOWNLOAD_DIR = "/opt/veneer/data/downloads"
+
+# DOWNLOAD_DIR is substituted as a Python string literal (repr), inside a quoted
+# heredoc, so the value can neither break out into the shell nor into code.
+REMOTE_SCRIPT_TEMPLATE = r'''
 python3 - << 'PY'
 import glob, math, os, re, subprocess
 
+DOWNLOAD_DIR = @DOWNLOAD_DIR@
 files = sorted(
-    glob.glob("/opt/cowrie/app/var/lib/cowrie/downloads/*"),
+    glob.glob(os.path.join(glob.escape(DOWNLOAD_DIR), "*")),
     key=os.path.getmtime,
     reverse=True,
 )
@@ -118,14 +127,38 @@ PY
 '''
 
 
+def remote_script(download_dir: str) -> str:
+    """Remote triage script for ``download_dir`` (absolute, no control characters)."""
+    if not download_dir.startswith("/") or _UNSAFE_TERM_RE.search(download_dir):
+        raise ValueError(f"VENEER_DOWNLOAD_DIR must be an absolute path: {download_dir!r}")
+    return REMOTE_SCRIPT_TEMPLATE.replace("@DOWNLOAD_DIR@", repr(download_dir), 1)
+
+
+# Backwards-compatible module constant (default capture directory).
+REMOTE_SCRIPT = remote_script(DEFAULT_DOWNLOAD_DIR)
+
+
+def _admin_port() -> str:
+    return (
+        os.environ.get("VENEER_ADMIN_SSH_PORT", "").strip()
+        or os.environ.get("VENEER_SSH_PORT", "").strip()
+        or "22022"
+    )
+
+
 def main() -> int:
     nodes = _nodes()
     if not nodes:
         print("Set VENEER_NODES='label=host[,label=host...]' (see module docstring).", file=sys.stderr)
         return 2
     key = os.environ.get("VENEER_SSH_KEY", "").strip()
-    port = os.environ.get("VENEER_SSH_PORT", "").strip() or "22022"
+    port = _admin_port()
     user = os.environ.get("VENEER_SSH_USER", "").strip() or "root"
+    try:
+        script = remote_script(os.environ.get("VENEER_DOWNLOAD_DIR", "").strip() or DEFAULT_DOWNLOAD_DIR)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     for label, host in nodes:
         print("=" * 78)
         print(term_safe(f"{label} [{host}] — Static Triage (Read-Only)"))
@@ -133,7 +166,7 @@ def main() -> int:
         cmd = ["ssh", *(["-i", key] if key else []), "-p", port,
                "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
                f"{user}@{host}", "tr -d '\\r' | bash -s"]
-        res = subprocess.run(cmd, input=REMOTE_SCRIPT, text=True, capture_output=True, check=False)
+        res = subprocess.run(cmd, input=script, text=True, capture_output=True, check=False)
         if res.stdout:
             print("\n".join(term_safe(line) for line in res.stdout.rstrip().splitlines()))
         if res.returncode != 0 and res.stderr:

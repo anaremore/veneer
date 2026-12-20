@@ -16,6 +16,7 @@ from __future__ import annotations
 import socket
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from twisted.internet import reactor, task
@@ -29,6 +30,7 @@ from cowrie.core.config import CowrieConfig
 # ────────────────────────────────────────────
 BUCKETS_LEN = (0, 4, 8, 12, 16, 20, 40)
 BUCKETS_DUR = (1, 5, 15, 30, 60, 120, 300, 900, 1800, 3600)
+ALLOWED_DOWNLOAD_PROTOS = frozenset({"http", "https", "ftp", "tftp", "other"})
 
 sessions_total = Counter(
     "cowrie_sessions_total", "Total SSH/Telnet sessions", ["transport", "sensor"]
@@ -43,7 +45,7 @@ session_duration = Histogram(
     buckets=BUCKETS_DUR,
 )
 source_ip_total = Counter(
-    "cowrie_source_ip_total", "Sessions per source IP", ["ip", "asn_country"]
+    "cowrie_source_ip_total", "Sessions per source ASN/country", ["asn_country"]
 )
 
 source_ip_card = Gauge(
@@ -51,14 +53,14 @@ source_ip_card = Gauge(
 )
 
 login_attempts = Counter(
-    "cowrie_login_attempts_total", "Login attempts", ["result", "username"]
+    "cowrie_login_attempts_total", "Login attempts", ["result"]
 )
 password_length = Histogram(
     "cowrie_password_length", "Password length histogram", buckets=BUCKETS_LEN
 )
 
 commands_total = Counter(
-    "cowrie_command_total", "Commands executed", ["command", "sensor"]
+    "cowrie_command_total", "Commands executed", ["sensor"]
 )
 
 dl_bytes_total = Counter(
@@ -73,8 +75,7 @@ dl_time_hist = Histogram(
 
 outbound_total = Counter(
     "cowrie_connection_outbound_total",
-    "Outbound direct‑tcpip connections",
-    ["dst_ip", "dst_port"],
+    "Outbound direct-tcpip connections",
 )
 
 loop_lag_hist = Histogram("cowrie_event_loop_lag_seconds", "Twisted reactor lag (s)")
@@ -91,11 +92,19 @@ class Output(cowrie.core.output.Output):
             "honeypot", "hostname", fallback=socket.gethostname()
         )
         port = CowrieConfig.getint("output_prometheus", "port", fallback=9000)
-        addr = CowrieConfig.get("output_prometheus", "address", fallback="::")
+        addr = CowrieConfig.get("output_prometheus", "address", fallback="127.0.0.1")
         self.debug = CowrieConfig.getboolean(
             "output_prometheus", "debug", fallback=False
         )
-        start_http_server(port, addr=addr)
+        self._http_server: Any = None
+        self._http_thread: Any = None
+        server_handle = start_http_server(port, addr=addr)
+        if isinstance(server_handle, tuple) and len(server_handle) >= 1:
+            self._http_server = server_handle[0]
+            if len(server_handle) >= 2:
+                self._http_thread = server_handle[1]
+        elif server_handle is not None:
+            self._http_server = server_handle
 
         if self.debug:
             self._log.info("[Prometheus] Exporter started on port: {port}", port=port)
@@ -162,9 +171,8 @@ class Output(cowrie.core.output.Output):
         sessions_active.labels(transport, sensor).inc()
         self._start_times[sid] = ev["time"] if "time" in ev else time.time()
 
-        ip = ev.get("src_ip", "unknown")
         asn = ev.get("src_persist_as", "UNK")
-        source_ip_total.labels(ip, asn).inc()
+        source_ip_total.labels(asn).inc()
 
     def _on_session_closed(self, ev: dict[str, Any]) -> None:
         sid = ev["session"]
@@ -179,27 +187,25 @@ class Output(cowrie.core.output.Output):
 
     def _on_login(self, ev: dict[str, Any], *, success: bool) -> None:
         res = "success" if success else "fail"
-        user = ev.get("username", "unknown")
         passwd = ev.get("password", "")
-        login_attempts.labels(res, user).inc()
+        login_attempts.labels(res).inc()
         if passwd:
             password_length.observe(len(str(passwd)))
 
     def _on_command(self, ev: dict[str, Any]) -> None:
-        cmd = ev.get("input", "").strip().split(" ")[0][:30]  # first token
-        commands_total.labels(cmd, self.host_label).inc()
+        commands_total.labels(self.host_label).inc()
 
     def _on_download(self, ev: dict[str, Any]) -> None:
-        proto = ev.get("shasum", "").split(":")[0] or "unknown"
+        raw_url = ev.get("url", "")
+        scheme = urlparse(raw_url if isinstance(raw_url, str) else "").scheme.lower()
+        proto = scheme if scheme in ALLOWED_DOWNLOAD_PROTOS else "other"
         size = int(ev.get("len", 0))
         dtime = float(ev.get("duration", 0))
         dl_bytes_total.labels(proto, self.host_label).inc(size)
         dl_time_hist.labels(proto).observe(dtime)
 
     def _on_outbound(self, ev: dict[str, Any]) -> None:
-        dst_ip = ev.get("dst_ip", "unknown")
-        dst_port = str(ev.get("dst_port", "0"))
-        outbound_total.labels(dst_ip, dst_port).inc()
+        outbound_total.inc()
 
     def _report_loop_lag(self) -> None:
         before = time.time()
@@ -215,3 +221,14 @@ class Output(cowrie.core.output.Output):
         for _interval, loop in getattr(self, "_loops", []):
             if loop.running:
                 loop.stop()
+        server = getattr(self, "_http_server", None)
+        if server is not None:
+            if hasattr(server, "shutdown"):
+                server.shutdown()
+            if hasattr(server, "server_close"):
+                server.server_close()
+            self._http_server = None
+        thread = getattr(self, "_http_thread", None)
+        if thread is not None and hasattr(thread, "join"):
+            thread.join(timeout=2.0)
+            self._http_thread = None

@@ -445,10 +445,9 @@ class Command_pgrep(HoneyPotCommand):
         self.exit_code = 2
 
     def call(self) -> None:
-        import re
-
         from cowrie.commands.ps import kill_host_process, process_table
         from cowrie.shell import jobs as jobmod
+        from cowrie.shell import matching
 
         full = exact = newest = oldest = count = False
         list_name = list_full = False
@@ -510,11 +509,16 @@ class Command_pgrep(HoneyPotCommand):
             return
 
         rows = [r for r in process_table(self) if r["pid"] != self.pid]
+        # The process table holds attacker-chosen command lines (bash -c ...),
+        # and the pattern is attacker input too: match within a time budget.
+        budget = matching.MatchBudget()
         matchers = []
         for pat in patterns:
             try:
-                matchers.append(re.compile(pat if not exact else f"(?:{pat})\\Z"))
-            except re.error:
+                matchers.append(
+                    budget.compile(pat if not exact else f"\\A(?:{pat})\\Z")
+                )
+            except matching.error:
                 self._usage(f"invalid regular expression: {pat}")
                 return
         hits = []
@@ -526,7 +530,7 @@ class Command_pgrep(HoneyPotCommand):
                 ok = all(hay == p or posixpath.basename(r["args"].split()[0] if r["args"].split() else "") == p for p in patterns) if patterns else True
             else:
                 hay = r["args"] if full else r["comm"]
-                ok = all((m.match(hay) if exact else m.search(hay)) for m in matchers)
+                ok = all(m.search(hay) for m in matchers)
             if ok:
                 hits.append(r)
         if hits and (newest or oldest):

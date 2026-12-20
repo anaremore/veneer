@@ -37,7 +37,7 @@ class Output(cowrie.core.output.Output):
         msgtxt = f"[Cowrie {event['sensor']}]\nEvent: {event['eventid']}\nSource: {event['src_ip']}\nSession: {event['session']}"
 
         if event["eventid"] == "cowrie.login.success":
-            msgtxt += f"\nUsername: {event['username']}\nPassword: {event['password']}"
+            msgtxt += f"\nUsername: {event['username']}\nPassword: {event.get('password', '')}"
             self._send(msgtxt)
         elif event["eventid"] in ("cowrie.command.failed", "cowrie.command.input"):
             msgtxt += f"\nCommand: {event['input']}"
@@ -62,8 +62,10 @@ class Output(cowrie.core.output.Output):
             f"{self.api_url}/v2/send",
             data=payload,
             headers=headers,
+            timeout=15,
             allow_redirects=False,
         )
+        d.addCallback(lambda resp: resp.content())
         d.addErrback(
             lambda f: self._log.failure("Signal plugin request failed", failure=f)
         )

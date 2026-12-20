@@ -175,6 +175,12 @@ or available locally via: info '(coreutils) du invocation'\n"""
                 self._emit(own, display_path)
             return own
 
+        # With -L a symlink can lead back to a directory above it; like du(1),
+        # count each directory once rather than recurse forever.
+        if id(node) in self._visited:
+            return 0
+        self._visited.add(id(node))
+
         total = own
         children = node[fs.A_CONTENTS]
         if isinstance(children, list):
@@ -203,6 +209,7 @@ or available locally via: info '(coreutils) du invocation'\n"""
         return total
 
     def call(self) -> None:
+        self._visited: set[int] = set()
         self._human = False
         self._si = False
         self._show_all = False

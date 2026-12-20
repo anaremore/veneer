@@ -417,8 +417,8 @@ def formatOCSF(logentry: dict[str, Any]) -> dict[str, Any]:
         case "cowrie.session.closed":
             # activity_id 2 = "Close" (the session ended).
             _ssh_activity(ocsf, logentry, 2, "Close")
-            # Cowrie reports duration in seconds (as a string); OCSF wants ms.
-            ocsf["duration"] = int(float(logentry["duration"]) * 1000)
+            # Cowrie reports duration_ms in milliseconds; OCSF duration is in ms.
+            ocsf["duration"] = int(logentry["duration_ms"])
         case "cowrie.command.input":
             # activity_id 1 = "Launch".
             _process_activity(ocsf, logentry, 1, "Launch")
@@ -428,8 +428,8 @@ def formatOCSF(logentry: dict[str, Any]) -> dict[str, Any]:
         case "cowrie.log.closed":
             # activity_id 99 = "Other"; the TTY session log file being closed.
             _filesystem_activity(ocsf, logentry, 99, "Close")
-            # Cowrie reports duration in seconds (as a string); OCSF wants ms.
-            ocsf["duration"] = int(float(logentry["duration"]) * 1000)
+            # Cowrie reports duration_ms in milliseconds; OCSF duration is in ms.
+            ocsf["duration"] = int(logentry["duration_ms"])
             path = logentry["ttylog"]
             shasum = logentry["shasum"]
             ocsf["file"] = {

@@ -8,6 +8,7 @@ GNU coreutils 8.32 seq command.
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,16 @@ _MAX_ITEMS = 100_000
 # strings (seq 1e800000) or spin without progress (seq 1e4000 1e4000).
 _MAX_MAGNITUDE = Decimal(10) ** 18
 _MAX_PRECISION = 18
+# `seq -f '%999999999f'` pads every item to the width it names, and `-s` is
+# repeated between items, so both widths and the total output are bounded.
+_MAX_FORMAT_WIDTH = 1024
+_MAX_FORMAT_LENGTH = 1024
+_MAX_OUTPUT = 4 * 1024 * 1024
+# literal text, one float conversion, literal text; "%%" is a literal percent
+_FORMAT = re.compile(
+    r"(?P<pre>(?:[^%]|%%)*)%(?P<flags>[-+ #0]*)(?P<width>\d*)"
+    r"(?:\.(?P<prec>\d*))?(?P<conv>[eEfFgG])(?P<post>(?:[^%]|%%)*)\Z"
+)
 
 
 def _looks_like_number(s: str) -> bool:
@@ -31,6 +42,18 @@ def _looks_like_number(s: str) -> bool:
         return True
     except InvalidOperation:
         return False
+
+
+def _format_ok(fmt: str) -> bool:
+    if len(fmt) > _MAX_FORMAT_LENGTH:
+        return False
+    match = _FORMAT.match(fmt)
+    if match is None:
+        return False
+    return all(
+        len(match.group(name) or "") <= 4 and int(match.group(name) or 0) <= _MAX_FORMAT_WIDTH
+        for name in ("width", "prec")
+    )
 
 
 class Command_seq(HoneyPotCommand):
@@ -146,7 +169,13 @@ class Command_seq(HoneyPotCommand):
         if equal_width:
             width = max(len(f"{first:.{prec}f}"), len(f"{last:.{prec}f}"))
 
+        if fmt is not None and not _format_ok(fmt):
+            self.errorWrite(f"seq: invalid format string: '{fmt}'\n")
+            self.exit_code = 1
+            return
+
         out: list[str] = []
+        size = 0
         cur = first
         count = 0
         while (step > 0 and cur <= last) or (step < 0 and cur >= last):
@@ -155,7 +184,7 @@ class Command_seq(HoneyPotCommand):
             if fmt is not None:
                 try:
                     out.append(fmt % float(cur))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError, MemoryError):
                     self.errorWrite(f"seq: invalid format string: '{fmt}'\n")
                     self.exit_code = 1
                     return
@@ -167,6 +196,10 @@ class Command_seq(HoneyPotCommand):
                     out.append(s.zfill(width))
             else:
                 out.append(f"{cur:.{prec}f}" if prec > 0 else str(int(cur)))
+            size += len(out[-1]) + len(separator)
+            if size > _MAX_OUTPUT:
+                out.pop()
+                break
             nxt = cur + step
             if nxt == cur:
                 break

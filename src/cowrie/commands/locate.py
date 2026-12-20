@@ -6,10 +6,15 @@
 from __future__ import annotations
 
 import getopt
+import posixpath
 
+from cowrie.shell import fs
 from cowrie.shell.command import HoneyPotCommand
 
 commands = {}
+
+# More directories than any honeypot filesystem holds; a safety bound only.
+_MAX_DIRECTORIES = 50_000
 
 LOCATE_HELP = """Usage: locate [OPTION]... [PATTERN]...
 Search for entries in a mlocate database.
@@ -87,16 +92,33 @@ class Command_locate(HoneyPotCommand):
             return
 
     def find_path(self, args, paths_list, curdir):
+        """Collect the files under ``curdir`` whose path contains args[0].
+        Symlinks are not followed, and each directory is visited once, so a
+        link back up the tree cannot loop."""
         arg = args[0]
-        home_dir = self.fs.listdir(curdir)
-        for hf in home_dir:
-            abs_path = self.fs.resolve_path(hf, curdir)
-            if self.fs.isdir(hf):
-                self.find_path(args, paths_list, abs_path)
-            elif self.fs.isfile(abs_path):
-                resolve_path = self.fs.resolve_path(hf, curdir)
-                if arg in resolve_path and paths_list.count(resolve_path) == 0:
-                    paths_list.append(resolve_path)
+        found = set(paths_list)
+        visited: set[int] = set()
+        root = self.fs.getfile(curdir)
+        # (path, node) of the directories still to walk
+        stack = [(curdir, root)] if root is not None else []
+        while stack and len(visited) < _MAX_DIRECTORIES:
+            directory, node = stack.pop()
+            if id(node) in visited or not isinstance(node[fs.A_CONTENTS], list):
+                continue
+            visited.add(id(node))
+            subdirs = []
+            for entry in node[fs.A_CONTENTS]:
+                kind = entry[fs.A_TYPE]
+                if kind == fs.T_LINK:
+                    continue
+                abs_path = posixpath.join(directory, entry[fs.A_NAME])
+                if kind == fs.T_DIR:
+                    subdirs.append((abs_path, entry))
+                elif kind == fs.T_FILE and arg in abs_path and abs_path not in found:
+                    found.add(abs_path)
+                    paths_list.append(abs_path)
+            # Keep the order of a depth-first walk.
+            stack.extend(reversed(subdirs))
 
         return paths_list
 

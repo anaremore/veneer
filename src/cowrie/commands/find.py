@@ -48,6 +48,10 @@ if TYPE_CHECKING:
 commands: dict[str, Callable[..., Any]] = {}
 
 MAX_EXEC_INVOCATIONS = 2000
+# `find -exec find -exec ...` would multiply the cap per level, all on the
+# reactor. Every level shares one budget, kept on the protocol, and nesting
+# stops after this many levels.
+MAX_EXEC_DEPTH = 4
 _EXEC_PLUS_BATCH = 500
 
 _TYPE_MAP: dict[str, int] = {
@@ -422,6 +426,9 @@ class Command_find(HoneyPotCommand):
         self.has_action: bool = False
         self.exec_nodes: list[_ExecNode] = []
         self.exec_count: int = 0
+        if getattr(self.protocol, "_find_exec_depth", 0) == 0:
+            # Not run from another find's -exec: start a fresh shared budget.
+            self.protocol._find_exec_total = 0  # type: ignore[attr-defined]
         self.now: float = time.time()
         self._pruned: bool = False
         self.last_exit_code: int = 0
@@ -1251,12 +1258,19 @@ class Command_find(HoneyPotCommand):
     def _run_subcommand(self, argv: list[str], exec_cwd: str) -> int:
         if not argv:
             return 1
-        if self.exec_count >= MAX_EXEC_INVOCATIONS:
+        depth: int = getattr(self.protocol, "_find_exec_depth", 0)
+        total: int = getattr(self.protocol, "_find_exec_total", 0)
+        if (
+            self.exec_count >= MAX_EXEC_INVOCATIONS
+            or total >= MAX_EXEC_INVOCATIONS
+            or depth >= MAX_EXEC_DEPTH
+        ):
             # Honeypot-only safety cap. Real find has no such limit, so stop
             # quietly as if the walk had finished rather than printing a
             # message no Ubuntu box would ever show.
             raise _QuitTraversal()
         self.exec_count += 1
+        self.protocol._find_exec_total = total + 1  # type: ignore[attr-defined]
 
         cmd = argv[0]
         cmd_args = argv[1:]
@@ -1270,6 +1284,7 @@ class Command_find(HoneyPotCommand):
         saved_pp = getattr(self.protocol, "pp", None)
         saved_cwd = self.cwd
         self.last_exit_code = 0
+        self.protocol._find_exec_depth = depth + 1  # type: ignore[attr-defined]
         try:
             self.cwd = exec_cwd
             pp = PipeProtocol(
@@ -1286,6 +1301,7 @@ class Command_find(HoneyPotCommand):
         finally:
             self.cwd = saved_cwd
             self.protocol.pp = saved_pp
+            self.protocol._find_exec_depth = depth  # type: ignore[attr-defined]
         return self.last_exit_code
 
 

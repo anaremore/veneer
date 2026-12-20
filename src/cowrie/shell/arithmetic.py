@@ -44,6 +44,14 @@ _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ@_"
 # How deeply a variable's value may refer to further variables before bash
 # gives up, which also stops a self-reference such as x=x
 _MAX_RECURSION = 32
+# Shared evaluation budget across all variable expansions in one evaluate()
+# call, stopping exponential variable-expansion DAGs (a=b+b; b=c+c; ...).
+_MAX_STEPS = 10_000
+# Maximum nesting depth of parentheses, unary operators, right-associative **,
+# ternary ?:, and variable expansions to prevent Python RecursionError.
+# Each parenthesised subexpression adds ~15 frames across precedence levels,
+# so 32 stays comfortably below Python's 1000-frame stack limit.
+_MAX_NESTING = 32
 
 _TOKEN = re.compile(
     r"""
@@ -92,11 +100,18 @@ class _Evaluator:
     """
 
     def __init__(
-        self, expression: str, lookup: Callable[[str], str | None], depth: int
+        self,
+        expression: str,
+        lookup: Callable[[str], str | None],
+        depth: int,
+        budget: list[int],
+        nesting: int = 0,
     ) -> None:
         self.expression = expression
         self.lookup = lookup
         self.depth = depth
+        self.budget = budget
+        self.nesting = nesting
         self.tokens: list[tuple[str, str, int]] = []  # (kind, text, offset)
         pos = 0
         while pos < len(expression):
@@ -105,10 +120,21 @@ class _Evaluator:
                 self.fail("arithmetic syntax error: invalid arithmetic operator", pos)
             assert match is not None and match.lastgroup is not None
             if match.lastgroup != "space":
+                self._step(pos)
                 self.tokens.append((match.lastgroup, match.group(), pos))
             pos = match.end()
         self.index = 0
         self.evaluating = True
+
+    def _step(self, offset: int = 0, cost: int = 1) -> None:
+        self.budget[0] -= cost
+        if self.budget[0] < 0:
+            self.fail("expression evaluation limit exceeded", offset)
+
+    def _enter_nesting(self, offset: int) -> None:
+        self.nesting += 1
+        if self.nesting > _MAX_NESTING:
+            self.fail("expression recursion level exceeded", offset)
 
     def fail(self, message: str, offset: int) -> None:
         raise ArithmeticExpansionError(
@@ -138,26 +164,33 @@ class _Evaluator:
         condition = self.binary(0)
         if self.peek() != "?":
             return condition
-        self.index += 1
-        outer = self.evaluating
-        self.evaluating = outer and condition != 0
-        then = self.ternary()
-        if self.peek() != ":":
-            self.fail(
-                "arithmetic syntax error: `:' expected for conditional expression",
-                self.offset(),
-            )
-        self.index += 1
-        self.evaluating = outer and condition == 0
-        otherwise = self.ternary()
-        self.evaluating = outer
-        return then if condition else otherwise
+        q_offset = self.offset()
+        self._step(q_offset)
+        self._enter_nesting(q_offset)
+        try:
+            self.index += 1
+            outer = self.evaluating
+            self.evaluating = outer and condition != 0
+            then = self.ternary()
+            if self.peek() != ":":
+                self.fail(
+                    "arithmetic syntax error: `:' expected for conditional expression",
+                    self.offset(),
+                )
+            self.index += 1
+            self.evaluating = outer and condition == 0
+            otherwise = self.ternary()
+            self.evaluating = outer
+            return then if condition else otherwise
+        finally:
+            self.nesting -= 1
 
     def binary(self, level: int) -> int:
         if level == len(_BINARY_LEVELS):
             return self.power()
         left = self.binary(level + 1)
         while (op := self.peek()) in _BINARY_LEVELS[level]:
+            self._step(self.offset())
             self.index += 1
             outer = self.evaluating
             if op == "&&":
@@ -174,8 +207,14 @@ class _Evaluator:
         base = self.unary()
         if self.peek() != "**":
             return base
-        self.index += 1
-        exponent = self.power()  # right-associative
+        op_offset = self.offset()
+        self._step(op_offset)
+        self._enter_nesting(op_offset)
+        try:
+            self.index += 1
+            exponent = self.power()  # right-associative
+        finally:
+            self.nesting -= 1
         if exponent < 0:
             if self.evaluating:
                 self.fail("exponent less than 0", self.tokens[self.index - 1][2])
@@ -185,8 +224,14 @@ class _Evaluator:
     def unary(self) -> int:
         op = self.peek()
         if op in ("+", "-", "!", "~"):
-            self.index += 1
-            value = self.unary()
+            op_offset = self.offset()
+            self._step(op_offset)
+            self._enter_nesting(op_offset)
+            try:
+                self.index += 1
+                value = self.unary()
+            finally:
+                self.nesting -= 1
             if op == "-":
                 return _wrap(-value)
             if op == "!":
@@ -201,13 +246,18 @@ class _Evaluator:
             previous = self.tokens[self.index - 1][2] if self.tokens else 0
             self.fail("arithmetic syntax error: operand expected", previous)
         kind, text, offset = self.tokens[self.index]
+        self._step(offset)
         self.index += 1
         if text == "(":
-            value = self.ternary()
-            if self.peek() != ")":
-                self.fail("arithmetic syntax error: `)' expected", self.offset())
-            self.index += 1
-            return value
+            self._enter_nesting(offset)
+            try:
+                value = self.ternary()
+                if self.peek() != ")":
+                    self.fail("arithmetic syntax error: `)' expected", self.offset())
+                self.index += 1
+                return value
+            finally:
+                self.nesting -= 1
         if kind == "number":
             return self.number(text, offset)
         if kind == "name":
@@ -219,32 +269,49 @@ class _Evaluator:
         base, digits = 10, text
         if "#" in text:
             prefix, digits = text.split("#", 1)
-            base = int(prefix) if prefix.isdigit() else 0
+            # Valid bases are 2..64; guard against >4300-digit prefixes that
+            # would trigger Python's int_max_str_digits ValueError.
+            stripped = prefix.lstrip("0") or "0"
+            if not prefix.isdigit() or len(stripped) > 2:
+                self.fail("invalid arithmetic base", offset)
+            base = int(stripped)
             if not 2 <= base <= 64:
                 self.fail("invalid arithmetic base", offset)
         elif text[:2] in ("0x", "0X"):
             base, digits = 16, text[2:]
         elif len(text) > 1 and text[0] == "0":
             base = 8
+        if not digits:
+            self.fail("invalid number", offset)
+        # Charge step budget for very long digit runs and reduce mod 2^64 each
+        # step so huge literals never allocate giant bigints.
+        self._step(offset, cost=max(1, len(digits) // 16))
         if base <= 36:
             digits = digits.lower()
         value = 0
+        mask = _INT_MOD - 1
         for digit in digits:
             place = _DIGITS.find(digit)
             if not 0 <= place < base:
                 self.fail("value too great for base", offset)
-            value = value * base + place
-        if not digits:
-            self.fail("invalid number", offset)
+            value = (value * base + place) & mask
         return _wrap(value)
 
     def variable(self, name: str, offset: int) -> int:
+        if not self.evaluating:
+            return 0
         value = self.lookup(name)
         if value is None or not value.strip():
             return 0
         if self.depth >= _MAX_RECURSION:
             self.fail("expression recursion level exceeded", offset)
-        return _Evaluator(value, self.lookup, self.depth + 1).run()
+        self._enter_nesting(offset)
+        try:
+            return _Evaluator(
+                value, self.lookup, self.depth + 1, self.budget, self.nesting
+            ).run()
+        finally:
+            self.nesting -= 1
 
     def apply(self, op: str, left: int, right: int, right_offset: int) -> int:
         if op in ("/", "%"):
@@ -301,4 +368,9 @@ def evaluate(expression: str, lookup: Callable[[str], str | None]) -> int:
 
     Raises :class:`ArithmeticExpansionError` for an expression bash rejects.
     """
-    return _Evaluator(expression, lookup, 0).run()
+    try:
+        return _Evaluator(expression, lookup, 0, [_MAX_STEPS]).run()
+    except RecursionError:
+        raise ArithmeticExpansionError(
+            expression, "expression recursion level exceeded", ""
+        ) from None

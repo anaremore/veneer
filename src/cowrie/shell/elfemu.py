@@ -18,6 +18,7 @@ Nothing ever executes on the host CPU or touches the network:
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import hashlib
 import json
@@ -46,6 +47,11 @@ DEFAULT_SOCKET_PATH = "/run/cowrie-elf-emu/emu.sock"
 MAX_GUEST_MEM_BYTES = 32 * 1024 * 1024
 # Cap on argv/envp string bytes copied onto the initial guest stack.
 MAX_ARGENV_BYTES = 64 * 1024
+# Hard caps on per-emulation syscall state to bound memory in the daemon.
+MAX_OPEN_FDS = 256
+MAX_CONNECTS_LOG = 32
+MAX_KILLS_LOG = 32
+MAX_FAKE_CHILDREN = 256
 
 # Linux address-family numbers (host socket.* constants differ on non-Linux).
 _LINUX_AF_INET = 2
@@ -57,11 +63,13 @@ _ENOENT = 2
 _ESRCH = 3
 _EBADF = 9
 _ECHILD = 10
+_EAGAIN = 11
 _ENOMEM = 12
 _EFAULT = 14
 _ENOTDIR = 20
 _EISDIR = 21
 _EINVAL = 22
+_EMFILE = 24
 _ENOTTY = 25
 _ERANGE = 34
 _ENOSYS = 38
@@ -451,6 +459,15 @@ def emulate_elf(
         return EmuResult("error", error=f"unicorn_missing:{exc}")
 
     is_64 = cls.arch == "x86_64"
+    argv_list = [a.encode("utf-8", "surrogateescape") for a in (argv or ["./prog"])]
+    envp_list = [
+        e.encode("utf-8", "surrogateescape")
+        for e in (envp or ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f"HOME={cwd}"])
+    ]
+    argenv_bytes = sum(len(s) + 1 + word_sz_for(is_64) for s in (*argv_list, *envp_list))
+    if argenv_bytes > MAX_ARGENV_BYTES:
+        return EmuResult("error", error="load_failed:argv_envp_too_large")
+
     mu = Uc(UC_ARCH_X86, UC_MODE_64 if is_64 else UC_MODE_32)
 
     # Parse ELF header + load PT_LOAD segments
@@ -488,7 +505,7 @@ def emulate_elf(
             return False
         return all(p not in mapped_pages for p in range(start, end, 0x1000))
 
-    def ensure_mapped(addr: int, size: int) -> None:
+    def ensure_mapped(uc: Any, addr: int, size: int) -> None:
         """Map [addr, addr+size) or raise _GuestMemError before touching Unicorn."""
         start, end = _range_pages(addr, size)
         new_pages = sum(1 for p in range(start, end, 0x1000) if p not in mapped_pages)
@@ -501,21 +518,12 @@ def emulate_elf(
                 run_end = cur + 0x1000
                 while run_end < end and run_end not in mapped_pages:
                     run_end += 0x1000
-                mu.mem_map(cur, run_end - cur, UC_PROT_ALL)
+                uc.mem_map(cur, run_end - cur, UC_PROT_ALL)
                 for p in range(cur, run_end, 0x1000):
                     mapped_pages.add(p)
                 cur = run_end
             else:
                 cur += 0x1000
-
-    argv_list = [a.encode("utf-8", "surrogateescape") for a in (argv or ["./prog"])]
-    envp_list = [
-        e.encode("utf-8", "surrogateescape")
-        for e in (envp or ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f"HOME={cwd}"])
-    ]
-    argenv_bytes = sum(len(s) + 1 + word_sz_for(is_64) for s in (*argv_list, *envp_list))
-    if argenv_bytes > MAX_ARGENV_BYTES:
-        return EmuResult("error", error="load_failed:argv_envp_too_large")
 
     max_vaddr = 0
     try:
@@ -536,17 +544,17 @@ def emulate_elf(
             if p_type != PT_LOAD or p_memsz == 0:
                 continue
             vaddr = p_vaddr + load_bias
-            ensure_mapped(vaddr, p_memsz)
+            ensure_mapped(mu, vaddr, p_memsz)
             if p_filesz > 0 and p_offset < len(raw):
                 seg = raw[p_offset : p_offset + min(p_filesz, p_memsz)]
                 mu.mem_write(vaddr, seg)
             max_vaddr = max(max_vaddr, vaddr + p_memsz)
 
         brk_cur = [_align_up(max(max_vaddr, 0x600000))]
-        ensure_mapped(brk_cur[0], 0x20000)
+        ensure_mapped(mu, brk_cur[0], 0x20000)
 
         # Map stack and build initial Linux argv/envp/auxv layout
-        ensure_mapped(stack_top - stack_size, stack_size)
+        ensure_mapped(mu, stack_top - stack_size, stack_size)
 
         sp = stack_top - 0x200
         rand_addr = sp
@@ -583,6 +591,8 @@ def emulate_elf(
         sp -= len(words) * word_sz
         mu.mem_write(sp, b"".join(struct.pack(word_fmt, w) for w in words))
     except (UcError, _GuestMemError, struct.error) as exc:
+        if hasattr(mu, "close"):
+            mu.close()
         return EmuResult("error", error=f"load_failed:{exc}")
 
     if is_64:
@@ -699,6 +709,8 @@ def emulate_elf(
     def handle_open(path_str: str) -> int:
         norm = _norm_path(path_str)
         log_sc(f"open:{norm}")
+        if len(open_fds) >= MAX_OPEN_FDS:
+            return -_EMFILE
         dir_entries = _proc_dir_entries(norm)
         if dir_entries is not None:
             fd = next_fd[0]
@@ -713,17 +725,17 @@ def emulate_elf(
             return fd
         return -_ENOENT
 
-    def handle_stat_path(path_str: str, buf_addr: int, is_64_stat: bool) -> int:
+    def handle_stat_path(uc: Any, path_str: str, buf_addr: int, is_64_stat: bool) -> int:
         norm = _norm_path(path_str)
         dir_entries = _proc_dir_entries(norm)
         if dir_entries is not None:
             st = _build_stat_x86_64(0, is_dir=True) if is_64_stat else _build_stat64_x86(0, is_dir=True)
-            mu.mem_write(buf_addr, st)
+            uc.mem_write(buf_addr, st)
             return 0
         data = _resolve_file_data(norm)
         if data is not None:
             st = _build_stat_x86_64(len(data)) if is_64_stat else _build_stat64_x86(len(data))
-            mu.mem_write(buf_addr, st)
+            uc.mem_write(buf_addr, st)
             return 0
         return -_ENOENT
 
@@ -733,7 +745,7 @@ def emulate_elf(
             return 0
         return -_ENOENT
 
-    def handle_readlink(path_str: str, buf_addr: int, bufsiz: int) -> int:
+    def handle_readlink(uc: Any, path_str: str, buf_addr: int, bufsiz: int) -> int:
         norm = _norm_path(path_str)
         target: bytes | None = None
         if norm == "/proc/self":
@@ -753,10 +765,10 @@ def emulate_elf(
             return -_ENOENT
         n = max(0, min(len(target), bufsiz))
         if n:
-            mu.mem_write(buf_addr, target[:n])
+            uc.mem_write(buf_addr, target[:n])
         return n
 
-    def handle_getdents(fd: int, dirp: int, count: int, is_64_dirent: bool, long_sz: int) -> int:
+    def handle_getdents(uc: Any, fd: int, dirp: int, count: int, is_64_dirent: bool, long_sz: int) -> int:
         if fd not in open_fds:
             return -_EBADF
         fpath, fdata, foff, dir_entries = open_fds[fd]
@@ -806,13 +818,15 @@ def emulate_elf(
             out.extend(rec)
             idx += 1
         try:
-            mu.mem_write(dirp, bytes(out))
+            uc.mem_write(dirp, bytes(out))
         except Exception:
             return -_EFAULT
         open_fds[fd] = (fpath, fdata, idx, dir_entries)
         return len(out)
 
     def handle_fork() -> int:
+        if len(fake_children) >= MAX_FAKE_CHILDREN:
+            return -_EAGAIN
         cpid = next_child_pid[0]
         next_child_pid[0] += 1
         fake_children.append(cpid)
@@ -820,19 +834,21 @@ def emulate_elf(
         log_sc(f"fork:{cpid}")
         return cpid
 
-    def handle_clone(flags: int, parent_tid: int) -> int:
+    def handle_clone(uc: Any, flags: int, parent_tid: int) -> int:
         if flags & _CLONE_THREAD:
             log_sc(f"clone_thread:0x{flags:x}")
             return -_ENOSYS
         cpid = handle_fork()
+        if cpid < 0:
+            return cpid
         if (flags & _CLONE_PARENT_SETTID) and parent_tid:
             try:
-                mu.mem_write(parent_tid, struct.pack("<I", cpid))
+                uc.mem_write(parent_tid, struct.pack("<I", cpid))
             except Exception:
                 pass
         return cpid
 
-    def handle_wait4(wpid: int, status_ptr: int) -> int:
+    def handle_wait4(uc: Any, wpid: int, status_ptr: int) -> int:
         signed_pid = struct.unpack("<i", struct.pack("<I", wpid & 0xFFFFFFFF))[0]
         if not fake_children:
             return -_ECHILD
@@ -845,13 +861,13 @@ def emulate_elf(
             return -_ECHILD
         if status_ptr:
             try:
-                mu.mem_write(status_ptr, struct.pack("<i", 0))
+                uc.mem_write(status_ptr, struct.pack("<i", 0))
             except Exception:
                 return -_EFAULT
         log_sc(f"wait4:{reaped}")
         return reaped
 
-    def handle_kill(raw_pid: int, raw_sig: int) -> int | None:
+    def handle_kill(uc: Any, raw_pid: int, raw_sig: int) -> int | None:
         target_pid = struct.unpack("<i", struct.pack("<I", raw_pid & 0xFFFFFFFF))[0]
         sig = raw_sig & 0xFFFFFFFF
         if target_pid <= 0:
@@ -861,7 +877,7 @@ def emulate_elf(
                 log_sc(f"kill_self:{pid}:{sig}")
                 exit_code[0] = (128 + sig) & 0xFF
                 exited[0] = True
-                mu.emu_stop()
+                uc.emu_stop()
                 return None
             return 0
         proc = proc_map.get(target_pid)
@@ -872,14 +888,15 @@ def emulate_elf(
         if uid != 0 and target_uid != uid:
             log_sc(f"kill_eperm:{target_pid}:{sig}")
             return -_EPERM
-        kills_log.append((target_pid, int(sig)))
+        if len(kills_log) < MAX_KILLS_LOG:
+            kills_log.append((target_pid, int(sig)))
         log_sc(f"kill:{target_pid}:{sig}")
         return 0
 
-    def handle_write(fd: int, buf_addr: int, count: int) -> int:
+    def handle_write(uc: Any, fd: int, buf_addr: int, count: int) -> int:
         count = max(0, min(count, 16384))
         try:
-            data = bytes(mu.mem_read(buf_addr, count)) if count else b""
+            data = bytes(uc.mem_read(buf_addr, count)) if count else b""
         except Exception:
             return -_EFAULT
         if fd == 1:
@@ -896,7 +913,7 @@ def emulate_elf(
             return count
         return -_EBADF
 
-    def handle_read(fd: int, buf_addr: int, count: int) -> int:
+    def handle_read(uc: Any, fd: int, buf_addr: int, count: int) -> int:
         if fd not in open_fds:
             return 0 if fd == 0 else -_EBADF
         fpath, fdata, foff, dir_entries = open_fds[fd]
@@ -905,7 +922,7 @@ def emulate_elf(
         chunk = fdata[foff : foff + max(0, min(count, 65536))]
         if chunk:
             try:
-                mu.mem_write(buf_addr, chunk)
+                uc.mem_write(buf_addr, chunk)
             except UcError:
                 return -_EFAULT
             open_fds[fd] = (fpath, fdata, foff + len(chunk), None)
@@ -933,7 +950,7 @@ def emulate_elf(
         open_fds[fd] = (fp, fd_data, noff, dir_entries)
         return noff
 
-    def handle_uname(buf_addr: int) -> int:
+    def handle_uname(uc: Any, buf_addr: int) -> int:
         log_sc("uname")
         fields = [
             b"Linux",
@@ -944,10 +961,10 @@ def emulate_elf(
             b"(none)",
         ]
         uts = b"".join(f[:64].ljust(65, b"\x00") for f in fields)
-        mu.mem_write(buf_addr, uts)
+        uc.mem_write(buf_addr, uts)
         return 0
 
-    def handle_mmap(addr: int, length: int) -> int:
+    def handle_mmap(uc: Any, addr: int, length: int) -> int:
         if length == 0 or length > 16 * 1024 * 1024:
             return -_EINVAL if length == 0 else -_ENOMEM
         length = _align_up(length)
@@ -960,66 +977,66 @@ def emulate_elf(
             if not range_is_free(base, length):
                 return -_ENOMEM
         try:
-            ensure_mapped(base, length)
+            ensure_mapped(uc, base, length)
         except _GuestMemError:
             return -_ENOMEM
         if base != addr:
             mmap_cursor[0] = base
         return base
 
-    def handle_brk(new_brk: int) -> int:
+    def handle_brk(uc: Any, new_brk: int) -> int:
         if new_brk == 0 or new_brk < brk_cur[0]:
             return brk_cur[0]
         if new_brk - brk_cur[0] > 16 * 1024 * 1024:
             return brk_cur[0]
         try:
-            ensure_mapped(brk_cur[0], new_brk - brk_cur[0])
+            ensure_mapped(uc, brk_cur[0], new_brk - brk_cur[0])
         except _GuestMemError:
             # Linux brk reports failure by returning the unchanged break.
             return brk_cur[0]
         brk_cur[0] = new_brk
         return new_brk
 
-    def dispatch_x86_64() -> None:
-        nr = mu.reg_read(UC_X86_REG_RAX)
-        a1 = mu.reg_read(UC_X86_REG_RDI)
-        a2 = mu.reg_read(UC_X86_REG_RSI)
-        a3 = mu.reg_read(UC_X86_REG_RDX)
-        a4 = mu.reg_read(UC_X86_REG_R10)
-        _a5 = mu.reg_read(UC_X86_REG_R8)
-        _a6 = mu.reg_read(UC_X86_REG_R9)
+    def dispatch_x86_64(uc: Any) -> None:
+        nr = uc.reg_read(UC_X86_REG_RAX)
+        a1 = uc.reg_read(UC_X86_REG_RDI)
+        a2 = uc.reg_read(UC_X86_REG_RSI)
+        a3 = uc.reg_read(UC_X86_REG_RDX)
+        a4 = uc.reg_read(UC_X86_REG_R10)
+        _a5 = uc.reg_read(UC_X86_REG_R8)
+        _a6 = uc.reg_read(UC_X86_REG_R9)
 
         ret: int = -_ENOSYS
         if nr == 0:  # read
-            ret = handle_read(a1, a2, a3)
+            ret = handle_read(uc, a1, a2, a3)
         elif nr == 1:  # write
-            ret = handle_write(a1, a2, a3)
+            ret = handle_write(uc, a1, a2, a3)
         elif nr == 2:  # open
-            ret = handle_open(_read_cstr(mu, a1))
+            ret = handle_open(_read_cstr(uc, a1))
         elif nr == 3:  # close
             open_fds.pop(a1, None)
             ret = 0
         elif nr == 4 or nr == 6:  # stat / lstat
-            ret = handle_stat_path(_read_cstr(mu, a1), a2, True)
+            ret = handle_stat_path(uc, _read_cstr(uc, a1), a2, True)
         elif nr == 5:  # fstat
             if a1 in (0, 1, 2):
-                mu.mem_write(a2, _build_stat_x86_64(0))
+                uc.mem_write(a2, _build_stat_x86_64(0))
                 ret = 0
             elif a1 in open_fds:
                 _, fdata, _, dir_entries = open_fds[a1]
                 is_dir = dir_entries is not None
-                mu.mem_write(a2, _build_stat_x86_64(0 if is_dir else len(fdata), is_dir=is_dir))
+                uc.mem_write(a2, _build_stat_x86_64(0 if is_dir else len(fdata), is_dir=is_dir))
                 ret = 0
             else:
                 ret = -_EBADF
         elif nr == 8:  # lseek
             ret = handle_lseek(a1, a2, a3, 64)
         elif nr == 9:  # mmap
-            ret = handle_mmap(a1, a2)
+            ret = handle_mmap(uc, a1, a2)
         elif nr in (10, 11):  # mprotect / munmap
             ret = 0
         elif nr == 12:  # brk
-            ret = handle_brk(a1)
+            ret = handle_brk(uc, a1)
         elif nr in (13, 14):  # rt_sigaction / rt_sigprocmask
             ret = 0
         elif nr == 16:  # ioctl
@@ -1027,68 +1044,71 @@ def emulate_elf(
         elif nr == 20:  # writev
             total = 0
             for idx in range(min(a3, 32)):
-                iov_base, iov_len = struct.unpack("<QQ", bytes(mu.mem_read(a2 + idx * 16, 16)))
-                w = handle_write(a1, iov_base, iov_len)
+                iov_base, iov_len = struct.unpack("<QQ", bytes(uc.mem_read(a2 + idx * 16, 16)))
+                w = handle_write(uc, a1, iov_base, iov_len)
                 if w < 0:
                     total = w
                     break
                 total += w
             ret = total
         elif nr == 21:  # access
-            ret = handle_access(_read_cstr(mu, a1))
+            ret = handle_access(_read_cstr(uc, a1))
         elif nr == 39:  # getpid
             ret = pid
         elif nr == 41:  # socket
-            fd = next_fd[0]
-            next_fd[0] += 1
-            open_fds[fd] = ("socket", b"", 0, None)
-            log_sc(f"socket(af={a1},type={a2})")
-            ret = fd
+            if len(open_fds) >= MAX_OPEN_FDS:
+                ret = -_EMFILE
+            else:
+                fd = next_fd[0]
+                next_fd[0] += 1
+                open_fds[fd] = ("socket", b"", 0, None)
+                log_sc(f"socket(af={a1},type={a2})")
+                ret = fd
         elif nr in (42, 44):  # connect / sendto
             sa_ptr = a2 if nr == 42 else a4
             sa_len = a3 if nr == 42 else 28
             target = ""
             if sa_ptr and sa_len:
                 try:
-                    target = _parse_sockaddr(bytes(mu.mem_read(sa_ptr, min(sa_len, 32))))
+                    target = _parse_sockaddr(bytes(uc.mem_read(sa_ptr, min(sa_len, 32))))
                 except Exception:
                     target = "bad_addr"
-            if target:
+            if target and len(connects_log) < MAX_CONNECTS_LOG:
                 connects_log.append(target)
             log_sc(f"connect:{target}")
             ret = -_ENETUNREACH
         elif nr == 56:  # clone
-            ret = handle_clone(a1, a3)
+            ret = handle_clone(uc, a1, a3)
         elif nr in (57, 58):  # fork / vfork
             ret = handle_fork()
         elif nr == 60 or nr == 231:  # exit / exit_group
             exit_code[0] = a1 & 0xFF
             exited[0] = True
-            mu.emu_stop()
+            uc.emu_stop()
             return
         elif nr == 61:  # wait4
-            ret = handle_wait4(a1, a2)
+            ret = handle_wait4(uc, a1, a2)
         elif nr == 62:  # kill
-            kres = handle_kill(a1, a2)
+            kres = handle_kill(uc, a1, a2)
             if kres is None:
                 return
             ret = kres
         elif nr == 63:  # uname
-            ret = handle_uname(a1)
+            ret = handle_uname(uc, a1)
         elif nr == 78:  # getdents
-            ret = handle_getdents(a1, a2, a3, is_64_dirent=False, long_sz=8)
+            ret = handle_getdents(uc, a1, a2, a3, is_64_dirent=False, long_sz=8)
         elif nr == 79:  # getcwd
             b = cwd.encode() + b"\x00"
             if len(b) <= a2:
-                mu.mem_write(a1, b)
+                uc.mem_write(a1, b)
                 ret = len(b)
             else:
                 ret = -_ERANGE
         elif nr == 89:  # readlink
-            ret = handle_readlink(_read_cstr(mu, a1), a2, a3)
+            ret = handle_readlink(uc, _read_cstr(uc, a1), a2, a3)
         elif nr == 96:  # gettimeofday
             now = time.time()
-            mu.mem_write(a1, struct.pack("<qq", int(now), int((now % 1) * 1_000_000)))
+            uc.mem_write(a1, struct.pack("<qq", int(now), int((now % 1) * 1_000_000)))
             ret = 0
         elif nr in (102, 107):  # getuid / geteuid
             ret = uid
@@ -1098,7 +1118,7 @@ def emulate_elf(
             ret = max(1, pid - 1)
         elif nr == 158:  # arch_prctl
             if a1 == 0x1002:  # ARCH_SET_FS
-                mu.reg_write(UC_X86_REG_FS_BASE, a2)
+                uc.reg_write(UC_X86_REG_FS_BASE, a2)
                 ret = 0
             else:
                 ret = 0
@@ -1107,63 +1127,63 @@ def emulate_elf(
         elif nr == 201:  # time
             t = int(time.time())
             if a1:
-                mu.mem_write(a1, struct.pack("<q", t))
+                uc.mem_write(a1, struct.pack("<q", t))
             ret = t
         elif nr == 217:  # getdents64
-            ret = handle_getdents(a1, a2, a3, is_64_dirent=True, long_sz=8)
+            ret = handle_getdents(uc, a1, a2, a3, is_64_dirent=True, long_sz=8)
         elif nr in (218, 273, 302, 334):  # set_tid_address / set_robust_list / prlimit64 / rseq
             ret = pid if nr == 218 else 0
         elif nr == 228:  # clock_gettime
             now = time.time()
-            mu.mem_write(a2, struct.pack("<qq", int(now), int((now % 1) * 1_000_000_000)))
+            uc.mem_write(a2, struct.pack("<qq", int(now), int((now % 1) * 1_000_000_000)))
             ret = 0
         elif nr == 257:  # openat
-            ret = handle_open(_read_cstr(mu, a2))
+            ret = handle_open(_read_cstr(uc, a2))
         elif nr == 262:  # newfstatat
-            ret = handle_stat_path(_read_cstr(mu, a2), a3, True)
+            ret = handle_stat_path(uc, _read_cstr(uc, a2), a3, True)
         elif nr == 267:  # readlinkat
-            ret = handle_readlink(_read_cstr(mu, a2), a3, a4)
+            ret = handle_readlink(uc, _read_cstr(uc, a2), a3, a4)
         elif nr == 318:  # getrandom
             n = max(0, min(a2, 4096))
-            mu.mem_write(a1, (hashlib.sha512(b"h100-emu-rand").digest() * 64)[:n])
+            uc.mem_write(a1, (hashlib.sha512(b"h100-emu-rand").digest() * 64)[:n])
             ret = n
         else:
             log_sc(f"unimpl_x64:{nr}")
             ret = -_ENOSYS
 
-        mu.reg_write(UC_X86_REG_RAX, ret & 0xFFFFFFFFFFFFFFFF)
+        uc.reg_write(UC_X86_REG_RAX, ret & 0xFFFFFFFFFFFFFFFF)
 
-    def dispatch_x86() -> None:
-        nr = mu.reg_read(UC_X86_REG_EAX)
-        a1 = mu.reg_read(UC_X86_REG_EBX)
-        a2 = mu.reg_read(UC_X86_REG_ECX)
-        a3 = mu.reg_read(UC_X86_REG_EDX)
-        _a4 = mu.reg_read(UC_X86_REG_ESI)
-        _a5 = mu.reg_read(UC_X86_REG_EDI)
+    def dispatch_x86(uc: Any) -> None:
+        nr = uc.reg_read(UC_X86_REG_EAX)
+        a1 = uc.reg_read(UC_X86_REG_EBX)
+        a2 = uc.reg_read(UC_X86_REG_ECX)
+        a3 = uc.reg_read(UC_X86_REG_EDX)
+        _a4 = uc.reg_read(UC_X86_REG_ESI)
+        _a5 = uc.reg_read(UC_X86_REG_EDI)
 
         ret: int = -_ENOSYS
         if nr in (1, 252):  # exit / exit_group
             exit_code[0] = a1 & 0xFF
             exited[0] = True
-            mu.emu_stop()
+            uc.emu_stop()
             return
         elif nr == 2:  # fork
             ret = handle_fork()
         elif nr == 3:  # read
-            ret = handle_read(a1, a2, a3)
+            ret = handle_read(uc, a1, a2, a3)
         elif nr == 4:  # write
-            ret = handle_write(a1, a2, a3)
+            ret = handle_write(uc, a1, a2, a3)
         elif nr == 5:  # open
-            ret = handle_open(_read_cstr(mu, a1))
+            ret = handle_open(_read_cstr(uc, a1))
         elif nr == 6:  # close
             open_fds.pop(a1, None)
             ret = 0
         elif nr == 7:  # waitpid
-            ret = handle_wait4(a1, a2)
+            ret = handle_wait4(uc, a1, a2)
         elif nr == 13:  # time
             t = int(time.time())
             if a1:
-                mu.mem_write(a1, struct.pack("<I", t))
+                uc.mem_write(a1, struct.pack("<I", t))
             ret = t
         elif nr == 19:  # lseek
             ret = handle_lseek(a1, a2, a3, 32)
@@ -1172,33 +1192,33 @@ def emulate_elf(
         elif nr in (24, 49, 199, 201):  # getuid / geteuid / getuid32 / geteuid32
             ret = uid
         elif nr == 33:  # access
-            ret = handle_access(_read_cstr(mu, a1))
+            ret = handle_access(_read_cstr(uc, a1))
         elif nr == 37:  # kill
-            kres = handle_kill(a1, a2)
+            kres = handle_kill(uc, a1, a2)
             if kres is None:
                 return
             ret = kres
         elif nr in (47, 50, 200, 202):  # getgid / getegid / getgid32 / getegid32
             ret = gid
         elif nr == 45:  # brk
-            ret = handle_brk(a1)
+            ret = handle_brk(uc, a1)
         elif nr == 85:  # readlink
-            ret = handle_readlink(_read_cstr(mu, a1), a2, a3)
+            ret = handle_readlink(uc, _read_cstr(uc, a1), a2, a3)
         elif nr in (106, 107, 195, 196):  # stat / lstat / stat64 / lstat64
-            ret = handle_stat_path(_read_cstr(mu, a1), a2, False)
+            ret = handle_stat_path(uc, _read_cstr(uc, a1), a2, False)
         elif nr == 114:  # wait4
-            ret = handle_wait4(a1, a2)
+            ret = handle_wait4(uc, a1, a2)
         elif nr == 120:  # clone
-            ret = handle_clone(a1, a3)
+            ret = handle_clone(uc, a1, a3)
         elif nr == 122:  # uname
-            ret = handle_uname(a1)
+            ret = handle_uname(uc, a1)
         elif nr == 141:  # getdents
-            ret = handle_getdents(a1, a2, a3, is_64_dirent=False, long_sz=4)
+            ret = handle_getdents(uc, a1, a2, a3, is_64_dirent=False, long_sz=4)
         elif nr == 146:  # writev
             total = 0
             for idx in range(min(a3, 32)):
-                iov_base, iov_len = struct.unpack("<II", bytes(mu.mem_read(a2 + idx * 8, 8)))
-                w = handle_write(a1, iov_base, iov_len)
+                iov_base, iov_len = struct.unpack("<II", bytes(uc.mem_read(a2 + idx * 8, 8)))
+                w = handle_write(uc, a1, iov_base, iov_len)
                 if w < 0:
                     total = w
                     break
@@ -1207,37 +1227,40 @@ def emulate_elf(
         elif nr == 190:  # vfork
             ret = handle_fork()
         elif nr == 192:  # mmap2
-            ret = handle_mmap(a1, a2)
+            ret = handle_mmap(uc, a1, a2)
         elif nr in (197, 108):  # fstat64 / fstat
             if a1 in (0, 1, 2):
-                mu.mem_write(a2, _build_stat64_x86(0))
+                uc.mem_write(a2, _build_stat64_x86(0))
                 ret = 0
             elif a1 in open_fds:
                 _, fdata, _, dir_entries = open_fds[a1]
                 is_dir = dir_entries is not None
-                mu.mem_write(a2, _build_stat64_x86(0 if is_dir else len(fdata), is_dir=is_dir))
+                uc.mem_write(a2, _build_stat64_x86(0 if is_dir else len(fdata), is_dir=is_dir))
                 ret = 0
             else:
                 ret = -_EBADF
         elif nr == 220:  # getdents64
-            ret = handle_getdents(a1, a2, a3, is_64_dirent=True, long_sz=4)
+            ret = handle_getdents(uc, a1, a2, a3, is_64_dirent=True, long_sz=4)
         elif nr == 295:  # openat
-            ret = handle_open(_read_cstr(mu, a2))
+            ret = handle_open(_read_cstr(uc, a2))
         elif nr == 300:  # fstatat64
-            ret = handle_stat_path(_read_cstr(mu, a2), a3, False)
+            ret = handle_stat_path(uc, _read_cstr(uc, a2), a3, False)
         elif nr == 305:  # readlinkat
-            ret = handle_readlink(_read_cstr(mu, a2), a3, _a4)
+            ret = handle_readlink(uc, _read_cstr(uc, a2), a3, _a4)
         elif nr == 359:  # socket
-            fd = next_fd[0]
-            next_fd[0] += 1
-            open_fds[fd] = ("socket", b"", 0, None)
-            ret = fd
+            if len(open_fds) >= MAX_OPEN_FDS:
+                ret = -_EMFILE
+            else:
+                fd = next_fd[0]
+                next_fd[0] += 1
+                open_fds[fd] = ("socket", b"", 0, None)
+                ret = fd
         elif nr == 362:  # connect
             try:
-                target = _parse_sockaddr(bytes(mu.mem_read(a2, min(a3, 32))))
+                target = _parse_sockaddr(bytes(uc.mem_read(a2, min(a3, 32))))
             except Exception:
                 target = "bad_addr"
-            if target:
+            if target and len(connects_log) < MAX_CONNECTS_LOG:
                 connects_log.append(target)
             log_sc(f"connect:{target}")
             ret = -_ENETUNREACH
@@ -1245,7 +1268,7 @@ def emulate_elf(
             log_sc(f"unimpl_x86:{nr}")
             ret = -_ENOSYS
 
-        mu.reg_write(UC_X86_REG_EAX, ret & 0xFFFFFFFF)
+        uc.reg_write(UC_X86_REG_EAX, ret & 0xFFFFFFFF)
 
     def hook_cpuid(uc: Any, _user_data: Any) -> int:
         _spoof_cpuid(uc, is_64)
@@ -1256,41 +1279,51 @@ def emulate_elf(
     # (stat, readlink, read, uname, fstat, writev, getcwd, time, getrandom...).
     def hook_syscall(uc: Any, _user_data: Any) -> None:
         try:
-            dispatch_x86_64()
+            dispatch_x86_64(uc)
         except (UcError, struct.error):
-            mu.reg_write(UC_X86_REG_RAX, -_EFAULT & 0xFFFFFFFFFFFFFFFF)
+            uc.reg_write(UC_X86_REG_RAX, -_EFAULT & 0xFFFFFFFFFFFFFFFF)
 
     def hook_intr(uc: Any, intno: int, _user_data: Any) -> None:
         if intno == 0x80:
             try:
-                dispatch_x86()
+                dispatch_x86(uc)
             except (UcError, struct.error):
-                mu.reg_write(UC_X86_REG_EAX, -_EFAULT & 0xFFFFFFFF)
+                uc.reg_write(UC_X86_REG_EAX, -_EFAULT & 0xFFFFFFFF)
         else:
             uc.emu_stop()
 
-    mu.hook_add(UC_HOOK_INSN, hook_cpuid, None, 1, 0, UC_X86_INS_CPUID)
-    if is_64:
-        mu.hook_add(UC_HOOK_INSN, hook_syscall, None, 1, 0, UC_X86_INS_SYSCALL)
-    else:
-        mu.hook_add(UC_HOOK_INTR, hook_intr)
-
+    hooks: list[int] = []
     entry = e_entry + load_bias
     try:
-        mu.emu_start(entry, 0, timeout=timeout_us, count=max_insns)
-    except UcError as exc:
-        if not exited[0]:
-            return EmuResult(
-                status="error",
-                exit_code=exit_code[0],
-                stdout=bytes(stdout_buf),
-                stderr=bytes(stderr_buf),
-                syscalls=syscalls_log,
-                connects=connects_log,
-                forks=fork_count[0],
-                kills=kills_log,
-                error=str(exc),
+        hooks.append(mu.hook_add(UC_HOOK_INSN, hook_cpuid, None, 1, 0, UC_X86_INS_CPUID))
+        if is_64:
+            hooks.append(
+                mu.hook_add(UC_HOOK_INSN, hook_syscall, None, 1, 0, UC_X86_INS_SYSCALL)
             )
+        else:
+            hooks.append(mu.hook_add(UC_HOOK_INTR, hook_intr))
+
+        try:
+            mu.emu_start(entry, 0, timeout=timeout_us, count=max_insns)
+        except UcError as exc:
+            if not exited[0]:
+                return EmuResult(
+                    status="error",
+                    exit_code=exit_code[0],
+                    stdout=bytes(stdout_buf),
+                    stderr=bytes(stderr_buf),
+                    syscalls=syscalls_log,
+                    connects=connects_log,
+                    forks=fork_count[0],
+                    kills=kills_log,
+                    error=str(exc),
+                )
+    finally:
+        for h in hooks:
+            with contextlib.suppress(Exception):
+                mu.hook_del(h)
+        if hasattr(mu, "close"):
+            mu.close()
 
     if exited[0]:
         return EmuResult(

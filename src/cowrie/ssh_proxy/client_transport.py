@@ -96,9 +96,8 @@ class BackendSSHTransport(transport.SSHClientTransport, TimeoutMixin):
         username = CowrieConfig.get("proxy", "backend_user")
         password = CowrieConfig.get("proxy", "backend_pass")
         self._log.info(
-            "Will auth with backend: {username}/{password}",
+            "Will auth with backend as {username}",
             username=username,
-            password=password,
         )
 
         self.sendPacket(5, bin_string_to_hex(b"ssh-userauth"))

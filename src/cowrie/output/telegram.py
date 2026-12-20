@@ -52,7 +52,7 @@ class Output(cowrie.core.output.Output):
 
         if event["eventid"] == "cowrie.login.success":
             msgtxt += "\nUsername: <code>" + esc(event["username"]) + "</code>"
-            msgtxt += "\nPassword: <code>" + esc(event["password"]) + "</code>"
+            msgtxt += "\nPassword: <code>" + esc(event.get("password", "")) + "</code>"
             self.send_message(msgtxt)
         elif event["eventid"] in ["cowrie.command.failed", "cowrie.command.input"]:
             msgtxt += "\nCommand: <pre>" + esc(event["input"]) + "</pre>"
@@ -73,8 +73,10 @@ class Output(cowrie.core.output.Output):
                 ("parse_mode", "HTML"),
                 ("text", message),
             ],
+            timeout=15,
             allow_redirects=False,
         )
+        d.addCallback(lambda resp: resp.content())
         d.addErrback(self._request_failed)
 
     def _request_failed(self, failure):

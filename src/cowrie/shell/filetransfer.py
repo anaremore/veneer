@@ -66,6 +66,9 @@ def translate_fs_errors(method: F) -> F:
     return cast("F", wrapper)
 
 
+DEFAULT_MAX_UPLOAD_SIZE: int = 64 * 1024 * 1024  # 64 MiB fallback cap
+
+
 @implementer(ISFTPFile)
 class CowrieSFTPFile:
     """
@@ -123,13 +126,23 @@ class CowrieSFTPFile:
         return self.sftpserver.fs.close(self.fd)
 
     def readChunk(self, offset: int, length: int) -> bytes:
+        if offset < 0 or length <= 0:
+            return b""
         return self.contents[offset : offset + length]
 
     def writeChunk(self, offset: int, data: bytes) -> None:
-        self.bytesReceived += len(data)
-        self.size = max(self.size, offset + len(data))
-        if self.bytesReceivedLimit and self.bytesReceived > self.bytesReceivedLimit:
+        if offset < 0:
+            raise filetransfer.SFTPError(filetransfer.FX_FAILURE, "Invalid offset")
+        limit = (
+            self.bytesReceivedLimit
+            if self.bytesReceivedLimit > 0
+            else DEFAULT_MAX_UPLOAD_SIZE
+        )
+        end_offset = offset + len(data)
+        if self.bytesReceived + len(data) > limit or end_offset > limit:
             raise filetransfer.SFTPError(filetransfer.FX_FAILURE, "Quota exceeded")
+        self.bytesReceived += len(data)
+        self.size = max(self.size, end_offset)
         self.sftpserver.fs.lseek(self.fd, offset, os.SEEK_SET)
         self.sftpserver.fs.write(self.fd, data)
 

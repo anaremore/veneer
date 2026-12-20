@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from slack import WebClient
+from twisted.internet import threads
 from twisted.logger import Logger
 
 import cowrie.core.output
@@ -182,7 +183,17 @@ class Output(cowrie.core.output.Output):
             # Original JSON format for backward compatibility
             message = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {json.dumps(event, indent=4, sort_keys=True)}"
 
-        self.sc.chat_postMessage(
+        if not message:
+            return
+
+        d = threads.deferToThread(
+            self.sc.chat_postMessage,
             channel=self.slack_channel,
             text=message,
+        )
+        d.addErrback(
+            lambda f: self._log.warn(
+                "output_slack: failed to post message: {error}",
+                error=f.getErrorMessage(),
+            )
         )

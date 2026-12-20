@@ -89,6 +89,35 @@ def _fail(message: str) -> NoReturn:
     raise SedError(message)
 
 
+# Bounds on what one script may consume. The command runs on the reactor, so a
+# loop such as ``:a;ba`` or a growing buffer such as ``:a;s/$/x/;ba`` must end.
+_MAX_STEPS = 100_000
+_MAX_BUFFER = 1_048_576
+_MAX_OUTPUT = 4 * 1_048_576
+
+
+class _BoundedOutput(list):  # type: ignore[type-arg]
+    """The output list of a run; refuses to grow past ``_MAX_OUTPUT``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.size = 0
+
+    def _charge(self, text: str) -> None:
+        self.size += len(text)
+        if self.size > _MAX_OUTPUT:
+            _fail("sed: output too large")
+
+    def append(self, text: str) -> None:
+        self._charge(text)
+        super().append(text)
+
+    def __iadd__(self, other):  # type: ignore[no-untyped-def]
+        for text in other:
+            self.append(text)
+        return self
+
+
 def translate_regex(pattern: str, extended: bool) -> str:
     """Translate a POSIX basic (or, with ``extended``, extended) regular
     expression with GNU extensions into Python ``re`` syntax."""
@@ -670,7 +699,7 @@ class Command_sed(HoneyPotCommand):
     def run_script(self, data: bytes) -> bytes:
         """Run the script over ``data``; a runtime error ends the run as it
         does in sed, keeping the output produced so far."""
-        out: list[str] = []
+        out: list[str] = _BoundedOutput()
         try:
             self._run(data, out)
         except SedError as err:
@@ -690,6 +719,10 @@ class Command_sed(HoneyPotCommand):
         # reading the next line.
         restart: str | None = None
         number = 0
+        # Steps are counted per input line: a loop that never reads more input
+        # (``:a;ba``, ``G;D``) runs out; a long input does not.
+        steps = 0
+        steps_at = 0
         while (restart is not None or index < len(lines)) and not quit_now:
             if restart is not None:
                 pattern, restart = restart, None
@@ -702,6 +735,13 @@ class Command_sed(HoneyPotCommand):
             deleted = False
             pc = 0
             while pc < len(self.script):
+                if index != steps_at:
+                    steps_at, steps = index, 0
+                steps += 1
+                if steps > _MAX_STEPS:
+                    _fail("sed: script exceeded the execution step limit")
+                if len(pattern) > _MAX_BUFFER or len(self.hold) > _MAX_BUFFER:
+                    _fail("sed: pattern or hold space too large")
                 command = self.script[pc]
                 last = index == len(lines)
                 pc += 1

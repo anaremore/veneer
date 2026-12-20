@@ -288,6 +288,7 @@ def beacon(tmp_path: Path) -> Any:
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod.state.reset()  # beacon globals are shared across loads; start every test pristine
     mod._LOG_PATH = tmp_path / "beacon.jsonl"
     return mod
 

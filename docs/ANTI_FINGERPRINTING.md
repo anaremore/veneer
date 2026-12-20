@@ -88,7 +88,7 @@ During compilation, Veneer purges all static template decoys (`STATIC_DECOY_PATH
 
 ## 4. HTTP Beacon Header & Error Parity
 
-When AI/infrastructure beacons are enabled (`scripts/gpu_ai_beacon.py`), they load `runtime/profile.json` directly so that every HTTP response agrees with the SSH shell:
+When AI/infrastructure beacons are enabled (`scripts/gpu_ai_beacon.py`, implemented in `src/veneer/beacon/`), they load `runtime/profile.json` directly so that every HTTP response agrees with the SSH shell:
 
 - **Identity parity**: Hostnames, internal IPs, admin usernames, and container names match `/etc/hostname`, `/etc/hosts`, `ss`, and `docker ps` inside SSH.
 - **Hardware parity**: NVIDIA DCGM Exporter (`/metrics` on `:9400`) emits the exact same GPU count, model names, PCIe bus IDs, and `GPU-<uuid4>` strings found in `/proc/driver/nvidia/gpus/*/information` and `nvidia-smi`.

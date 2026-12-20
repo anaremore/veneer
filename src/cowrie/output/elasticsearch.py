@@ -8,8 +8,12 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
+import elasticsearch as es_pkg
 from elasticsearch import Elasticsearch, NotFoundError
+from twisted.internet import threads
+from twisted.logger import Logger
 
 import cowrie.core.output
 from cowrie.core.config import CowrieConfig
@@ -20,9 +24,12 @@ class Output(cowrie.core.output.Output):
     elasticsearch output
     """
 
+    _log = Logger()
+
     index: str
     pipeline: str
     es: Any
+    _es_major: int = 8
 
     def start(self):
         host = CowrieConfig.get("output_elasticsearch", "host")
@@ -39,21 +46,36 @@ class Output(cowrie.core.output.Output):
             "output_elasticsearch", "verify_certs", fallback=True
         )
 
+        es_version = getattr(es_pkg, "__version__", (8,))
+        self._es_major = (
+            es_version[0] if isinstance(es_version, tuple) and es_version else 8
+        )
+
+        scheme = "https" if use_ssl else "http"
+        if host.startswith(("http://", "https://")):
+            parsed = urlparse(host)
+            es_url = host if parsed.port is not None else f"{host.rstrip('/')}:{port}"
+        else:
+            es_url = f"{scheme}://{host}:{port}"
+
         options: dict[str, Any] = {}
         # connect
         if (username is not None) and (password is not None):
-            options["http_auth"] = (username, password)
+            if self._es_major >= 8:
+                options["basic_auth"] = (username, password)
+            else:
+                options["http_auth"] = (username, password)
         if use_ssl:
-            options["scheme"] = "https"
-            options["use_ssl"] = use_ssl
-            options["ssl_show_warn"] = False
+            if self._es_major < 8:
+                options["scheme"] = "https"
+                options["use_ssl"] = use_ssl
+                options["ssl_show_warn"] = False
             options["verify_certs"] = verify_certs
-            if verify_certs:
+            if verify_certs and ca_certs:
                 options["ca_certs"] = ca_certs
 
         # connect
-        self.es = Elasticsearch(f"{host}:{port}", **options)
-        # self.es = Elasticsearch('{0}:{1}'.format(self.host, self.port))
+        self.es = Elasticsearch(es_url, **options)
 
         self.check_index()
 
@@ -119,7 +141,23 @@ class Output(cowrie.core.output.Output):
     def stop(self):
         pass
 
+    def _index_event(self, event: dict[str, Any]) -> None:
+        kwargs: dict[str, Any] = {
+            "index": self.index,
+            "pipeline": self.pipeline,
+        }
+        if self._es_major >= 8:
+            kwargs["document"] = event
+        else:
+            kwargs["doc_type"] = self.type
+            kwargs["body"] = event
+        self.es.index(**kwargs)
+
     def write(self, event):
-        self.es.index(
-            index=self.index, doc_type=self.type, body=event, pipeline=self.pipeline
+        d = threads.deferToThread(self._index_event, dict(event))
+        d.addErrback(
+            lambda f: self._log.warn(
+                "output_elasticsearch: failed to index event: {error}",
+                error=f.getErrorMessage(),
+            )
         )

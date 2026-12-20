@@ -24,20 +24,23 @@ from cowrie.core.pending import PendingQueue
 IAC_DO_ECHO = b"\xff\xfd\x01"
 IAC_DONT_ECHO = b"\xff\xfe\x01"
 
+# Cap buffered auth credentials (username/password) to prevent memory abuse.
+MAX_AUTH_STATE_LEN = 1024
+
 
 def process_backspaces(s: bytes) -> bytes:
     """
     Takes a user-input string that might have backspaces in it (represented as 0x7F),
     and actually performs the 'backspace operation' to return a clean string.
     """
-    n = b""
-    for i in range(len(s)):
-        char = chr(s[i]).encode()
-        if char == b"\x7f":
-            n = n[:-1]
+    out = bytearray()
+    for byte in s:
+        if byte == 0x7F:
+            if out:
+                out.pop()
         else:
-            n += char
-    return n
+            out.append(byte)
+    return bytes(out)
 
 
 def remove_all(original_string: bytes, remove_list: list[bytes]) -> bytes:
@@ -254,7 +257,11 @@ class TelnetHandler:
 
         # remove control characters
         control_chars = [b"\r", b"\x00", b"\n"]
-        self.usernameState += remove_all(self.currentData, control_chars)
+        remaining = MAX_AUTH_STATE_LEN - len(self.usernameState)
+        if remaining > 0:
+            self.usernameState += remove_all(self.currentData, control_chars)[
+                :remaining
+            ]
 
         # backend echoes data back to user to show on terminal prompt
         #     - NULL char is replaced by NEWLINE by backend
@@ -294,7 +301,11 @@ class TelnetHandler:
 
         # remove control characters
         control_chars = [b"\xff", b"\xfd", b"\x01", b"\r", b"\x00", b"\n"]
-        self.passwordState += remove_all(self.currentData, control_chars)
+        remaining = MAX_AUTH_STATE_LEN - len(self.passwordState)
+        if remaining > 0:
+            self.passwordState += remove_all(self.currentData, control_chars)[
+                :remaining
+            ]
 
         # check if done inputing
         if b"\r" in self.currentData:
@@ -363,7 +374,7 @@ class TelnetHandler:
         negotiationLoginPattern = re.compile(self.usernameInNegotiationRegex)
         hasNegotiationLogin = negotiationLoginPattern.search(self.currentData)
         if hasNegotiationLogin:
-            self.usernameState = hasNegotiationLogin.group(2)
+            self.usernameState = hasNegotiationLogin.group(2)[:MAX_AUTH_STATE_LEN]
             username_str = self.usernameState.decode("unicode-escape")
             self._log.info(
                 "Detected username {username} in negotiation, spoofing for backend...",

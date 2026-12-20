@@ -138,9 +138,9 @@ class Output(cowrie.core.output.Output):
 
             case "cowrie.log.closed":
                 # ToDo Compress to opimise the space and if your sending to remote db
-                with open(event["ttylog"]) as ttylog:
+                with open(event["ttylog"], "rb") as ttylog:
                     event["ttylogpath"] = event["ttylog"]
-                    event["ttylog"] = ttylog.read().encode().hex()
+                    event["ttylog"] = ttylog.read().hex()
                 self.insert_one(self.col_ttylog, event)
 
             case "cowrie.client.fingerprint":

@@ -46,6 +46,7 @@ class HoneyPotTelnetSession(TelnetBootstrapProtocol):
         # decodes attacker-supplied credentials.
         self.username = username.decode("utf-8", errors="replace")
         self.server = server
+        self._cpu_used: float = 0.0
         self.server.active_sessions += 1
 
         try:
@@ -105,6 +106,7 @@ class HoneyPotTelnetSession(TelnetBootstrapProtocol):
         TelnetBootstrapProtocol.connectionLost(self, reason)
         # Twisted calls logout() only after this, once the server is gone.
         if self.server is not None:
+            self._cpu_used = self.server.cpu.used
             self.server.active_sessions = max(0, self.server.active_sessions - 1)
             if self.server.active_sessions == 0:
                 self.server.logout(getattr(self.transport, "events", None))
@@ -113,10 +115,11 @@ class HoneyPotTelnetSession(TelnetBootstrapProtocol):
         self.protocol = None
 
     def logout(self) -> None:
+        cpu_used = self.server.cpu.used if self.server is not None else self._cpu_used
         self._log.info(
             "avatar {username} logging out, used {cpu:.3f} seconds of CPU time",
             username=self.username,
-            cpu=self.server.cpu.used,
+            cpu=cpu_used,
         )
 
 

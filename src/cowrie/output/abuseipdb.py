@@ -238,16 +238,12 @@ class LogBook(dict[str, Any]):
     def can_rereport(self, ip_key, current_time):
         # Checks if an IP in the logbook that has already been reported is
         # ready to be re-reported again.
-        try:
-            if current_time > self[ip_key][1] + self.rereport_after:
-                return True
+        entry = self[ip_key]
+        if isinstance(entry, deque):
+            return False
 
-            elif self[ip_key][0] and self.tolerance_attempts <= 1:
-                # If we were previously running with a tolerance_attempts > 1
-                # and have been been restarted with tolerance_attempts <= 1,
-                # we could still be carrying some logs which would evaluate as
-                # false in our first test. Reported IPs will still evaluate
-                # false here.
+        try:
+            if current_time > entry[1] + self.rereport_after:
                 return True
 
             else:
@@ -346,7 +342,8 @@ class Reporter:
             f'with user "{uname}" at {t}',
         }
 
-        self.http_request(params)
+        d = self.http_request(params)
+        d.addErrback(self._handle_request_error, params["ip"])
 
     def report_ip_multiple(self, ip):
         t_last = self.logbook[ip].pop()
@@ -363,7 +360,17 @@ class Reporter:
             f"between {t_first} and {t_last}",
         }
 
-        self.http_request(params)
+        d = self.http_request(params)
+        d.addErrback(self._handle_request_error, params["ip"])
+
+    def _handle_request_error(self, failure, ip):
+        self.dispatch(
+            eventid="cowrie.abuseipdb.reportfail",
+            format="AbuseIPDB plugin failed to report IP %(IP)s. "
+            "Exception raised: %(exception)s.",
+            IP=ip,
+            exception=failure.getErrorMessage(),
+        )
 
     @staticmethod
     def epoch_to_string_utc(t):
@@ -402,7 +409,13 @@ class Reporter:
 
         if response.code != http.OK:
             if response.code == 429:
-                return self.rate_limit_handler(params, response)
+                yield self.rate_limit_handler(params, response)
+                return
+
+            try:
+                yield response.content()
+            except Exception:
+                pass
 
             try:
                 reason = http.RESPONSES[response.code].decode("utf-8")
@@ -437,11 +450,18 @@ class Reporter:
         # AbuseIPDB will respond with a 429 and a Retry-After in its response
         # headers if we've exceeded our limits for the day. Here we test for
         # that header and, if it exists, put ourselves to sleep.
-        retry_after = yield response.headers.hasHeader("Retry-After")
+        retry_headers = response.headers.getRawHeaders("Retry-After")
 
-        if retry_after:
-            retry = yield response.headers.getRawHeaders("Retry-After")
-            retry = int(retry.pop())
+        if retry_headers:
+            try:
+                retry = int(retry_headers[-1])
+            except (ValueError, TypeError):
+                self.dispatch(
+                    eventid="cowrie.abuseipdb.reportfail",
+                    format="AbuseIPDB plugin received non-integer Retry-After header: %(header)s",
+                    header=repr(retry_headers[-1]),
+                )
+                return
 
             if retry > 86340:
                 yield threads.deferToThread(self.sleeper_thread)
@@ -453,7 +473,8 @@ class Reporter:
                     "reset on AbuseIPDB servers; retrying request now.",
                 )
 
-                return self.http_request(params)
+                yield self.http_request(params)
+                return
 
             self.logbook.sleeping = True
             self.logbook.sleep_until = time() + retry

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pymisp import MISPAttribute, MISPEvent, MISPObject, MISPSighting
+from twisted.internet import threads
 from twisted.logger import Logger
 
 import cowrie.core.output
@@ -31,8 +32,11 @@ def file_md5(path: str) -> str:
     MISP stores ``malware-sample`` attribute values as ``filename|md5``, so
     MD5 is the hash used to correlate samples and register sightings.
     """
+    hasher = hashlib.md5(usedforsecurity=False)
     with open(path, "rb") as handle:
-        return hashlib.md5(handle.read(), usedforsecurity=False).hexdigest()
+        while chunk := handle.read(1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 class Output(cowrie.core.output.Output):
@@ -149,14 +153,11 @@ class Output(cowrie.core.output.Output):
 
                 # malware-sample values are filename|md5, so look up by MD5.
                 outfile = event.get("outfile")
-                if outfile and os.path.exists(outfile):
-                    malware_attrib = self.find_attribute(
-                        "malware-sample", file_md5(outfile)
+                if outfile:
+                    d = threads.deferToThread(
+                        self._check_and_sight_download, dict(event), outfile
                     )
-                    if malware_attrib:
-                        if self.debug:
-                            self._log.info("MISP: File known, add sighting")
-                        self.add_sighting(event, malware_attrib)
+                    d.addErrback(self._log_misp_error, "file_download sighting")
 
             elif event["eventid"] == "cowrie.session.file_upload":
                 # Track file uploads in session data
@@ -168,11 +169,12 @@ class Output(cowrie.core.output.Output):
                 self.session_tracking[session_id]["uploads"].append(upload_info)
 
                 # Handle file sighting/event creation with existing logic
-                file_sha_attrib = self.find_attribute("sha256", event["shasum"])
-                if file_sha_attrib:
-                    if self.debug:
-                        self._log.info("MISP: File known, add sighting")
-                    self.add_sighting(event, file_sha_attrib)
+                shasum = event.get("shasum")
+                if shasum:
+                    d = threads.deferToThread(
+                        self._check_and_sight_upload, dict(event), shasum
+                    )
+                    d.addErrback(self._log_misp_error, "file_upload sighting")
 
             # Handle login attempts (both failed and successful)
             elif event["eventid"] in ["cowrie.login.failed", "cowrie.login.success"]:
@@ -256,16 +258,48 @@ class Output(cowrie.core.output.Output):
 
                     # Create a comprehensive session event if there's activity worth reporting
                     if has_activity and self.handle_sessions:
-                        self.create_session_event(
-                            session_id, self.session_tracking[session_id]
-                        )
                         self.session_tracking[session_id]["event_created"] = True
+                        session_data = self.session_tracking.pop(session_id)
+                        d = threads.deferToThread(
+                            self.create_session_event, session_id, session_data
+                        )
+                        d.addErrback(
+                            self._log_misp_error, f"session event {session_id}"
+                        )
+                        return
 
                 # The session is over and anything reportable about it has
                 # been submitted, so drop it rather than carrying one entry
                 # per session ever seen for the life of the process. What
                 # stop() still walks is the sessions that never closed.
                 del self.session_tracking[session_id]
+
+    def _log_misp_error(self, failure: Any, context: str) -> None:
+        self._log.warn(
+            "MISP: error during {context}: {error}",
+            context=context,
+            error=failure.getErrorMessage(),
+        )
+
+    def _check_and_sight_download(
+        self, event: dict[str, Any], outfile: str
+    ) -> None:
+        if not os.path.exists(outfile):
+            return
+        malware_attrib = self.find_attribute("malware-sample", file_md5(outfile))
+        if malware_attrib:
+            if self.debug:
+                self._log.info("MISP: File known, add sighting")
+            self.add_sighting(event, malware_attrib)
+
+    def _check_and_sight_upload(
+        self, event: dict[str, Any], shasum: str
+    ) -> None:
+        file_sha_attrib = self.find_attribute("sha256", shasum)
+        if file_sha_attrib:
+            if self.debug:
+                self._log.info("MISP: File known, add sighting")
+            self.add_sighting(event, file_sha_attrib)
 
     def find_attribute(self, attribute_type, searchterm):
         """
@@ -275,8 +309,10 @@ class Output(cowrie.core.output.Output):
             controller="attributes", type_attribute=attribute_type, value=searchterm
         )
 
-        if result["Attribute"]:
-            return result["Attribute"][0]
+        if isinstance(result, dict):
+            attributes = result.get("Attribute")
+            if attributes:
+                return attributes[0]
         return None
 
     def add_standard_tags(self, misp_event):

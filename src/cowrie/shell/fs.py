@@ -340,11 +340,14 @@ class HoneyPotFilesystem:
     def get_path(self, path: str, follow_symlinks: bool = True) -> Node:
         """
         This returns the children of the directory node at path. Raises
-        FileNotFound if the path does not resolve.
+        FileNotFound if the path does not resolve, or NotADirectoryError if
+        path is not a directory.
         """
         node = self.getfile(path, follow_symlinks=follow_symlinks)
         if node is None:
             raise FileNotFound
+        if node[A_TYPE] != T_DIR:
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
         return node[A_CONTENTS]  # type: ignore[no-any-return]
 
     def exists(self, path: str) -> bool:
@@ -397,16 +400,20 @@ class HoneyPotFilesystem:
         ):
             f[A_REALFILE] = realfile
 
-    def getfile(self, path: str, follow_symlinks: bool = True) -> Node | None:
+    def getfile(
+        self, path: str, follow_symlinks: bool = True, _depth: int = 0
+    ) -> Node | None:
         """
         This returns the Cowrie file system object for a path
         """
+        if _depth > 40:
+            return None
         if path == "/":
             return self.fs
         pieces: list[str] = [piece for piece in path.strip("/").split("/") if piece]
         cwd: str = ""
         p: Node | None = self.fs
-        for piece in pieces:
+        for idx, piece in enumerate(pieces):
             if not isinstance(p, list) or not isinstance(p[A_CONTENTS], list):
                 # missing, or an attempt to descend into a non-directory
                 return None
@@ -414,7 +421,7 @@ class HoneyPotFilesystem:
                 return None
             for x in p[A_CONTENTS]:
                 if x[A_NAME] == piece:
-                    if piece == pieces[-1] and not follow_symlinks:
+                    if idx == len(pieces) - 1 and not follow_symlinks:
                         p = x
                     elif x[A_TYPE] == T_LINK:
                         if not x[A_TARGET]:
@@ -424,13 +431,16 @@ class HoneyPotFilesystem:
                         if x[A_TARGET][0] == "/":
                             # Absolute link
                             fileobj = self.getfile(
-                                x[A_TARGET], follow_symlinks=follow_symlinks
+                                x[A_TARGET],
+                                follow_symlinks=follow_symlinks,
+                                _depth=_depth + 1,
                             )
                         else:
                             # Relative link
                             fileobj = self.getfile(
                                 "/".join((cwd, x[A_TARGET])),
                                 follow_symlinks=follow_symlinks,
+                                _depth=_depth + 1,
                             )
                         if not fileobj:
                             # Broken link
@@ -438,6 +448,7 @@ class HoneyPotFilesystem:
                         p = fileobj
                     else:
                         p = x
+                    break
             # cwd = '/'.join((cwd, piece))
         return p
 
@@ -517,19 +528,24 @@ class HoneyPotFilesystem:
             return False
         if ctime is None:
             ctime = time.time()
-        _path: str = posixpath.dirname(path)
+        clean: str = path.rstrip("/")
+        if not clean:
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+        _path: str = posixpath.dirname(clean) or "/"
 
         if any([_path.startswith(_p) for _p in SPECIAL_PATHS]):
             raise PermissionDenied
 
         if check_attrs:
-            self.check_write(path, append=False)
+            self.check_write(clean, append=False)
 
         self._ensure_private_fs()
         _dir = self.get_path(_path)
-        outfile: str = posixpath.basename(path)
+        outfile: str = posixpath.basename(clean)
         if outfile in [x[A_NAME] for x in _dir]:
             existing = next(x for x in _dir if x[A_NAME] == outfile)
+            if existing[A_TYPE] == T_DIR:
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
             self.drop_attrs(existing)
             _dir.remove(existing)
         _dir.append([outfile, T_FILE, uid, gid, size, mode, ctime, [], None, None])
@@ -791,11 +807,28 @@ class HoneyPotFilesystem:
         # treat O_RDWR same as O_WRONLY
         """
         if openFlags & os.O_WRONLY == os.O_WRONLY or openFlags & os.O_RDWR == os.O_RDWR:
-            # strip executable bit
-            hostmode: int = mode & ~(111)
+            existing = self.getfile(filename)
+            if existing is not None and existing[A_TYPE] == T_DIR:
+                raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), filename)
+            if (openFlags & os.O_CREAT) and (openFlags & os.O_EXCL) and existing is not None:
+                raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), filename)
+            if not (openFlags & os.O_CREAT) and existing is None:
+                raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), filename)
+            # Host temp files always use restrictive 0o600 permissions and
+            # O_CREAT so FXF_WRITE without FXF_CREAT does not fail on the new
+            # backing file and attacker-supplied mode bits never reach the host.
+            hostmode: int = 0o600
             hostfile: str = temp_download_path("sftp")
-            self.mkfile(filename, 0, 0, 0, stat.S_IFREG | mode, check_attrs=False)
-            fd = os.open(hostfile, openFlags | getattr(os, "O_BINARY", 0), hostmode)
+            self.mkfile(
+                filename,
+                0,
+                0,
+                0,
+                stat.S_IFREG | (mode & 0o7777),
+                check_attrs=False,
+            )
+            hostflags: int = openFlags | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            fd = os.open(hostfile, hostflags, hostmode)
             self.update_realfile(self.getfile(filename), hostfile)
             self.tempfiles[fd] = hostfile
             self.filenames[fd] = filename
@@ -822,8 +855,11 @@ class HoneyPotFilesystem:
         # POSIX allows both while a handle is still open, but Windows refuses
         # them with PermissionError, which ends the upload.
         os.close(fd)
+        hasher = hashlib.sha256()
         with open(self.tempfiles[fd], "rb") as f:
-            shasum: str = hashlib.sha256(f.read()).hexdigest()
+            while chunk := f.read(1024 * 1024):
+                hasher.update(chunk)
+        shasum: str = hasher.hexdigest()
         shasumfile: str = CowrieConfig.get("honeypot", "download_path") + "/" + shasum
         if os.path.exists(shasumfile):
             os.remove(self.tempfiles[fd])

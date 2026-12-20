@@ -43,7 +43,8 @@ class ReconnectingPostgreSQLConnectionPool(adbapi.ConnectionPool):
                 error=e,
             )
             conn = self.connections.get(self.threadID())
-            self.disconnect(conn)
+            if conn is not None:
+                self.disconnect(conn)
             return super()._runInteraction(interaction, *args, **kw)
 
 
@@ -62,21 +63,16 @@ class Output(cowrie.core.output.Output):
         )
         port = CowrieConfig.getint("output_postgresql", "port", fallback=5432)
 
-        try:
-            self.db = ReconnectingPostgreSQLConnectionPool(
-                "psycopg2",
-                host=CowrieConfig.get("output_postgresql", "host"),
-                database=CowrieConfig.get("output_postgresql", "database"),
-                user=CowrieConfig.get("output_postgresql", "username"),
-                password=CowrieConfig.get("output_postgresql", "password", raw=True),
-                port=port,
-                cp_min=1,
-                cp_max=1,
-            )
-        except Exception as e:
-            self._log.info(
-                "output_postgresql: Error connecting to database: {error!r}", error=e
-            )
+        self.db = ReconnectingPostgreSQLConnectionPool(
+            "psycopg2",
+            host=CowrieConfig.get("output_postgresql", "host"),
+            database=CowrieConfig.get("output_postgresql", "database"),
+            user=CowrieConfig.get("output_postgresql", "username"),
+            password=CowrieConfig.get("output_postgresql", "password", raw=True),
+            port=port,
+            cp_min=1,
+            cp_max=1,
+        )
 
     def stop(self):
         if hasattr(self, "db") and self.db.running:
@@ -88,13 +84,6 @@ class Output(cowrie.core.output.Output):
         )
 
     def simpleQuery(self, sql, args):
-        if (
-            sql.startswith("INSERT")
-            or sql.startswith("UPDATE")
-            or sql.startswith("DELETE")
-        ):
-            sql += " RETURNING id"
-
         if self.debug:
             self._log.info(
                 "output_postgresql: PostgreSQL query: {sql} {args!r}",
@@ -102,7 +91,7 @@ class Output(cowrie.core.output.Output):
                 args=args,
             )
 
-        d = self.db.runQuery(sql, args)
+        d = self.db.runOperation(sql, args)
         d.addErrback(self.sqlerror)
 
     @defer.inlineCallbacks
@@ -144,7 +133,7 @@ class Output(cowrie.core.output.Output):
                     event["session"],
                     True,
                     event["username"],
-                    event["password"],
+                    event.get("password", ""),
                     event["time"],
                 ),
             )
@@ -157,7 +146,7 @@ class Output(cowrie.core.output.Output):
                     event["session"],
                     False,
                     event["username"],
-                    event["password"],
+                    event.get("password", ""),
                     event["time"],
                 ),
             )

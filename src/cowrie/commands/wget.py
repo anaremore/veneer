@@ -30,12 +30,17 @@ from cowrie.core.download import (
     outbound_rate_limiter,
     report_download_failure,
 )
+from cowrie.commands.ftpget import (
+    PinnedFTPClient,
+    configured_limit_size,
+    has_line_break,
+)
 from cowrie.core.network import (
     DownloadLimitExceeded,
     abort_body,
-    communication_allowed,
     is_ip_address,
     outbound_bind_address,
+    resolve_allowed,
 )
 from cowrie.shell.command import HoneyPotCommand
 
@@ -99,7 +104,9 @@ class Command_wget(HoneyPotCommand):
 
     _log = Logger()
 
-    limit_size: int = CowrieConfig.getint("honeypot", "download_limit_size", fallback=0)
+    limit_size: int = configured_limit_size()
+    # The address the FTP control connection is made to; see ftpDownload().
+    resolved_host: str | None = None
     quiet: bool = False
 
     outfile: str | None = None  # outfile is the file saved inside the honeypot
@@ -271,8 +278,12 @@ class Command_wget(HoneyPotCommand):
             self.exit(1)
             return
 
-        allowed = yield communication_allowed(self.host)
-        if not allowed:
+        # Keep the address that was checked: an FTP transfer connects to it, not
+        # to the hostname, so a second DNS answer cannot redirect it.
+        self.resolved_host = yield resolve_allowed(self.host)
+        if self.exited:
+            return None
+        if self.resolved_host is None:
             self._log.info("Attempt to access blocked network address")
             if not self.quiet:
                 tm = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -367,6 +378,12 @@ class Command_wget(HoneyPotCommand):
             raw_path = f"{raw_path};{urldata.params}"
         remote_path = parse.unquote(raw_path)
 
+        # A line break in a value would end the FTP command and start another.
+        if has_line_break(username, password, remote_path):
+            self.errorWrite("wget: invalid characters in FTP URL\n")
+            self.exit(1)
+            return None
+
         if not remote_path or remote_path.endswith("/"):
             self.errorWrite("wget: unsupported directory target in FTP URL\n")
             self.exit(1)
@@ -390,9 +407,11 @@ class Command_wget(HoneyPotCommand):
 
         self.ftp_client = None
 
-        creator = ClientCreator(reactor, FTPClient, username, password, passive=True)
+        creator = ClientCreator(
+            reactor, PinnedFTPClient, username, password, passive=True
+        )
         deferred = creator.connectTCP(
-            self.host,
+            self.resolved_host or self.host,
             self.port,
             timeout=30,
             bindAddress=(outbound_bind_address(), 0),

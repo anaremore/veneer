@@ -100,7 +100,7 @@ from lark.exceptions import LarkError, UnexpectedCharacters, UnexpectedEOF
 from twisted.logger import Logger
 
 from cowrie.core.config import CowrieConfig
-from cowrie.shell import arithmetic
+from cowrie.shell import arithmetic, matching
 from cowrie.shell.parser import Field, HereDocBody
 from cowrie.shell.prescan import HereDoc, scan
 
@@ -644,10 +644,23 @@ _UNQUOTED_EXPANSIONS = frozenset(
 _PARAM_OP = re.compile(r"([_a-zA-Z0-9]+)(##?|%%?|:?[-+]|/[\/#%]?)(.*)", re.DOTALL)
 
 # Caps on wildcard pattern substitution to avoid catastrophic backtracking on
-# attacker-controlled values. Matching can be quadratic in the value length and
-# runs on the reactor thread, so keep the worst case to about 0.1 s.
+# attacker-controlled values. Matching runs under a tight MatchBudget timeout
+# and bounded wildcard/output limits on the reactor thread.
 _PARAM_SUB_MAX_WILDCARD_LEN = 16384
 _PARAM_SUB_MAX_MULTI_STAR_LEN = 4096
+_PARAM_SUB_MAX_STARS = 8
+_PARAM_SUB_TIMEOUT_SECONDS = 0.05
+_PARAM_OP_MAX_LEN = 4096
+_MAX_WORD_EXPANSION_LEN = 65536
+_MAX_PARSE_DEPTH = 64
+
+
+class _ParseDepthError(Exception):
+    """Internal signal when compound statement nesting exceeds _MAX_PARSE_DEPTH."""
+
+    def __init__(self, lineno: int) -> None:
+        super().__init__(lineno)
+        self.lineno = lineno
 
 
 def _split_sub_operand(operand: str) -> tuple[str, str]:
@@ -715,72 +728,98 @@ def _expand_param_sub(value: str, operator: str, operand: str) -> str:
     """Apply bash ``${var/pat/rep}``, ``//``, ``/#``, ``/%`` substitution."""
     pattern, rep = _split_sub_operand(operand)
     if not pattern:
-        return value
+        return value[:_MAX_WORD_EXPANSION_LEN]
 
     # Fast O(n) path for literal patterns (no glob metacharacters).
     if not any(ch in pattern for ch in "*?["):
         if operator == "/":
-            return value.replace(pattern, rep, 1)
-        if operator == "//":
-            return value.replace(pattern, rep)
-        if operator == "/#":
-            return rep + value[len(pattern) :] if value.startswith(pattern) else value
-        # "/%"
-        return value[: -len(pattern)] + rep if value.endswith(pattern) else value
+            res = value.replace(pattern, rep, 1)
+        elif operator == "//":
+            if len(rep) > len(pattern):
+                max_count = max(1, _MAX_WORD_EXPANSION_LEN // max(len(rep), 1))
+                res = value.replace(pattern, rep, max_count)
+            else:
+                res = value.replace(pattern, rep)
+        elif operator == "/#":
+            res = rep + value[len(pattern) :] if value.startswith(pattern) else value
+        else:
+            # "/%"
+            res = value[: -len(pattern)] + rep if value.endswith(pattern) else value
+        return res[:_MAX_WORD_EXPANSION_LEN]
 
     regex_src, stars = _glob_to_regex(pattern)
+    # Cap wildcard star count and subject length to avoid pathological regex
+    # backtracking even before the MatchBudget timeout triggers.
+    if stars > _PARAM_SUB_MAX_STARS:
+        return value[:_MAX_WORD_EXPANSION_LEN]
     # A leading "*" is matched once, anchored at the start (linear), except
     # for "/%", which searches every start position.
     linear = pattern.startswith("*") and operator != "/%"
     if (stars > 1 and len(value) > _PARAM_SUB_MAX_MULTI_STAR_LEN) or (
         len(value) > _PARAM_SUB_MAX_WILDCARD_LEN and not linear
     ):
-        return value
+        return value[:_MAX_WORD_EXPANSION_LEN]
+
+    budget = matching.MatchBudget()
+    budget.remaining = min(budget.remaining, _PARAM_SUB_TIMEOUT_SECONDS)
 
     try:
-        regex = re.compile(regex_src, re.DOTALL)
-    except re.error:
+        compiled = budget.compile(regex_src, matching.DOTALL)
+    except matching.error:
         # An invalid bracket expression such as [z-a] matches nothing in
         # bash, so the value is left unchanged.
-        return value
+        return value[:_MAX_WORD_EXPANSION_LEN]
 
     if operator == "/#":
-        m = regex.match(value)
-        return (rep + value[m.end() :]) if m else value
+        m = compiled.match(value)
+        res = (rep + value[m.end() :]) if m else value
+        return res[:_MAX_WORD_EXPANSION_LEN]
 
     if operator == "/%":
-        m = re.search(regex_src + r"\Z", value, re.DOTALL)
-        return (value[: m.start()] + rep) if m else value
+        try:
+            compiled_end = budget.compile(regex_src + r"\Z", matching.DOTALL)
+        except matching.error:
+            return value[:_MAX_WORD_EXPANSION_LEN]
+        m = compiled_end.search(value)
+        res = (value[: m.start()] + rep) if m else value
+        return res[:_MAX_WORD_EXPANSION_LEN]
 
     if operator == "/":
-        m = regex.match(value) if pattern.startswith("*") else regex.search(value)
+        m = compiled.match(value) if pattern.startswith("*") else compiled.search(value)
         if m is None:
-            return value
-        return value[: m.start()] + rep + value[m.end() :]
+            return value[:_MAX_WORD_EXPANSION_LEN]
+        return (value[: m.start()] + rep + value[m.end() :])[:_MAX_WORD_EXPANSION_LEN]
 
     # operator == "//"
     if pattern.startswith("*"):
-        m = regex.match(value)
+        m = compiled.match(value)
         if m is None:
-            return value
-        return rep + value[m.end() :]
+            return value[:_MAX_WORD_EXPANSION_LEN]
+        return (rep + value[m.end() :])[:_MAX_WORD_EXPANSION_LEN]
 
     out: list[str] = []
+    out_len = 0
     pos = 0
     n = len(value)
-    while pos < n:
-        m = regex.search(value, pos)
+    while pos < n and out_len < _MAX_WORD_EXPANSION_LEN:
+        if budget.remaining <= 0:
+            out.append(value[pos:])
+            break
+        m = compiled.search(value, pos)
         if m is None:
             out.append(value[pos:])
             break
-        out.append(value[pos : m.start()])
+        prefix = value[pos : m.start()]
+        out.append(prefix)
         out.append(rep)
+        out_len += len(prefix) + len(rep)
         if m.end() == pos:
             out.append(value[pos])
+            out_len += 1
             pos += 1
         else:
             pos = m.end()
-    return "".join(out)
+    return "".join(out)[:_MAX_WORD_EXPANSION_LEN]
 
 
 class _Cursor:
@@ -813,6 +852,7 @@ class BashParser:
         # of their "<<" in the stripped text.
         self._line_offset = 0
         self._heredocs: dict[int, HereDoc] = {}
+        self._depth = 0
 
     # -- public API ---------------------------------------------------------
 
@@ -868,9 +908,15 @@ class BashParser:
             return [
                 SyntaxError_(token="", lineno=self._end_line(line), incomplete=True)
             ]
-        except (LarkError, ParseTimeoutError):
+        except (LarkError, ParseTimeoutError, RecursionError):
             return [SyntaxError_(token="", lineno=self._end_line(line))]
-        statements = self._split_statements(line, tree)
+        self._depth = 0
+        try:
+            statements = self._split_statements(line, tree)
+        except _ParseDepthError as error:
+            return [SyntaxError_(token="", lineno=error.lineno)]
+        except RecursionError:
+            return [SyntaxError_(token="", lineno=self._end_line(line))]
         if statements and isinstance(statements[-1], SyntaxError_):
             return statements
         if scanned.incomplete in ("heredoc", "\\"):
@@ -978,6 +1024,19 @@ class BashParser:
     ) -> list[Statement]:
         """Parse statements separated by ``;`` / newline / ``&&`` / ``||`` until a
         reserved stop word or the end of input."""
+        if self._depth >= _MAX_PARSE_DEPTH:
+            raise _ParseDepthError(
+                self._node_line(cursor.peek()) or self._end_line(line)
+            )
+        self._depth += 1
+        try:
+            return self._parse_list_body(line, cursor, stop)
+        finally:
+            self._depth -= 1
+
+    def _parse_list_body(
+        self, line: str, cursor: _Cursor, stop: frozenset[str]
+    ) -> list[Statement]:
         statements: list[Statement] = []
         pending_op: str | None = None
         seen = False
@@ -1074,11 +1133,21 @@ class BashParser:
         next line); a ``|`` with no command on either side is a syntax error.
         """
         negate = False
+        saw_bang = False
         while self._word_literal(cursor.peek()) == "!":
             cursor.next()
             negate = not negate
-        if self._token_type(cursor.peek()) == "PIPE":
-            return SyntaxError_(token="|")
+            saw_bang = True
+        node = cursor.peek()
+        if self._token_type(node) == "PIPE":
+            return SyntaxError_(token="|", lineno=self._node_line(node))
+        if saw_bang and (node is None or self._is_separator(node)):
+            if node is None:
+                return SyntaxError_(token="", lineno=self._end_line(line))
+            if self._token_type(node) == "NEWLINE":
+                return SyntaxError_(token="newline", lineno=self._node_line(node))
+            assert isinstance(node, Token)
+            return SyntaxError_(token=str(node.value), lineno=self._node_line(node))
         stages = [self._parse_command(line, cursor, op)]
         while self._token_type(cursor.peek()) == "PIPE":
             if isinstance(stages[-1], SyntaxError_):
@@ -1090,8 +1159,11 @@ class BashParser:
             if node is None:
                 # The input ends after the "|": bash reads on for the stage.
                 return SyntaxError_(token="", incomplete=True)
-            if self._token_type(node) == "PIPE":
-                return SyntaxError_(token="|")
+            if self._token_type(node) in ("PIPE", "SEP", "AMP"):
+                assert isinstance(node, Token)
+                return SyntaxError_(
+                    token=str(node.value), lineno=self._node_line(node)
+                )
             stages.append(self._parse_command(line, cursor, None))
         if len(stages) == 1 and not negate:
             return stages[0]
@@ -1213,6 +1285,10 @@ class BashParser:
             if self._token_type(node) == "FUNC_PARENS":
                 return SyntaxError_(token="(")
             units.append(cursor.next())
+        if not units:
+            if isinstance(node, Token) and node.type != "NEWLINE":
+                return SyntaxError_(token=str(node.value), lineno=self._node_line(node))
+            return SyntaxError_(token="newline")
         if units and self._token_type(units[-1]) in ("REDIR", "IO_REDIR"):
             # A redirection with an operator where its target should be:
             # bash names it ("|", ";", "&&" ...), or `newline'.
@@ -1224,6 +1300,8 @@ class BashParser:
     def _make_command(
         self, line: str, units: list[Tree[Token] | Token], op: str | None
     ) -> Statement:
+        if not units:
+            return SyntaxError_(token="newline")
         # A redirection operator must be followed by a target word. A redirect at
         # the end of a statement, or directly before another operator, is a bash
         # syntax error (e.g. `echo >` reports the unexpected token `newline').
@@ -1552,36 +1630,42 @@ class BashParser:
             # feeds the body as written.
             return text
         parts: list[str] = []
+        total_len = 0
         for part in tree.children:
+            if total_len >= _MAX_WORD_EXPANSION_LEN:
+                break
             if isinstance(part, Token):
                 if part.type == "HD_ESC":
                     escaped = str(part.value)[1:]
                     if escaped in ("$", "`", "\\"):
-                        parts.append(escaped)
+                        piece = escaped
                     elif escaped.endswith("\n"):
-                        pass
+                        continue
                     else:
-                        parts.append(str(part.value))
+                        piece = str(part.value)
                 else:  # HD_TEXT, BARE_DOLLAR
-                    parts.append(str(part.value))
+                    piece = str(part.value)
             elif part.data == "dollar_var" or part.data == "dollar_brace":
-                parts.append(self._expand_embedded(part))
+                piece = self._expand_embedded(part)
             elif part.data == "param_op":
-                parts.append(self._expand_param_op(part))
+                piece = self._expand_param_op(part)
             elif part.data == "arith":
-                parts.append(await self._eval_arith(part))
+                piece = await self._eval_arith(part)
             elif part.data == "cmdsub":
-                parts.append(
-                    await self.context.command_substitution(
-                        self._group_source(text, part)
-                    )
+                piece = await self.context.command_substitution(
+                    self._group_source(text, part)
                 )
             elif part.data == "backtick":
-                parts.append(
-                    await self.context.command_substitution(
-                        self._backtick_source(text, part)
-                    )
+                piece = await self.context.command_substitution(
+                    self._backtick_source(text, part)
                 )
+            else:
+                continue
+            rem = _MAX_WORD_EXPANSION_LEN - total_len
+            if len(piece) > rem:
+                piece = piece[:rem]
+            parts.append(piece)
+            total_len += len(piece)
         return "".join(parts)
 
     @staticmethod
@@ -1618,7 +1702,10 @@ class BashParser:
             if suffix_text:
                 pieces.append((suffix_text, False, True))
             atoms = atoms[used:]
+        total_len = 0
         for atom in atoms:
+            if total_len >= _MAX_WORD_EXPANSION_LEN:
+                break
             if isinstance(atom, Tree) and atom.data == "dq":
                 segments = await self._eval_dquoted(line, atom)
                 if not segments:
@@ -1628,11 +1715,22 @@ class BashParser:
                 for i, segment in enumerate(segments):
                     if i:
                         pieces.append(None)
+                    rem = _MAX_WORD_EXPANSION_LEN - total_len
+                    if rem <= 0:
+                        break
+                    if len(segment) > rem:
+                        segment = segment[:rem]
                     pieces.append((segment, False, False))
+                    total_len += len(segment)
                 continue
             unquoted = isinstance(atom, Tree) and atom.data in _UNQUOTED_EXPANSIONS
             globbable = unquoted or (isinstance(atom, Token) and atom.type == "LITERAL")
-            pieces.append((await self._eval_atom(line, atom), unquoted, globbable))
+            text = await self._eval_atom(line, atom)
+            rem = _MAX_WORD_EXPANSION_LEN - total_len
+            if len(text) > rem:
+                text = text[:rem]
+            pieces.append((text, unquoted, globbable))
+            total_len += len(text)
         if not split:
             if all(piece is not None and piece[1] and not piece[0] for piece in pieces):
                 return []
@@ -1905,15 +2003,32 @@ class BashParser:
         """
         segments = [""]
         only_at = True
+        total_len = 0
         for part in dq.children:
+            if total_len >= _MAX_WORD_EXPANSION_LEN:
+                break
             if isinstance(part, Tree) and self._is_at(part):
                 params = self._positional_params()
                 if params:
-                    segments[-1] += params[0]
-                    segments.extend(params[1:])
+                    rem = _MAX_WORD_EXPANSION_LEN - total_len
+                    first = params[0][:rem]
+                    segments[-1] += first
+                    total_len += len(first)
+                    for param in params[1:]:
+                        if total_len >= _MAX_WORD_EXPANSION_LEN:
+                            break
+                        rem = _MAX_WORD_EXPANSION_LEN - total_len
+                        seg = param[:rem]
+                        segments.append(seg)
+                        total_len += len(seg)
                 continue
             only_at = False
-            segments[-1] += await self._eval_dquoted_part(line, part)
+            piece = await self._eval_dquoted_part(line, part)
+            rem = _MAX_WORD_EXPANSION_LEN - total_len
+            if len(piece) > rem:
+                piece = piece[:rem]
+            segments[-1] += piece
+            total_len += len(piece)
         if only_at and dq.children and not self._positional_params():
             return []
         return segments
@@ -2013,15 +2128,41 @@ class BashParser:
         value = value or ""
         if operator[0] == "/":
             return _expand_param_sub(value, operator, operand)
+        # Fast O(n) path for literal prefix/suffix removal (no glob wildcards).
+        if not any(ch in operand for ch in "*?["):
+            if operator[0] == "#":
+                return value[len(operand) :] if value.startswith(operand) else value
+            return (
+                value[: -len(operand)]
+                if operand and value.endswith(operand)
+                else value
+            )
+        # Cap value length and wildcard star count to avoid O(N^2) or ReDoS in
+        # prefix/suffix glob trimming on attacker-controlled values.
+        if len(value) > _PARAM_OP_MAX_LEN:
+            return value
+        regex_src, stars = _glob_to_regex(operand)
+        if stars > _PARAM_SUB_MAX_STARS:
+            return value
+        budget = matching.MatchBudget()
+        budget.remaining = min(budget.remaining, _PARAM_SUB_TIMEOUT_SECONDS)
+        try:
+            compiled = budget.compile(r"\A" + regex_src + r"\Z", matching.DOTALL)
+        except matching.error:
+            return value
         cuts = range(len(value) + 1)
         if operator[0] == "#":
             # Prefix: the shortest match is the first cut that matches.
             for cut in cuts if operator == "#" else reversed(cuts):
-                if fnmatch.fnmatchcase(value[:cut], operand):
+                if budget.remaining <= 0:
+                    return value
+                if compiled.match(value[:cut]) is not None:
                     return value[cut:]
             return value
         for cut in reversed(cuts) if operator == "%" else cuts:
-            if fnmatch.fnmatchcase(value[cut:], operand):
+            if budget.remaining <= 0:
+                return value
+            if compiled.match(value[cut:]) is not None:
                 return value[:cut]
         return value
 

@@ -81,40 +81,6 @@ class Output(cowrie.core.output.Output):
                 "protocol": event["protocol"],
             }
 
-        elif event["eventid"] == "cowrie.login.success":
-            u, p = event["username"], event["password"]
-            self.meta[session]["loggedin"] = (u, p)
-
-        elif event["eventid"] == "cowrie.login.failed":
-            u, p = event["username"], event["password"]
-            self.meta[session]["credentials"].append((u, p))
-
-        elif event["eventid"] == "cowrie.command.input":
-            c = event["input"]
-            self.meta[session]["commands"].append(c)
-
-        elif event["eventid"] == "cowrie.command.failed":
-            uc = event["input"]
-            self.meta[session]["unknownCommands"].append(uc)
-
-        elif event["eventid"] == "cowrie.session.file_download":
-            if "url" in event:
-                url = event["url"]
-                self.meta[session]["urls"].append(url)
-            self.meta[session]["hashes"].add(event["shasum"])
-
-        elif event["eventid"] == "cowrie.session.file_upload":
-            self.meta[session]["hashes"].add(event["shasum"])
-
-        elif event["eventid"] == "cowrie.client.version":
-            v = event["version"]
-            self.meta[session]["version"] = v
-
-        elif event["eventid"] == "cowrie.log.closed":
-            # event["ttylog"]
-            with open(event["ttylog"], "rb") as ttylog:
-                self.meta[session]["ttylog"] = ttylog.read().hex()
-
         elif event["eventid"] == "cowrie.session.closed":
             meta = self.meta.pop(session, None)
             if meta:
@@ -122,3 +88,42 @@ class Output(cowrie.core.output.Output):
                 meta["endTime"] = event["timestamp"]
                 meta["hashes"] = list(meta["hashes"])
                 self.client.publish(self.channel, json.dumps(meta).encode("utf-8"))
+
+        else:
+            meta = self.meta.get(session)
+            if meta is None:
+                return
+
+            if event["eventid"] == "cowrie.login.success":
+                u, p = event["username"], event.get("password", "")
+                meta["loggedin"] = (u, p)
+
+            elif event["eventid"] == "cowrie.login.failed":
+                u, p = event["username"], event.get("password", "")
+                meta["credentials"].append((u, p))
+
+            elif event["eventid"] == "cowrie.command.input":
+                c = event["input"]
+                meta["commands"].append(c)
+
+            elif event["eventid"] == "cowrie.command.failed":
+                uc = event["input"]
+                meta["unknownCommands"].append(uc)
+
+            elif event["eventid"] == "cowrie.session.file_download":
+                if "url" in event:
+                    url = event["url"]
+                    meta["urls"].append(url)
+                meta["hashes"].add(event["shasum"])
+
+            elif event["eventid"] == "cowrie.session.file_upload":
+                meta["hashes"].add(event["shasum"])
+
+            elif event["eventid"] == "cowrie.client.version":
+                v = event["version"]
+                meta["version"] = v
+
+            elif event["eventid"] == "cowrie.log.closed":
+                # event["ttylog"]
+                with open(event["ttylog"], "rb") as ttylog:
+                    meta["ttylog"] = ttylog.read().hex()

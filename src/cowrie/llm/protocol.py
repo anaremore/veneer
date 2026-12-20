@@ -41,6 +41,12 @@ def llm_rate_limiter() -> RateLimiter:
     )
 
 
+# Maximum conversation history entries kept in memory per session, and
+# maximum non-system messages sent to the LLM per request.
+MAX_COMMAND_HISTORY = 20
+MAX_PROMPT_HISTORY_MESSAGES = 10
+
+
 def max_command_length() -> int:
     """Ceiling on one command line before it reaches the prompt and the
     running command history."""
@@ -258,6 +264,32 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
             context += f" The command to execute is: {exec_command}"
         return context
 
+    def _build_history_window(self) -> list[str]:
+        """
+        Return a bounded window of command_history whose first entry is always a
+        'User:' message and whose entries strictly alternate User/System roles.
+        """
+        normalized: list[str] = []
+        for entry in self.command_history:
+            is_user = entry.startswith("User:")
+            if not normalized:
+                if is_user:
+                    normalized.append(entry)
+                continue
+            prev_is_user = normalized[-1].startswith("User:")
+            if is_user == prev_is_user:
+                # Merge consecutive same-role entries so roles strictly alternate.
+                body = entry[5:].strip() if is_user else entry[7:].strip()
+                if body:
+                    normalized[-1] = f"{normalized[-1]}\n{body}"
+            else:
+                normalized.append(entry)
+
+        window = normalized[-MAX_PROMPT_HISTORY_MESSAGES:]
+        while window and not window[0].startswith("User:"):
+            window.pop(0)
+        return window
+
     def _process_command_with_llm(self, command: str) -> None:
         """
         Process a command by sending it to the LLM and writing the response
@@ -280,13 +312,15 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
         if len(command) > limit:
             command = command[:limit]
 
-        # Add the command to our history
+        # Add the command to our history and keep stored history bounded
         self.command_history.append(f"User: {command}")
+        if len(self.command_history) > MAX_COMMAND_HISTORY:
+            self.command_history = self.command_history[-MAX_COMMAND_HISTORY:]
 
         system_context = self._build_system_context()
 
-        # Keep only the last 10 commands for context
-        prompt = [system_context, *self.command_history[-10:]]
+        # Keep a bounded window starting with a user message and alternating roles
+        prompt = [system_context, *self._build_history_window()]
 
         # Get response asynchronously
         d: defer.Deferred[str] = self.llm_client.get_response(prompt)
@@ -302,7 +336,10 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
 
         if response:
             clean_response = strip_markdown(response)
-            self.command_history.append(f"System: {clean_response}")
+            if self.command_history and self.command_history[-1].startswith("User:"):
+                self.command_history.append(f"System: {clean_response}")
+                if len(self.command_history) > MAX_COMMAND_HISTORY:
+                    self.command_history = self.command_history[-MAX_COMMAND_HISTORY:]
             self.terminal.write(f"{clean_response}\n".encode())
         # If no response, just show the prompt silently (like an empty command)
 
@@ -370,6 +407,11 @@ class HoneyPotExecProtocol(HoneyPotBaseProtocol):
         HoneyPotBaseProtocol.connectionMade(self)
         self.setTimeout(60)
 
+        if self.events:
+            self.events.dispatch(
+                "cowrie.command.input", "CMD: %(input)s", input=self.execcmd
+            )
+
         # Process the exec command with LLM
         self._process_exec_with_llm()
 
@@ -432,7 +474,8 @@ class HoneyPotExecProtocol(HoneyPotBaseProtocol):
         self.terminal.transport.processEnded(ret)
 
     def keystrokeReceived(self, keyID, modifier):
-        self.input_data += keyID
+        if isinstance(keyID, bytes):
+            self.input_data += keyID
 
 
 class HoneyPotInteractiveProtocol(HoneyPotBaseProtocol, recvline.HistoricRecvLine):

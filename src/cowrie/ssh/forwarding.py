@@ -11,6 +11,9 @@ This module contains code for handling SSH direct-tcpip connection requests
 
 from __future__ import annotations
 
+import re
+from typing import Any
+
 from twisted.conch.ssh import forwarding
 from twisted.logger import Logger
 
@@ -21,9 +24,27 @@ from cowrie.core.fingerprint import (
     parse_http_request,
     parse_tls_client_hello,
 )
+from cowrie.core.network import is_ip_address, is_valid_port, resolve_allowed
 
 # Longest CONNECT reply header accepted from the tunnel proxy.
 MAX_CONNECT_REPLY_SIZE = 16 * 1024
+
+# Strict RFC 1123 hostname pattern (ASCII labels only, no whitespace/control chars).
+_CONNECT_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
+)
+
+
+def _is_valid_connect_host(host: Any) -> bool:
+    """Return True if host is a valid ASCII hostname or IP address."""
+    if not isinstance(host, str) or not host or len(host) > 253:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in host):
+        return False
+    if is_ip_address(host) is not None:
+        return "%" not in host
+    return bool(_CONNECT_HOSTNAME_RE.fullmatch(host))
 
 
 def cowrieOpenConnectForwardingClient(remoteWindow, remoteMaxPacket, data, avatar):
@@ -227,12 +248,51 @@ class TCPTunnelForwardingChannel(forwarding.SSHConnectForwardingChannel):
         """
         Modifies the original to send a TCP tunnel request via the CONNECT method
         """
-        forwarding.SSHConnectForwardingChannel.channelOpen(self, specificData)
-        dst = self.dstport[0] + ":" + str(self.dstport[1])
-        connect_hdr = b"CONNECT " + dst.encode("ascii") + b" HTTP/1.1\r\n\r\n"
-        forwarding.SSHConnectForwardingChannel.dataReceived(self, connect_hdr)
+        host, port = self.dstport[0], self.dstport[1]
+        if not _is_valid_connect_host(host) or not is_valid_port(str(port)):
+            self._refuse("Invalid TCP tunnel destination")
+            return
+
+        host_str = f"[{host}]" if ":" in host else host
+        dst = f"{host_str}:{port}"
+        try:
+            connect_hdr = b"CONNECT " + dst.encode("ascii") + b" HTTP/1.1\r\n\r\n"
+        except UnicodeEncodeError:
+            self._refuse("Non-ASCII TCP tunnel destination")
+            return
+
+        def _open_if_allowed(resolved_ip: str | None) -> None:
+            if self.tunnel_refused:
+                return
+            if resolved_ip is None:
+                self._refuse("Blocked TCP tunnel destination")
+                return
+            resolved_host = f"[{resolved_ip}]" if ":" in resolved_ip else resolved_ip
+            resolved_hdr = (
+                b"CONNECT "
+                + f"{resolved_host}:{port}".encode("ascii")
+                + b" HTTP/1.1\r\n\r\n"
+            )
+            forwarding.SSHConnectForwardingChannel.channelOpen(self, specificData)
+            if self.client:
+                self.client.transport.write(resolved_hdr)
+            else:
+                self.clientBuf = resolved_hdr + self.clientBuf
+
+        def _open_failed(failure: Any) -> None:
+            if not self.tunnel_refused:
+                self._refuse(
+                    f"Failed to validate TCP tunnel destination: {failure.getErrorMessage()}"
+                )
+
+        # Ensure connect_hdr is ASCII-validated before any async lookup or connect.
+        _ = connect_hdr
+        d = resolve_allowed(host)
+        d.addCallbacks(_open_if_allowed, _open_failed)
 
     def dataReceived(self, data: bytes) -> None:
+        if self.tunnel_refused:
+            return
         events = self.conn.transport.events  # type: ignore[union-attr]
         # Try to fingerprint the tunneled traffic
 
@@ -345,6 +405,10 @@ class TCPTunnelForwardingChannel(forwarding.SSHConnectForwardingChannel):
         self.tunnel_refused = True
         self.connect_reply = b""
         self._close("Connection refused")
+
+    def closed(self) -> None:
+        self.tunnel_refused = True
+        forwarding.SSHConnectForwardingChannel.closed(self)
 
     def eofReceived(self) -> None:
         self.loseConnection()

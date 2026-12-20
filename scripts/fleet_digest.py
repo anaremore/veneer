@@ -30,6 +30,10 @@ Setup:
      VENEER_LOG_DIR           sensor log dir for --local and default remote log_dir
                               (default: /opt/veneer/data/log)
      VENEER_SERVICES          comma-separated systemd units to health-check
+     VENEER_DIGEST_TIMEOUT    per-node SSH query timeout in seconds (default: 45)
+     VENEER_DIGEST_BEACON_MAX_BYTES
+                              newest bytes of each beacon.jsonl* parsed (default: 64 MiB;
+                              rotated beacon.jsonl.N[.gz] untouched since --since are skipped)
      VENEER_DISCORD_WEBHOOK   Discord webhook URL (never commit it)
   3. Run:
      python scripts/fleet_digest.py                # since last watermark
@@ -63,6 +67,19 @@ DEFAULT_STATE_FILE = Path(
 )
 DEFAULT_WEBHOOK_FILE = ROOT / "var" / "discord_webhook.txt"
 DEFAULT_LOG_DIR = os.environ.get("VENEER_LOG_DIR", "").strip() or "/opt/veneer/data/log"
+
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    try:
+        return max(int(os.environ.get(name, "").strip() or default), minimum)
+    except ValueError:
+        return default
+
+
+# Per-node SSH query timeout (seconds); large sensors need more than the old 25s.
+DIGEST_TIMEOUT = _env_int("VENEER_DIGEST_TIMEOUT", 45, 5)
+# Newest bytes of each beacon.jsonl(.N) parsed per run (huge logs are tail-read).
+BEACON_MAX_BYTES = _env_int("VENEER_DIGEST_BEACON_MAX_BYTES", 64 * 1024 * 1024, 1024 * 1024)
 DEFAULT_SERVICES = [
     s.strip()
     for s in os.environ.get("VENEER_SERVICES", "veneer-ssh,veneer-beacon,veneer-elf-emu").split(",")
@@ -72,7 +89,7 @@ DEFAULT_SERVICES = [
 # Remote Python snippet piped over SSH (zero temp files on the VPS). _remote_script()
 # prepends the PAYLOAD assignment, so nothing variable-length goes on a command line.
 _REMOTE_PY = r'''
-import collections, datetime, glob, json, os, re, subprocess
+import collections, datetime, glob, gzip, json, os, re, subprocess
 
 cfg = json.loads(PAYLOAD)
 SINCE = cfg["since"]
@@ -82,6 +99,8 @@ LOG_DIR = cfg["log_dir"].rstrip("/")
 SERVICES = list(cfg["services"])
 NOISE_IPS = set(cfg.get("noise_ips") or [])
 NOISE_CREDS = set(cfg.get("noise_creds") or [])
+# Only the newest BEACON_MAX_BYTES of a (huge) beacon log are parsed per file.
+BEACON_MAX_BYTES = max(int(cfg.get("beacon_max_bytes") or 64 * 1024 * 1024), 1024 * 1024)
 
 # Fixed before any log is read and used as the next watermark for both logs. Events past
 # it are left for the next run, so one log can never advance the watermark past events
@@ -209,42 +228,77 @@ ws_sessions = collections.defaultdict(list)
 cred_hunts = collections.Counter()
 CRED_RE = re.compile(r"(\.gemini|\.antigravity|antigravity|gcloud|\.aws|\.ssh|\.kube|\.env|credentials|oauth|token|secret)", re.I)
 
-if os.path.exists(blog):
-    with open(blog, "r", errors="replace") as f:
-        for line in f:
-            if not line.strip():
+def _since_epoch():
+    try:
+        dt = datetime.datetime.strptime(SINCE[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
+    except ValueError:
+        return 0.0
+    return dt.timestamp() - 86400  # a day of slack for clock/timezone skew
+
+def beacon_lines(base):
+    """Lines of beacon.jsonl plus rotations (beacon.jsonl.1, .2.gz, -20250101, ...).
+
+    Files untouched since SINCE are skipped; plain files larger than
+    BEACON_MAX_BYTES are read from their tail only (first partial line dropped).
+    """
+    since_epoch = _since_epoch()
+    found = []
+    for fp in glob.glob(glob.escape(base) + "*"):
+        try:
+            if os.path.isfile(fp) and os.path.getmtime(fp) >= since_epoch:
+                found.append((os.path.getmtime(fp), fp))
+        except OSError:
+            continue
+    for _mtime, fp in sorted(found):
+        try:
+            if fp.endswith(".gz"):
+                with gzip.open(fp, "rt", errors="replace") as gz:
+                    yield from gz
                 continue
-            try:
-                e = json.loads(line)
-            except Exception:
-                continue
-            ts = e.get("timestamp", "") or e.get("ts", "")
-            if ts <= SINCE or ts > CUTOFF:
-                continue
-            ip = e.get("src_ip", "") or e.get("ip", "")
-            if ip in SKIP_IPS:
-                continue
-            if e.get("event") == "http_raw_request":
-                continue
-            beacon_total += 1
-            beacon_ips.add(ip)
-            svc = str(e.get("service") or e.get("port") or "unknown")
-            beacon_by_svc[svc] += 1
-            ev = e.get("event", "")
-            path = str(e.get("path", ""))
-            if e.get("canary_hit") or ev == "canary_hit":
-                canary_hits.append({"ts": ts[:19], "ip": ip, "svc": svc, "path": path, "auth": e.get("auth_prefix", "")})
-            if ev == "docker_image_load":
-                docker_loads.append({"ts": ts[:19], "ip": ip, "size": e.get("size", 0), "sha": str(e.get("sha256", ""))[:16], "saved": e.get("saved_path", "")})
-            if ev == "docker_post" and (e.get("docker_binds") or "/exec" in path):
-                docker_escapes.append({"ts": ts[:19], "ip": ip, "path": path, "image": e.get("docker_image", ""), "cmd": str(e.get("docker_cmd") or "")[:140]})
-            if ev == "ray_job_submit" or (svc == "ray_8265" and e.get("method") == "POST" and "/api/jobs" in path):
-                ray_jobs.append({"ts": ts[:19], "ip": ip, "entrypoint": str(e.get("ray_entrypoint") or e.get("body_preview") or "")[:140]})
-            if ev == "websocket_frame":
-                ws_sessions[ip].append((ts[:19], path, str(e.get("frame", ""))[:180]))
-            m = CRED_RE.search(path)
-            if m:
-                cred_hunts[m.group(1).lower()] += 1
+            with open(fp, "rb") as fb:
+                size = os.fstat(fb.fileno()).st_size
+                if size > BEACON_MAX_BYTES:
+                    fb.seek(size - BEACON_MAX_BYTES)
+                    fb.readline()
+                for raw in fb:
+                    yield raw.decode("utf-8", "replace")
+        except (OSError, EOFError):
+            continue
+
+for line in beacon_lines(blog):
+    if not line.strip():
+        continue
+    try:
+        e = json.loads(line)
+    except Exception:
+        continue
+    ts = e.get("timestamp", "") or e.get("ts", "")
+    if ts <= SINCE or ts > CUTOFF:
+        continue
+    ip = e.get("src_ip", "") or e.get("ip", "")
+    if ip in SKIP_IPS:
+        continue
+    if e.get("event") == "http_raw_request":
+        continue
+    beacon_total += 1
+    beacon_ips.add(ip)
+    svc = str(e.get("service") or e.get("port") or "unknown")
+    beacon_by_svc[svc] += 1
+    ev = e.get("event", "")
+    path = str(e.get("path", ""))
+    if e.get("canary_hit") or ev == "canary_hit":
+        canary_hits.append({"ts": ts[:19], "ip": ip, "svc": svc, "path": path, "auth": e.get("auth_prefix", "")})
+    if ev == "docker_image_load":
+        docker_loads.append({"ts": ts[:19], "ip": ip, "size": e.get("size", 0), "sha": str(e.get("sha256", ""))[:16], "saved": e.get("saved_path", "")})
+    if ev == "docker_post" and (e.get("docker_binds") or "/exec" in path):
+        docker_escapes.append({"ts": ts[:19], "ip": ip, "path": path, "image": e.get("docker_image", ""), "cmd": str(e.get("docker_cmd") or "")[:140]})
+    if ev == "ray_job_submit" or (svc == "ray_8265" and e.get("method") == "POST" and "/api/jobs" in path):
+        ray_jobs.append({"ts": ts[:19], "ip": ip, "entrypoint": str(e.get("ray_entrypoint") or e.get("body_preview") or "")[:140]})
+    if ev == "websocket_frame":
+        ws_sessions[ip].append((ts[:19], path, str(e.get("frame", ""))[:180]))
+    m = CRED_RE.search(path)
+    if m:
+        cred_hunts[m.group(1).lower()] += 1
 
 print(json.dumps({
     "latest_ts": max(SINCE, CUTOFF),
@@ -300,9 +354,15 @@ def _parse_since(spec: str, saved_since: str | None) -> str:
 
 
 def _redact(text: str, redact_ips: set[str]) -> str:
-    for ip in redact_ips:
-        if ip and ip != "127.0.0.1":
-            text = text.replace(ip, "[REDACTED]")
+    """Replace whole IPs / hostnames only (10.0.0.1 must not eat 10.0.0.12 or 110.0.0.1)."""
+    for ip in sorted(redact_ips, key=len, reverse=True):
+        if not ip or ip == "127.0.0.1":
+            continue
+        if re.fullmatch(r"[\d.]+", ip):
+            pattern = rf"(?<![\d.]){re.escape(ip)}(?![\d])"
+        else:
+            pattern = rf"(?<![\w.-]){re.escape(ip)}(?![\w-])"
+        text = re.sub(pattern, "[REDACTED]", text)
     return text
 
 
@@ -316,6 +376,7 @@ def _remote_payload(since: str, skip_ips: list[str], known_shas: list[str], opts
             "services": list(opts.get("services") or DEFAULT_SERVICES),
             "noise_ips": list(opts.get("noise_ips") or []),
             "noise_creds": list(opts.get("noise_creds") or []),
+            "beacon_max_bytes": int(opts.get("beacon_max_bytes") or BEACON_MAX_BYTES),
         }
     )
 
@@ -354,7 +415,7 @@ def _query_node(
             encoding="utf-8",
             errors="replace",
             capture_output=True,
-            timeout=25,
+            timeout=DIGEST_TIMEOUT,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

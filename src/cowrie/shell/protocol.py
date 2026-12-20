@@ -663,6 +663,8 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
     def _operator_text_command_output(self, path: str) -> bytes | None:
         """The canned output stored under the operator's [honeypot] txtcmds_path,
         if configured and present for any path reaching this file."""
+        if "\\" in path or "\x00" in path or ".." in path.split("/"):
+            return None
         name = path.rsplit("/", 1)[-1]
         if not name:
             return None
@@ -670,19 +672,29 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
         if not txtcmds_path:
             return None
         root = Path(txtcmds_path)
-        exact = root / path.lstrip("/")
-        if exact.is_file():
-            return exact.read_bytes().replace(b"\r\n", b"\n")
-        if root.is_dir():
+        try:
+            root_resolved = root.resolve()
+            exact = root / path.lstrip("/")
+            exact_resolved = exact.resolve()
+        except OSError:
+            return None
+        if exact_resolved.is_relative_to(root_resolved) and exact_resolved.is_file():
+            return exact_resolved.read_bytes().replace(b"\r\n", b"\n")
+        if root_resolved.is_dir():
             for candidate in sorted(root.rglob("*")):
+                try:
+                    cand_resolved = candidate.resolve()
+                except OSError:
+                    continue
                 if (
-                    candidate.name == name
-                    and candidate.is_file()
+                    cand_resolved.is_relative_to(root_resolved)
+                    and candidate.name == name
+                    and cand_resolved.is_file()
                     and self._same_file(
                         "/" + candidate.relative_to(root).as_posix(), path
                     )
                 ):
-                    return candidate.read_bytes().replace(b"\r\n", b"\n")
+                    return cand_resolved.read_bytes().replace(b"\r\n", b"\n")
         return None
 
     def _text_command_output(self, path: str) -> bytes | None:
@@ -853,8 +865,9 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
 class HoneyPotExecProtocol(HoneyPotBaseProtocol):
     _log = Logger()
 
-    # input_data is static buffer for stdin received from remote client
-    input_data = b""
+    # Maximum raw stdin bytes buffered in input_data to prevent OOM and O(N^2)
+    # concatenation on endless exec streams.
+    STDIN_DATA_MAX = 1024 * 1024
 
     # Longest accepted stdin line in line mode, bash's per-argument limit
     # (MAX_ARG_STRLEN). Bytes beyond it are dropped so an endless
@@ -876,10 +889,19 @@ class HoneyPotExecProtocol(HoneyPotBaseProtocol):
         # (`ssh host bash`), stdin is delivered to the cmdstack line by line
         # instead of being buffered raw in input_data.
         self.stdin_line_mode: bool = False
+        self._input_buf = bytearray()
         self._stdin_line = bytearray()
         self._stdin_last_cr: bool = False
 
         HoneyPotBaseProtocol.__init__(self, avatar)
+
+    @property
+    def input_data(self) -> bytes:
+        return bytes(self._input_buf)
+
+    @input_data.setter
+    def input_data(self, value: bytes) -> None:
+        self._input_buf = bytearray(value[: self.STDIN_DATA_MAX])
 
     def connectionMade(self) -> None:
         HoneyPotBaseProtocol.connectionMade(self)
@@ -897,7 +919,9 @@ class HoneyPotExecProtocol(HoneyPotBaseProtocol):
     def keystrokeReceived(self, keyID, modifier):
         if not self.stdin_line_mode:
             if isinstance(keyID, bytes):
-                self.input_data += keyID
+                remaining = self.STDIN_DATA_MAX - len(self._input_buf)
+                if remaining > 0:
+                    self._input_buf.extend(keyID[:remaining])
                 if self.cmdstack and hasattr(self.cmdstack[-1], "byteReceived"):
                     self.cmdstack[-1].byteReceived(keyID)
             return

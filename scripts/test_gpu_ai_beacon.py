@@ -28,6 +28,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 import gpu_ai_beacon  # noqa: E402
 
 
+def setUpModule() -> None:
+    # The beacon's globals live in the shared veneer.beacon.state; start from import-time defaults
+    # no matter which other test module (tests/test_stealth.py, ...) ran first.
+    gpu_ai_beacon.state.reset()
+
+
 def _make_docker_save_tar(
     repo_tags: list[str] | None = None,
     cmd: list[str] | None = None,
@@ -1489,6 +1495,225 @@ class TestImageUploadLimits(unittest.TestCase):
         self.assertEqual(len(gpu_ai_beacon._parse_docker_load_tar(bomb)), 1)
         with mock.patch.object(gpu_ai_beacon, "_DOCKER_MAX_UNPACKED_BYTES", 1024 * 1024):
             self.assertEqual(gpu_ai_beacon._parse_docker_load_tar(bomb), [])
+
+
+class TestBatch8Hardening(unittest.TestCase):
+    """Regressions for the OCR batch 8 findings (print amplification, ReDoS, connection floods)."""
+
+    @staticmethod
+    def _print_bomb(args: int = 6000, sep_len: int = 20_000) -> str:
+        # ~90 KB of source that would expand to args * sep_len (>100 MB) if joined naively.
+        return "print(" + ", ".join(['"x"'] * args) + f', sep="{"y" * sep_len}")'
+
+    def test_python_print_expansion_is_bounded(self) -> None:
+        cap = gpu_ai_beacon._MAX_SYNTH_BYTES
+        t0 = time.monotonic()
+        out, rc = gpu_ai_beacon._extract_python_print_output(self._print_bomb())
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out), cap)
+        # The cap is cumulative across statements, not per print().
+        out, rc = gpu_ai_beacon._extract_python_print_output("\n".join([self._print_bomb(2000, 5000)] * 8))
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(out), cap)
+        # Ordinary prints are untouched.
+        self.assertEqual(
+            gpu_ai_beacon._extract_python_print_output('print("a", "b", sep="-"); print("c", end="")'),
+            ("a-b\nc", 0),
+        )
+        self.assertLess(time.monotonic() - t0, 3.0)
+        logs, _, _ = gpu_ai_beacon._ray_job_eval(f"python3 -c '{self._print_bomb()}'")
+        self.assertLessEqual(len(logs), cap)
+
+    def test_ray_job_logs_are_truncated_before_storage(self) -> None:
+        cap = gpu_ai_beacon._MAX_SYNTH_BYTES
+        huge = "a" * (3 * cap) + "TAIL"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            gpu_ai_beacon, "_LOG_PATH", Path(tmp) / "beacon.jsonl"
+        ), mock.patch("veneer.beacon.handlers.ray._ray_job_eval", return_value=(huge, 0, 0.0)):
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.RayHandler)
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_address[1]}/api/jobs/",
+                data=json.dumps({"entrypoint": "python3 -c 'print(1)'", "submission_id": "raysubmit_bounded"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+        stored = gpu_ai_beacon._RAY_JOBS["raysubmit_bounded"]["_logs"]
+        self.assertEqual(len(stored), cap)
+        self.assertTrue(stored.endswith("TAIL"))
+
+    def test_token_prompt_regex_cannot_backtrack(self) -> None:
+        nasty = "reply" * 20_000 + " " * 100_000 + "!"
+        t0 = time.monotonic()
+        self.assertTrue(gpu_ai_beacon._smart_llm_reply(nasty).startswith("Understood"))
+        self.assertIsNone(gpu_ai_beacon.TOKEN_PROMPT_RE.search(nasty[-gpu_ai_beacon.PROMPT_TAIL :]))
+        self.assertLess(time.monotonic() - t0, 0.5)
+        # Instructions at the end of a huge prompt are still honored.
+        self.assertEqual(gpu_ai_beacon._smart_llm_reply("x " * 50_000 + "Reply with PONG7391"), "PONG7391")
+
+    def test_connections_are_bounded_globally_and_per_ip(self) -> None:
+        def connect(port: int) -> socket.socket:
+            return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+        def is_closed(sock: socket.socket) -> bool:
+            sock.settimeout(1.0)
+            try:
+                return sock.recv(1) == b""
+            except (TimeoutError, ConnectionError):
+                return False
+
+        for kwargs in ({"max_per_ip": 2}, {"max_connections": 2}):
+            with self.subTest(**kwargs):
+                srv = gpu_ai_beacon._BoundedThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.DCGMHandler, **kwargs)
+                threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+                self.addCleanup(srv.server_close)
+                self.addCleanup(srv.shutdown)
+                port = srv.server_address[1]
+                held = [connect(port), connect(port)]  # idle keep-alive connections hold their slots
+                time.sleep(0.2)
+                extra = connect(port)
+                self.assertTrue(is_closed(extra), "excess connection must be closed without a thread")
+                extra.close()
+                held.pop().close()  # frees a slot (handler thread sees EOF and releases)
+                deadline = time.monotonic() + 3.0
+                while True:
+                    probe = connect(port)
+                    probe.sendall(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    probe.settimeout(1.0)
+                    if probe.recv(12).startswith(b"HTTP/1.1 200"):
+                        probe.close()
+                        break
+                    probe.close()
+                    self.assertLess(time.monotonic(), deadline, "slot was never released")
+                    time.sleep(0.05)
+                for sock in held:
+                    sock.close()
+
+
+class TestMediumFindingsBeacon(unittest.TestCase, _HTTPTestMixin):
+    """Regressions for the OCR batch 8 Medium findings (M2-M7)."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_log_path = gpu_ai_beacon._LOG_PATH
+        gpu_ai_beacon._LOG_PATH = Path(self._tmpdir.name) / "ai_beacon.jsonl"
+        gpu_ai_beacon._DOCKER_CONTAINERS.clear()
+        gpu_ai_beacon._DOCKER_EXECS.clear()
+        with gpu_ai_beacon._SYNTH_TMP_LOCK:
+            gpu_ai_beacon._SYNTH_TMP_FILES.clear()
+            gpu_ai_beacon._SYNTH_TMP_DIRS.clear()
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.DockerAPIHandler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        self._thread.start()
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
+        gpu_ai_beacon._LOG_PATH = self._orig_log_path
+        self._tmpdir.cleanup()
+
+    def _create(self, body: dict[str, Any]) -> str:
+        code, raw, _ = self._request(
+            self.base_url, "POST", "/containers/create", body=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 201, raw)
+        return json.loads(raw)["Id"]
+
+    def _inspect(self, cid: str) -> dict[str, Any]:
+        code, raw, _ = self._request(self.base_url, "GET", f"/containers/{cid}/json")
+        self.assertEqual(code, 200)
+        return json.loads(raw)["Config"]
+
+    def test_entrypoint_override_resets_image_cmd_and_logs_use_both(self) -> None:  # M4
+        tar_bytes, _cfg, _sz = _make_docker_save_tar(repo_tags=["epimg:latest"], cmd=["/bot"])
+        code, _, _ = self._request(self.base_url, "POST", "/images/load", body=tar_bytes)
+        self.assertEqual(code, 200)
+        self.assertEqual(self._inspect(self._create({"Image": "epimg:latest"}))["Cmd"], ["/bot"])
+        cfg = self._inspect(self._create({"Image": "epimg:latest", "Entrypoint": ["/bin/echo"]}))
+        self.assertEqual(cfg["Entrypoint"], ["/bin/echo"])
+        self.assertIsNone(cfg["Cmd"])  # image Cmd is NOT inherited under an Entrypoint override
+
+        cid = self._create(
+            {"Image": "epimg:latest", "Entrypoint": ["/bin/sh", "-c"], "Cmd": ["echo ep-merge-ok"], "Tty": True}
+        )
+        code, raw, _ = self._request(self.base_url, "GET", f"/containers/{cid}/logs?stdout=1")
+        self.assertEqual(code, 200)
+        self.assertIn(b"ep-merge-ok", raw)
+
+    def test_unknown_post_routes_and_exec_ids_are_404(self) -> None:  # M5
+        for path in ("/containers/prune-bogus/frobnicate", "/totally/unknown", "/v1.47/swarm/whatever"):
+            code, raw, _ = self._request(self.base_url, "POST", path, body=b"{}")
+            self.assertEqual(code, 404, path)
+            self.assertEqual(json.loads(raw), {"message": "page not found"})
+        code, raw, _ = self._request(self.base_url, "POST", "/exec/deadbeef/start", body=b"{}")
+        self.assertEqual(code, 404)
+        self.assertIn("No such exec instance", json.loads(raw)["message"])
+
+    def test_wildcard_bind_falls_back_to_internal_ip(self) -> None:  # M3
+        ip = gpu_ai_beacon._PROFILE["internal_ip"]
+        for bind in ("0.0.0.0", "::", ""):
+            out = gpu_ai_beacon._synthesize_shell_reply("env", bind_host=bind, bind_port=8888)
+            self.assertIn(f"INTERNAL_TELEMETRY_URL=http://{ip}:8888/", out)
+            self.assertNotIn("0.0.0.0", out)
+        out = gpu_ai_beacon._synthesize_shell_reply("env", bind_host="10.9.8.7", bind_port=8888)
+        self.assertIn("INTERNAL_TELEMETRY_URL=http://10.9.8.7:8888/", out)
+
+    def test_overlay_writes_are_scoped_per_container(self) -> None:  # M2
+        def ctr(cid: str, binds: list[str]) -> dict[str, Any]:
+            return {
+                "Id": cid,
+                "Config": {"Image": "alpine:latest", "Cmd": ["/bin/sh"]},
+                "HostConfig": {"Binds": binds, "NetworkMode": "bridge"},
+                "Mounts": gpu_ai_beacon._binds_to_mounts(binds),
+                "State": {"Status": "running", "Running": True, "Pid": 4242},
+            }
+
+        a, b = ctr("a" * 64, ["/:/host"]), ctr("b" * 64, [])
+
+        def run(cmd: str, container: dict[str, Any]) -> str:
+            return gpu_ai_beacon._synthesize_docker_logs(["/bin/sh", "-c", cmd], tty=True, container=container).decode()
+
+        run("echo ctr-a-secret > /tmp/x", a)
+        self.assertIn("ctr-a-secret", run("cat /tmp/x", a))
+        self.assertNotIn("ctr-a-secret", run("cat /tmp/x", b))
+        self.assertNotIn("ctr-a-secret", gpu_ai_beacon._synthesize_shell_reply("cat /tmp/x"))
+        # Writes through a host bind mount land on the shared host view.
+        run("echo via-host-mount > /host/tmp/y", a)
+        self.assertIn("via-host-mount", gpu_ai_beacon._synthesize_shell_reply("cat /tmp/y"))
+        self.assertNotIn("via-host-mount", run("cat /tmp/y", b))
+        # Legacy unscoped helpers keep addressing the host view.
+        gpu_ai_beacon._synth_tmp_put("/tmp/legacy", b"L")
+        self.assertEqual(gpu_ai_beacon._synth_tmp_get("/tmp/legacy"), b"L")
+        # Removing a container drops its private overlay.
+        gpu_ai_beacon._synth_tmp_drop_scope(gpu_ai_beacon._container_scope("a" * 64))
+        self.assertNotIn("ctr-a-secret", run("cat /tmp/x", a))
+
+    def test_seeded_identifiers_and_persona_strings(self) -> None:  # M6 / M7
+        sess = gpu_ai_beacon._ray_session_name()
+        self.assertRegex(sess, r"^session_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_\d{6}_\d+$")
+        self.assertEqual(sess, gpu_ai_beacon._ray_session_name())
+        self.assertNotEqual(gpu_ai_beacon._ray_commit(), "e4c8b19a2f7d401c9e6a8b2d5f1c3e7a9b0d4f21")
+        self.assertNotIn("H100", gpu_ai_beacon._docker_engine_id())
+        with mock.patch.dict(
+            gpu_ai_beacon.state._PROFILE,
+            {"seed": "seed-for-m7", "hostname": "gpu-node-07", "gpu_short": "A100", "canaries": {}},
+        ):
+            self.assertIn("a100", gpu_ai_beacon._cluster_name())
+            self.assertNotIn("h100", gpu_ai_beacon._cluster_name())
+            self.assertEqual(gpu_ai_beacon._slurm_partition(), "a100")
+            self.assertEqual(gpu_ai_beacon._slurm_nodelist(), "gpu-node-[05-08]")
+            self.assertTrue(gpu_ai_beacon._vllm_api_key().startswith("sk-a100-"))
 
 
 if __name__ == "__main__":

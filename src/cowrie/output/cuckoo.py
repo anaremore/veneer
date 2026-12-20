@@ -57,7 +57,8 @@ class Output(cowrie.core.output.Output):
         """
         Start output plugin
         """
-        self.url_base = CowrieConfig.get("output_cuckoo", "url_base").encode("utf-8")
+        url_base = CowrieConfig.get("output_cuckoo", "url_base").rstrip("/") + "/"
+        self.url_base = url_base.encode("utf-8")
         self.api_user = CowrieConfig.get("output_cuckoo", "user")
         self.api_passwd = CowrieConfig.get("output_cuckoo", "passwd", raw=True)
         self.cuckoo_force = int(CowrieConfig.getboolean("output_cuckoo", "force"))
@@ -69,9 +70,14 @@ class Output(cowrie.core.output.Output):
         """
         pass
 
+    def _log_error(self, failure):
+        self._log.warn(
+            "output_cuckoo: request error: {error}", error=failure.getErrorMessage()
+        )
+
     def write(self, event):
         if event["eventid"] == "cowrie.session.file_download":
-            p = urlparse(event["url"]).path
+            p = urlparse(event.get("url", "")).path
             if p == "":
                 fileName = event["shasum"]
             else:
@@ -81,10 +87,12 @@ class Output(cowrie.core.output.Output):
                 else:
                     fileName = b
 
-            self._maybe_postfile(event["outfile"], fileName)
+            d = self._maybe_postfile(event["outfile"], fileName)
+            d.addErrback(self._log_error)
 
         elif event["eventid"] == "cowrie.session.file_upload":
-            self._maybe_postfile(event["outfile"], event["filename"])
+            d = self._maybe_postfile(event["outfile"], event["filename"])
+            d.addErrback(self._log_error)
 
     @defer.inlineCallbacks
     def _maybe_postfile(self, outfile, fileName):
@@ -103,7 +111,7 @@ class Output(cowrie.core.output.Output):
         try:
             self._log.info("Looking for tasks for: {sha256}", sha256=sha256)
             response = yield self.client.get(
-                urljoin(self.url_base, f"/files/view/sha256/{sha256}".encode()),
+                urljoin(self.url_base, f"files/view/sha256/{sha256}".encode()),
                 auth=(self.api_user, self.api_passwd),
                 timeout=HTTP_TIMEOUT,
             )
@@ -119,15 +127,24 @@ class Output(cowrie.core.output.Output):
             return False
 
         if 200 <= response.code < 300:
-            body = yield response.json()
+            try:
+                body = yield response.json()
+            except Exception as e:
+                self._log.info("Cuckoo response JSON decode failed: {error}", error=e)
+                return False
             self._log.info(
                 "Sample found in Sandbox, with ID: {sample_id}",
-                sample_id=body.get("sample", {}).get("id", 0),
+                sample_id=body.get("sample", {}).get("id", 0)
+                if isinstance(body, dict)
+                else 0,
             )
             return True
 
         # Drain the body so the connection returns to the pool.
-        yield response.text()
+        try:
+            yield response.text()
+        except Exception:
+            pass
         return False
 
     @defer.inlineCallbacks
@@ -149,14 +166,21 @@ class Output(cowrie.core.output.Output):
             return
 
         if 200 <= response.code < 300:
-            body = yield response.json()
+            try:
+                body = yield response.json()
+            except Exception as e:
+                self._log.info("Cuckoo response JSON decode failed: {error}", error=e)
+                return
             self._log.info(
                 "Cuckoo Request: {code}, Task created with ID: {task_id}",
                 code=response.code,
-                task_id=body["task_id"],
+                task_id=body.get("task_id") if isinstance(body, dict) else None,
             )
         else:
-            yield response.text()
+            try:
+                yield response.text()
+            except Exception:
+                pass
             self._log.info("Cuckoo Request failed: {code}", code=response.code)
 
     @defer.inlineCallbacks
@@ -176,12 +200,19 @@ class Output(cowrie.core.output.Output):
             return
 
         if 200 <= response.code < 300:
-            body = yield response.json()
+            try:
+                body = yield response.json()
+            except Exception as e:
+                self._log.info("Cuckoo response JSON decode failed: {error}", error=e)
+                return
             self._log.info(
                 "Cuckoo Request: {code}, Task created with ID: {task_id}",
                 code=response.code,
-                task_id=body["task_id"],
+                task_id=body.get("task_id") if isinstance(body, dict) else None,
             )
         else:
-            yield response.text()
+            try:
+                yield response.text()
+            except Exception:
+                pass
             self._log.info("Cuckoo Request failed: {code}", code=response.code)

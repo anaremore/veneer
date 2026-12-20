@@ -18,7 +18,7 @@ If you discover a security vulnerability in Veneer—especially a sandbox escape
 
 1. **Preferred**: Open a private [GitHub Security Advisory](https://github.com/anaremore/veneer/security/advisories/new) on `anaremore/veneer`.
 2. Include:
-   - Affected component (`src/veneer/`, `src/cowrie/`, `scripts/gpu_ai_beacon.py`, `scripts/elf_emu_daemon.py`, `deploy/`, or `docker/`).
+   - Affected component (`src/veneer/` (including `src/veneer/beacon/`), `src/cowrie/`, `scripts/gpu_ai_beacon.py`, `scripts/elf_emu_daemon.py`, `deploy/`, or `docker/`).
    - Minimal reproduction steps or proof-of-concept.
    - Impact assessment (e.g., host file read, command execution outside the honeypot, outbound network bypass).
    - Suggested remediation, if you have one.

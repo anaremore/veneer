@@ -578,7 +578,9 @@ class Command_chown(HoneyPotCommand):
                 return
             for entry in entries:
                 name = entry[fs.A_NAME]
-                if name in (".", ".."):
+                if name in (".", "..") or entry[fs.A_TYPE] == fs.T_LINK:
+                    # chown -R does not traverse symlinks (-P); following one
+                    # could loop forever through a link back up the tree.
                     continue
                 self._apply_chown(
                     posixpath.join(display, name),

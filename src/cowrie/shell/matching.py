@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 IGNORECASE = regex.IGNORECASE
 MULTILINE = regex.MULTILINE
+DOTALL = regex.DOTALL
 Match = regex.Match
 error = regex.error
 
@@ -78,9 +79,16 @@ class Pattern(Generic[AnyStr]):
         self.compiled: regex.Pattern[AnyStr] = compiled
         self.budget = budget
 
-    def search(self, string: AnyStr) -> regex.Match[AnyStr] | None:
+    def match(self, string: AnyStr, pos: int = 0) -> regex.Match[AnyStr] | None:
         return self.budget.spend(
-            lambda timeout: self.compiled.search(string, timeout=timeout),
+            lambda timeout: self.compiled.match(string, pos, timeout=timeout),
+            self.compiled.pattern,
+            None,
+        )
+
+    def search(self, string: AnyStr, pos: int = 0) -> regex.Match[AnyStr] | None:
+        return self.budget.spend(
+            lambda timeout: self.compiled.search(string, pos, timeout=timeout),
             self.compiled.pattern,
             None,
         )

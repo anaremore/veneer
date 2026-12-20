@@ -67,8 +67,11 @@ def store_by_hash(path: str, artifact_dir: str) -> tuple[str, str, bool]:
     Returns the hash, the stored path, and whether that content was already
     stored. A duplicate is deleted; the caller reports the outcome once, on
     its file_download event (duplicate=True)."""
+    hasher = hashlib.sha256()
     with open(path, "rb") as f:
-        shasum = hashlib.sha256(f.read()).hexdigest()
+        while chunk := f.read(1024 * 1024):
+            hasher.update(chunk)
+    shasum = hasher.hexdigest()
     stored = os.path.join(artifact_dir, shasum)
     if os.path.exists(stored):
         os.remove(path)

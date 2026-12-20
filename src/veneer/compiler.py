@@ -385,6 +385,9 @@ def _check_runtime_dir(runtime_dir: Path, repo_root: Path, decoys_dir: Path | No
         raise ValueError(f"runtime directory {runtime_dir} overlaps --decoys directory {decoys_dir}")
 
 
+_DEFAULT_BASE_PICKLE = object()  # sentinel: use the repo-shipped base fs.pickle
+
+
 def compile_persona(
     spec: PersonaSpec,
     repo_root: Path,
@@ -392,11 +395,17 @@ def compile_persona(
     data_dir: Path | None = None,
     decoys_dir: Path | None = None,
     now: float | None = None,
+    base_pickle: Path | None | object = _DEFAULT_BASE_PICKLE,
 ) -> dict[str, Any]:
     """Compile PersonaSpec into runtime_dir and return the resolved profile.
 
     ``decoys_dir`` optionally overlays an operator's private decoy tree onto the
     generated honeyfs before ``fs.pickle`` is built.
+
+    ``base_pickle`` defaults to the repo-shipped ``src/cowrie/data/fs.pickle``;
+    it is an error if that file is missing (a tree built from an empty root is a
+    glaring tell). Pass ``base_pickle=None`` to explicitly build from an empty
+    root (unit tests only).
     """
     spec.validate()
     if decoys_dir is not None and not Path(decoys_dir).is_dir():
@@ -404,8 +413,17 @@ def compile_persona(
     repo_root = Path(repo_root).resolve()
     runtime_dir = Path(runtime_dir).resolve()
     _check_runtime_dir(runtime_dir, repo_root, Path(decoys_dir).resolve() if decoys_dir else None)
-    profile = resolve_profile(spec)
+    if base_pickle is _DEFAULT_BASE_PICKLE:
+        base_pickle = repo_root / "src" / "cowrie" / "data" / "fs.pickle"
+    if base_pickle is not None:
+        base_pickle = Path(base_pickle)  # type: ignore[arg-type]
+        if not base_pickle.is_file():
+            raise ValueError(
+                f"base virtual filesystem not found: {base_pickle} "
+                "(is repo_root the Veneer checkout?)"
+            )
     now = time.time() if now is None else float(now)
+    profile = resolve_profile(spec, now=now)
 
     data_dir = (data_dir or (runtime_dir.parent / "data")).resolve()
     runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -610,7 +628,7 @@ def compile_persona(
     build_fs_pickle(
         profile,
         runtime_dir,
-        base_pickle=repo_root / "src" / "cowrie" / "data" / "fs.pickle",
+        base_pickle=base_pickle,  # type: ignore[arg-type]
     )
 
     # 7. Per-deployment SSH host keys (kept across rebuilds; never shared)

@@ -14,6 +14,7 @@ import re
 import secrets
 import string
 import time
+from datetime import datetime
 from typing import Any
 
 from veneer.schema import MAX_GPUS, PersonaSpec, normalize_seed
@@ -489,8 +490,12 @@ def _ollama_models(seed: str, has_gpu: bool, spec: PersonaSpec) -> list[str]:
     return picks
 
 
-def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
-    """Compile a PersonaSpec into a fully resolved, zero-static-tell profile dict."""
+def resolve_profile(spec: PersonaSpec, now: datetime | float | None = None) -> dict[str, Any]:
+    """Compile a PersonaSpec into a fully resolved, zero-static-tell profile dict.
+
+    ``now`` pins the wall clock (``datetime`` or epoch seconds) so time-derived
+    fields such as ``fs_ctime`` and ``model_created`` are fully deterministic.
+    """
     seed = normalize_seed(spec.seed)
     if seed == "auto":
         seed = generate_seed()
@@ -548,7 +553,12 @@ def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
 
     # Realistic jittered uptime (11 to 97 days) & filesystem ctime (90-420 days ago)
     boot_offset = rng_os.randint(11 * 86400, 97 * 86400)
-    now_ts = int(time.time())
+    if now is None:
+        now_ts = int(time.time())
+    elif isinstance(now, datetime):
+        now_ts = int(now.timestamp())
+    else:
+        now_ts = int(now)
     fs_ctime = now_ts - rng_os.randint(90 * 86400, 420 * 86400)
 
     # Hardware: MACs, GPUs, serials

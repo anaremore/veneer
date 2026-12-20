@@ -274,7 +274,9 @@ def _meminfo_problems(hw: dict, honeyfs: Path) -> list[str]:
     mem = {k: int(v) for k, v in
            re.findall(r"^(\w+):\s+(\d+) kB$", _read(honeyfs / "proc/meminfo"), re.M)}
     total = mem.get("MemTotal", 0)
-    problems = [f"/proc/meminfo {k} ({v} kB) is not a multiple of 4 kB" for k, v in mem.items() if v % 4]
+    # VmallocTotal is a fixed address-space size (34359738367 kB on x86_64), not a page count.
+    problems = [f"/proc/meminfo {k} ({v} kB) is not a multiple of 4 kB"
+                for k, v in mem.items() if v % 4 and k != "VmallocTotal"]
     if not 0 < total < int(hw["ram_gb"]) * 1024 * 1024:
         problems.append(f"/proc/meminfo MemTotal ({total} kB) lacks the kernel reservation")
     if not mem.get("MemFree", 0) <= mem.get("MemAvailable", 0) <= total:

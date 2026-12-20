@@ -496,17 +496,37 @@ elif [[ -f "$SYSTEMD_DIR/$REDIRECT_UNIT" ]]; then
   fi
 fi
 
-# The new install is live: disarm the rollback and drop its backups.
+# Health gate BEFORE the rollback is disarmed: every unit must stay active for a few
+# consecutive polls (a crash-looping Restart=always unit flaps through activating).
+HEALTH_TIMEOUT="${VENEER_HEALTH_TIMEOUT:-15}"
+[[ "$HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] && (( HEALTH_TIMEOUT >= 3 )) || HEALTH_TIMEOUT=15
+healthy_streak=0
+for (( waited = 0; waited < HEALTH_TIMEOUT; waited++ )); do
+  sleep 1
+  all_up=1
+  for u in "${UNITS[@]}"; do
+    systemctl is-active --quiet "$u" || { all_up=0; break; }
+  done
+  if (( all_up )); then
+    healthy_streak=$(( healthy_streak + 1 ))
+    (( healthy_streak >= 3 )) && break
+  else
+    healthy_streak=0
+  fi
+done
+if (( healthy_streak < 3 )); then
+  for u in "${UNITS[@]}"; do
+    systemctl is-active --quiet "$u" || warn "  $u: NOT active -> journalctl -u $u -n 50"
+  done
+  die "post-restart health check failed after ${HEALTH_TIMEOUT}s; rolling back"
+fi
+for u in "${UNITS[@]}"; do
+  log "  $u: active"
+done
+
+# The new install is live and healthy: disarm the rollback and drop its backups.
 trap - EXIT HUP INT TERM
 rm -rf "${INSTALL_DIR:?}/runtime.prev" "${ROLLBACK_DIR:?}"
 
-sleep 2
-for u in "${UNITS[@]}"; do
-  if systemctl is-active --quiet "$u"; then
-    log "  $u: active"
-  else
-    warn "  $u: NOT active -> journalctl -u $u -n 50"
-  fi
-done
 log "Veneer $( [[ "$UPGRADE" == 1 ]] && echo upgraded || echo installed ) at $INSTALL_DIR (SSH honeypot port $SSH_PORT)."
 log "Logs: $INSTALL_DIR/data/log/{cowrie.json,beacon.jsonl}"

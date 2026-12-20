@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from twisted.logger import Logger
 
 from cowrie.core.artifact import temp_download_path
+from cowrie.core.config import CowrieConfig
 from cowrie.shell import fs
 
 if TYPE_CHECKING:
@@ -48,6 +49,14 @@ BASH_BUILTINS = frozenset(
 # or above this is rejected by bash with "Bad file descriptor"; valid fds are
 # 0 .. MAX_OPEN_FILES - 1.
 MAX_OPEN_FILES = 1024
+
+# Finite fallback cap for redirected output files when download_limit_size is 0.
+DEFAULT_MAX_REDIRECT_SIZE = 64 * 1024 * 1024
+
+
+def _max_redirect_size() -> int:
+    limit = CowrieConfig.getint("honeypot", "download_limit_size", fallback=0)
+    return limit if limit > 0 else DEFAULT_MAX_REDIRECT_SIZE
 
 
 class PipeProtocol:
@@ -201,17 +210,33 @@ class PipeProtocol:
 
         if isinstance(pending_stdin, str):
             self.stdin_path = pending_stdin
-            self.input_data = self.protocol.fs.file_contents(pending_stdin)
+            try:
+                self.input_data = self.protocol.fs.file_contents(pending_stdin)
+            except IsADirectoryError:
+                self._emit_redirection_error(
+                    f"{self.error_prefix}{pending_stdin}: Is a directory\n"
+                )
+                self.input_data = b""
+            except fs.FileNotFound:
+                self._emit_redirection_error(
+                    f"{self.error_prefix}{pending_stdin}: No such file or directory\n"
+                )
+                self.input_data = b""
         elif pending_stdin is not None:
             self.input_data = pending_stdin
 
     def _open_stdin(self, target: str) -> str | None:
-        """Resolve a stdin redirection's file, or report it missing and return
-        None."""
+        """Resolve a stdin redirection's file, or report it missing/directory
+        and return None."""
         path: str = self.protocol.fs.resolve_path(target, self.cwd)
         if not self.protocol.fs.exists(path):
             self._emit_redirection_error(
                 f"{self.error_prefix}{target}: No such file or directory\n"
+            )
+            return None
+        if self.protocol.fs.isdir(path):
+            self._emit_redirection_error(
+                f"{self.error_prefix}{target}: Is a directory\n"
             )
             return None
         return path
@@ -227,6 +252,17 @@ class PipeProtocol:
                 "start_size": 0,
                 "devnull": True,
             }
+        if outfile == "/":
+            self._emit_redirection_error(
+                f"{self.error_prefix}{target}: Is a directory\n"
+            )
+            return None
+        p = self.protocol.fs.getfile(outfile)
+        if p is not None and p[fs.A_TYPE] == fs.T_DIR:
+            self._emit_redirection_error(
+                f"{self.error_prefix}{target}: Is a directory\n"
+            )
+            return None
         # /proc, /sys and /dev/pts are read-only for both > and >>; the
         # append path never reaches mkfile's check, so enforce it here.
         parent = posixpath.dirname(outfile)
@@ -242,7 +278,6 @@ class PipeProtocol:
                 f"{self.error_prefix}{target}: Operation not permitted\n"
             )
             return None
-        p = self.protocol.fs.getfile(outfile)
         start_size = p[fs.A_SIZE] if p and append else 0
 
         if self._needs_new_backing(p):
@@ -251,7 +286,9 @@ class PipeProtocol:
                 # to a file that doesn't yet have a session backing file.
                 safeoutfile = temp_download_path("redir")
                 try:
-                    existing_bytes = self.protocol.fs.file_contents(outfile)
+                    existing_bytes = self.protocol.fs.file_contents(outfile)[
+                        :_max_redirect_size()
+                    ]
                 except Exception:
                     existing_bytes = b""
                 with open(safeoutfile, "wb") as f:
@@ -325,6 +362,16 @@ class PipeProtocol:
         except fs.OperationNotPermitted:
             self._emit_redirection_error(
                 f"{self.error_prefix}{label}: Operation not permitted\n"
+            )
+            return None
+        except IsADirectoryError:
+            self._emit_redirection_error(
+                f"{self.error_prefix}{label}: Is a directory\n"
+            )
+            return None
+        except NotADirectoryError:
+            self._emit_redirection_error(
+                f"{self.error_prefix}{label}: Not a directory\n"
             )
             return None
 
@@ -444,6 +491,12 @@ class PipeProtocol:
         self._write_to_fd(2, f"{prefix}{name}: {message}\n".encode())
 
     def _write_to_file(self, file_info: dict[str, Any], data: bytes) -> None:
+        limit = _max_redirect_size()
+        remaining = limit - file_info["written"]
+        if remaining <= 0:
+            return
+        if len(data) > remaining:
+            data = data[:remaining]
         real_path = file_info["real"]
         try:
             with open(real_path, "ab") as f:

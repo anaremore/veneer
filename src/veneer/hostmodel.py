@@ -200,21 +200,106 @@ def mem_total_kb(profile: dict[str, Any]) -> int:
     return (installed - installed // 64 - firmware) & ~3
 
 
+def _kernel_major_minor(profile: dict[str, Any]) -> tuple[int, int]:
+    m = re.match(r"(\d+)\.(\d+)", str(profile.get("os", {}).get("kernel_version", "")))
+    return (int(m.group(1)), int(m.group(2))) if m else (5, 15)
+
+
 def render_meminfo(profile: dict[str, Any]) -> str:
+    """Full kernel-style /proc/meminfo, every counter derived from MemTotal.
+
+    Invariants: kB counters are 4 kB page multiples (except the fixed
+    ``VmallocTotal``), MemFree <= MemAvailable <= MemTotal, the anon/file LRU
+    lists add up to AnonPages+Shmem / Buffers+Cached-Shmem, and Slab splits
+    exactly into SReclaimable + SUnreclaim.
+    """
     rng = rng_for(profile["seed"], "meminfo")
     total = mem_total_kb(profile)
 
     def pages(kb: float) -> int:
-        return int(kb) & ~3  # the kernel counts 4 kB pages
+        return max(int(kb), 0) & ~3  # the kernel counts 4 kB pages
 
     free = pages(total * rng.uniform(0.34, 0.66))
     cached = pages(total * rng.uniform(0.11, 0.27))
     buffers = pages(total * rng.uniform(0.002, 0.015))
     available = pages(free + cached * rng.uniform(0.86, 0.95) + buffers)
-    rows = (("MemTotal", total), ("MemFree", free), ("MemAvailable", available),
-            ("Buffers", buffers), ("Cached", cached), ("SwapCached", 0),
-            ("SwapTotal", 8388604), ("SwapFree", 8388604))
-    return "".join(f"{k + ':':<15} {v:>8} kB\n" for k, v in rows)
+
+    # Detail counters use their own stream so the headline values above stay stable.
+    r = rng_for(profile["seed"], "meminfo-detail")
+    hw = profile.get("hardware", {})
+    vcpus = max(int(hw.get("cpu", {}).get("total_vcpus", 0) or 0), 1)
+    installed = int(hw.get("ram_gb", 1)) * 1024 * 1024
+    swap_total = 8388604
+
+    used = max(total - free - buffers - cached, 0)
+    shmem = pages(cached * r.uniform(0.01, 0.05))
+    slab = pages(used * r.uniform(0.06, 0.14))
+    sreclaim = pages(slab * r.uniform(0.55, 0.75))
+    sunreclaim = slab - sreclaim
+    kernel_stack = min(pages(vcpus * r.randint(160, 420)), pages(used * 0.05))
+    page_tables = pages(used * r.uniform(0.005, 0.02))
+    percpu = min(pages(vcpus * r.randint(600, 1400)), pages(used * 0.05))
+    vmalloc_used = min(pages(r.randint(150_000, 420_000)), pages(used * 0.1))
+    anon = pages((used - slab - kernel_stack - page_tables - percpu) * r.uniform(0.80, 0.94))
+    mapped = pages(cached * r.uniform(0.04, 0.15))
+    active_anon = pages((anon + shmem) * r.uniform(0.02, 0.12))
+    inactive_anon = anon + shmem - active_anon
+    file_lru = buffers + cached - shmem
+    active_file = pages(file_lru * r.uniform(0.35, 0.60))
+    inactive_file = file_lru - active_file
+    unevictable = pages(r.randint(0, 40_000))
+    mlocked = pages(unevictable * r.uniform(0.0, 0.9))
+    dirty = pages(r.randint(40, 4_000))
+    commit_limit = pages(total // 2 + swap_total)
+    committed = pages(used * r.uniform(1.3, 3.0))
+    anon_huge = (int(anon * r.uniform(0.0, 0.25)) // 2048) * 2048
+
+    dm4k = min(pages(r.randint(250_000, 900_000)), pages(installed // 8))
+    rest = installed - dm4k
+    dm1g = (int(rest * r.uniform(0.80, 0.97)) // 1048576) * 1048576 if installed >= 16 * 1048576 else 0
+    dm2m = ((rest - dm1g) // 2048) * 2048
+
+    v6 = _kernel_major_minor(profile) >= (5, 19)
+    rows: list[tuple[str, int]] = [
+        ("MemTotal", total), ("MemFree", free), ("MemAvailable", available),
+        ("Buffers", buffers), ("Cached", cached), ("SwapCached", 0),
+        ("Active", active_anon + active_file), ("Inactive", inactive_anon + inactive_file),
+        ("Active(anon)", active_anon), ("Inactive(anon)", inactive_anon),
+        ("Active(file)", active_file), ("Inactive(file)", inactive_file),
+        ("Unevictable", unevictable), ("Mlocked", mlocked),
+        ("SwapTotal", swap_total), ("SwapFree", swap_total),
+    ]
+    if v6:
+        rows += [("Zswap", 0), ("Zswapped", 0)]
+    rows += [
+        ("Dirty", dirty), ("Writeback", 0), ("AnonPages", anon), ("Mapped", mapped),
+        ("Shmem", shmem), ("KReclaimable", sreclaim), ("Slab", slab),
+        ("SReclaimable", sreclaim), ("SUnreclaim", sunreclaim),
+        ("KernelStack", kernel_stack), ("PageTables", page_tables),
+    ]
+    if v6:
+        rows.append(("SecPageTables", 0))
+    rows += [
+        ("NFS_Unstable", 0), ("Bounce", 0), ("WritebackTmp", 0),
+        ("CommitLimit", commit_limit), ("Committed_AS", committed),
+        ("VmallocTotal", 34359738367), ("VmallocUsed", vmalloc_used), ("VmallocChunk", 0),
+        ("Percpu", percpu),
+    ]
+    out = [f"{k + ':':<15} {v:>8} kB\n" for k, v in rows]
+    out.append("HardwareCorrupted:     0 kB\n")
+    tail_kb = [
+        ("AnonHugePages", anon_huge), ("ShmemHugePages", 0), ("ShmemPmdMapped", 0),
+        ("FileHugePages", 0), ("FilePmdMapped", 0),
+    ]
+    out += [f"{k + ':':<15} {v:>8} kB\n" for k, v in tail_kb]
+    out += [f"{k + ':':<19}{0:>5}\n" for k in ("HugePages_Total", "HugePages_Free",
+                                          "HugePages_Rsvd", "HugePages_Surp")]
+    tail_kb = [("Hugepagesize", 2048), ("Hugetlb", 0),
+               ("DirectMap4k", dm4k), ("DirectMap2M", dm2m)]
+    if dm1g:
+        tail_kb.append(("DirectMap1G", dm1g))
+    out += [f"{k + ':':<15} {v:>8} kB\n" for k, v in tail_kb]
+    return "".join(out)
 
 
 # -------------------------------------------------------------------- CPU ---

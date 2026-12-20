@@ -118,8 +118,12 @@ class SSH(base_protocol.BaseProtocol):
             self.sendOn = False
 
         elif message_num == transport.MSG_EXT_INFO:
-            extensioncount: int = self.extract_int(4)
+            extensioncount: int = min(
+                self.extract_int(4), len(self.data) // 8, 256
+            )
             for _ in range(extensioncount):
+                if len(self.data) < 8:
+                    break
                 self._log.debug(
                     "SSH_MSG_EXT_INFO: {name!r}={value!r}",
                     name=self.extract_string(),
@@ -161,8 +165,10 @@ class SSH(base_protocol.BaseProtocol):
             self.extract_string()
             self.extract_string()
             self.extract_string()
-            num_prompts = self.extract_int(4)
+            num_prompts = min(self.extract_int(4), len(self.data) // 5, 256)
             for i in range(0, num_prompts):
+                if len(self.data) < 5:
+                    break
                 request = self.extract_string()
                 self.extract_bool()
 
@@ -171,8 +177,10 @@ class SSH(base_protocol.BaseProtocol):
 
         elif message_num == userauth.MSG_USERAUTH_INFO_RESPONSE:
             self.sendOn = False
-            num_responses = self.extract_int(4)
+            num_responses = min(self.extract_int(4), len(self.data) // 4, 256)
             for i in range(0, num_responses):
+                if len(self.data) < 4:
+                    break
                 response = self.extract_string()
                 if i == self.expect_password:
                     self.password = response

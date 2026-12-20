@@ -57,11 +57,17 @@ class Output(cowrie.core.output.Output):
         pass
 
     def write(self, event: dict[str, Any]) -> None:
-        if event["eventid"] == "cowrie.session.file_download":
-            self.upload(event["shasum"], event["outfile"])
-
-        elif event["eventid"] == "cowrie.session.file_upload":
-            self.upload(event["shasum"], event["outfile"])
+        if event["eventid"] in (
+            "cowrie.session.file_download",
+            "cowrie.session.file_upload",
+        ):
+            d = self.upload(event["shasum"], event["outfile"])
+            d.addErrback(
+                lambda f: self._log.warn(
+                    "output_s3: upload failed: {error}",
+                    error=f.getErrorMessage(),
+                )
+            )
 
     @defer.inlineCallbacks
     def _object_exists_remote(self, shasum):
@@ -77,6 +83,16 @@ class Output(cowrie.core.output.Output):
             raise
 
         defer.returnValue(True)
+
+    def _put_file(self, shasum: str, filename: str) -> None:
+        with open(filename, "rb") as fp:
+            body = fp.read()
+        self.client.put_object(
+            Bucket=self.bucket,
+            Key=shasum,
+            Body=body,
+            ContentType="application/octet-stream",
+        )
 
     @defer.inlineCallbacks
     def upload(self, shasum, filename):
@@ -100,13 +116,6 @@ class Output(cowrie.core.output.Output):
             shasum=shasum,
             filename=filename,
         )
-        with open(filename, "rb") as fp:
-            yield threads.deferToThread(
-                self.client.put_object,
-                Bucket=self.bucket,
-                Key=shasum,
-                Body=fp.read(),
-                ContentType="application/octet-stream",
-            )
+        yield threads.deferToThread(self._put_file, shasum, filename)
 
         self.seen.add(shasum)

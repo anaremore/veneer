@@ -53,6 +53,13 @@ from cowrie.ssh_proxy.protocols import base_protocol
 # }
 
 
+# Maximum single SFTP packet length accepted (256 KiB).
+MAX_SFTP_PACKET_LEN = 256 * 1024
+# Default finite cap on buffered uploaded file size (64 MiB) when
+# [honeypot] download_limit_size is unset or 0.
+DEFAULT_MAX_FILE_SIZE = 64 * 1024 * 1024
+
+
 class SFTP(base_protocol.BaseProtocol):
     _log = Logger()
     prevID: int = 0
@@ -62,7 +69,7 @@ class SFTP(base_protocol.BaseProtocol):
     command: bytes = b""
     payloadSize: int = 0
     payloadOffset: int = 0
-    theFile: bytes = b""
+    theFile: bytearray
     parentPacket: base_protocol.BaseProtocol
 
     def __init__(self, uuid, chan_name, ssh):
@@ -70,10 +77,16 @@ class SFTP(base_protocol.BaseProtocol):
 
         self.events = ssh.server.events
         self.downloadPath: str = CowrieConfig.get("honeypot", "download_path")
+        limit = CowrieConfig.getint("honeypot", "download_limit_size", fallback=0)
+        self.max_file_size: int = limit if limit > 0 else DEFAULT_MAX_FILE_SIZE
 
         self.clientPacket = base_protocol.BaseProtocol()
         self.serverPacket = base_protocol.BaseProtocol()
+        self.clientPacket.buffer = bytearray()  # type: ignore[assignment]
+        self.serverPacket.buffer = bytearray()  # type: ignore[assignment]
 
+        self.theFile = bytearray()
+        self._file_truncated: bool = False
         self.parent: str
         self.offset: int = 0
 
@@ -93,17 +106,29 @@ class SFTP(base_protocol.BaseProtocol):
         # message the buffer holds. Anything left over stays for the next call
         # rather than being read as though it belonged to this message.
         packet = self.parentPacket
-        packet.buffer += data
+        if not isinstance(packet.buffer, bytearray):
+            packet.buffer = bytearray(packet.buffer)  # type: ignore[assignment]
+        buf: bytearray = packet.buffer  # type: ignore[assignment]
+        buf.extend(data)
 
-        while len(packet.buffer) >= 4:
-            length = int.from_bytes(packet.buffer[:4], byteorder="big")
-            if len(packet.buffer) - 4 < length:
+        while len(buf) >= 4:
+            length = int.from_bytes(buf[:4], byteorder="big")
+            if length > MAX_SFTP_PACKET_LEN:
+                self._log.warn(
+                    "{parent}[SFTP] Packet length {length} exceeds maximum {max_len}; discarding buffer",
+                    parent=parent,
+                    length=length,
+                    max_len=MAX_SFTP_PACKET_LEN,
+                )
+                buf.clear()
+                return
+            if len(buf) - 4 < length:
                 # The body has not all arrived yet.
                 return
 
-            packet.data = packet.buffer[4 : 4 + length]
+            packet.data = bytes(buf[4 : 4 + length])
             packet.packetSize = length
-            packet.buffer = packet.buffer[4 + length :]
+            del buf[: 4 + length]
             self.handle_packet(parent)
 
     def handle_packet(self, parent: str) -> None:
@@ -136,7 +161,8 @@ class SFTP(base_protocol.BaseProtocol):
 
             if pflags[6] == "1":
                 self.command = b"put " + self.path
-                self.theFile = b""
+                self.theFile = bytearray()
+                self._file_truncated = False
                 # self.out.download_started(self.uuid, self.path)
             elif pflags[7] == "1":
                 self.command = b"get " + self.path
@@ -162,7 +188,30 @@ class SFTP(base_protocol.BaseProtocol):
         elif sftp_num == filetransfer.FXP_WRITE:
             if self.handle == self.extract_string():
                 self.offset = self.extract_int(8)
-                self.theFile = self.theFile[: self.offset] + self.extract_data()
+                chunk = self.extract_data()
+                if self.offset >= self.max_file_size:
+                    if not self._file_truncated:
+                        self._log.warn(
+                            "{parent}[SFTP] Upload exceeded max file size ({limit} bytes); truncating",
+                            parent=parent,
+                            limit=self.max_file_size,
+                        )
+                        self._file_truncated = True
+                else:
+                    remaining = self.max_file_size - self.offset
+                    if len(chunk) > remaining:
+                        chunk = chunk[:remaining]
+                        if not self._file_truncated:
+                            self._log.warn(
+                                "{parent}[SFTP] Upload exceeded max file size ({limit} bytes); truncating",
+                                parent=parent,
+                                limit=self.max_file_size,
+                            )
+                            self._file_truncated = True
+                    if self.offset > len(self.theFile):
+                        self.theFile.extend(b"\x00" * (self.offset - len(self.theFile)))
+                    end = self.offset + len(chunk)
+                    self.theFile[self.offset : end] = chunk
 
         elif sftp_num == filetransfer.FXP_HANDLE:
             if self.packetID == self.prevID:
@@ -228,9 +277,10 @@ class SFTP(base_protocol.BaseProtocol):
                     duplicate = os.path.exists(outfile)
 
                     if not duplicate:
-                        f = open(outfile, "wb")
-                        f.write(self.theFile)
-                        f.close()
+                        with open(outfile, "wb") as f:
+                            f.write(self.theFile)
+                    self.theFile = bytearray()
+                    self._file_truncated = False
 
                     if self.events:
                         self.events.dispatch(

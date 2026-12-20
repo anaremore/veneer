@@ -60,6 +60,10 @@ from cowrie.shell.pipe import (
 MAX_WHILE_ITERATIONS = 1000
 MAX_FOR_ITEMS = 10000
 MAX_SOURCE_DEPTH = 100
+MAX_FUNC_DEPTH = 64
+MAX_CMDPENDING = 4096
+MAX_VAR_VALUE_LEN = 65536
+MAX_ENVIRON_BYTES = 1024 * 1024
 
 # A word is a variable assignment only when a valid shell identifier precedes
 # the =; bash treats words like "=", "=foo" or "1x=5" as command names.
@@ -269,6 +273,7 @@ class HoneyPotShell:
         self._loop_depth: int = 0
         self._loop_signal: LoopSignal | None = None
         self._func_return: bool = False
+        self._func_depth: int = 0
         self._source_depth: int = 0
         # Trampoline state for _advance (see its docstring).
         self._advancing: bool = False
@@ -594,6 +599,32 @@ class HoneyPotShell:
         self._report_syntax_error(SyntaxError_(token=""))
         return True
 
+    @staticmethod
+    def _assign_var(env: dict[str, str], key: str, value: str) -> bool:
+        """Store ``key=value`` in ``env``, enforcing per-variable and total
+        environment size limits. Returns False if the total budget is full."""
+        if len(value) > MAX_VAR_VALUE_LEN:
+            value = value[:MAX_VAR_VALUE_LEN]
+        old_len = len(env[key]) if key in env else 0
+        key_delta = 0 if key in env else len(key)
+        total = sum(len(k) + len(v) for k, v in env.items())
+        if total - old_len + key_delta + len(value) > MAX_ENVIRON_BYTES:
+            return False
+        env[key] = value
+        return True
+
+    def _prepend_pending(self, items: Sequence[Statement | _Continuation]) -> bool:
+        """Splice ``items`` onto the front of ``cmdpending`` if within the
+        queue cap; otherwise report an error and return False."""
+        if len(self.cmdpending) + len(items) > MAX_CMDPENDING:
+            self._write_shell_error(
+                f"{self.error_prefix()}command queue limit exceeded\n".encode()
+            )
+            self.last_exit_code = 1
+            return False
+        self.cmdpending[0:0] = list(items)
+        return True
+
     def _queue_statements(
         self,
         statements: Sequence[Statement | _Continuation],
@@ -614,6 +645,12 @@ class HoneyPotShell:
         ``first_line`` is the line number of the first line of ``source``.
         """
         for statement in statements:
+            if len(self.cmdpending) >= MAX_CMDPENDING:
+                self._write_shell_error(
+                    f"{self.error_prefix()}command queue limit exceeded\n".encode()
+                )
+                self.last_exit_code = 1
+                return False
             if isinstance(statement, _Continuation):
                 self.cmdpending.append(statement)
                 continue
@@ -816,6 +853,12 @@ class HoneyPotShell:
             with self.protocol.user.server.cpu.charged():
                 running = True
                 while running:
+                    if self.protocol.user.server.cpu.spent():
+                        self.cmdpending.clear()
+                        if not getattr(self.protocol, "_process_ended", False):
+                            self._log.info("Session CPU limit reached, closing session")
+                        self.protocol.end_process(137)
+                        return
                     self._advance_pending = False
                     if self.cmdpending:
                         self.runCommand()
@@ -892,9 +935,11 @@ class HoneyPotShell:
             if index >= len(values):
                 self._end_loop()
                 return
-            self.environ[node.var] = values[index]
+            self._assign_var(self.environ, node.var, values[index])
             index += 1
-            self.cmdpending[0:0] = [*node.body, self._loop_body_end(step)]
+            if not self._prepend_pending([*node.body, self._loop_body_end(step)]):
+                self._end_loop()
+                return
             self._advance()
 
         step()
@@ -917,7 +962,9 @@ class HoneyPotShell:
                 self._end_loop()
                 return
             iterations += 1
-            self.cmdpending[0:0] = [*node.condition, _Continuation(decide)]
+            if not self._prepend_pending([*node.condition, _Continuation(decide)]):
+                self._end_loop()
+                return
             self._advance()
 
         def decide() -> None:
@@ -927,7 +974,9 @@ class HoneyPotShell:
                 self.last_exit_code = body_status
                 self._end_loop()
                 return
-            self.cmdpending[0:0] = [*node.body, self._loop_body_end(test)]
+            if not self._prepend_pending([*node.body, self._loop_body_end(test)]):
+                self._end_loop()
+                return
             self._advance()
 
         test()
@@ -938,22 +987,24 @@ class HoneyPotShell:
         def try_branch(index: int) -> None:
             if index >= len(node.branches):
                 if node.else_body is not None:
-                    self.cmdpending[0:0] = list(node.else_body)
+                    self._prepend_pending(node.else_body)
                 else:
                     # No branch ran: an if with no matching arm succeeds.
                     self.last_exit_code = 0
                 self._advance()
                 return
             condition, body = node.branches[index]
-            self.cmdpending[0:0] = [
-                *condition,
-                _Continuation(lambda: decide(index, body)),
-            ]
+            self._prepend_pending(
+                [
+                    *condition,
+                    _Continuation(lambda: decide(index, body)),
+                ]
+            )
             self._advance()
 
         def decide(index: int, body: list[Statement]) -> None:
             if self.last_exit_code == 0:
-                self.cmdpending[0:0] = list(body)
+                self._prepend_pending(body)
                 self._advance()
             else:
                 try_branch(index + 1)
@@ -980,7 +1031,7 @@ class HoneyPotShell:
                     # body is empty; the prior command's status must not leak.
                     if not body:
                         self.last_exit_code = 0
-                    self.cmdpending[0:0] = list(body)
+                    self._prepend_pending(body)
                     self._advance()
                     return
         # No pattern matched: the case succeeds.
@@ -1028,10 +1079,11 @@ class HoneyPotShell:
     def set_positional_params(self, args: list[str]) -> None:
         """Bind $1.. , $#, $@ and $* to ``args``."""
         for i, value in enumerate(args, start=1):
-            self.environ[str(i)] = value
-        self.environ["#"] = str(len(args))
-        self.environ["@"] = " ".join(args)
-        self.environ["*"] = " ".join(args)
+            self._assign_var(self.environ, str(i), value)
+        self._assign_var(self.environ, "#", str(len(args)))
+        joined = " ".join(args)
+        self._assign_var(self.environ, "@", joined)
+        self._assign_var(self.environ, "*", joined)
 
     def _positional_params(self) -> dict[str, str]:
         """The current $1.. , $#, $@ and $* entries."""
@@ -1051,21 +1103,43 @@ class HoneyPotShell:
     def _call_function(self, name: str, args: list[str]) -> None:
         """Run a function body with $1.. , $#, $@ and $* bound to ``args``
         alone, as bash does, and give the caller its own back afterwards."""
+        if self._func_depth >= MAX_FUNC_DEPTH:
+            self._write_shell_error(
+                f"{self.error_prefix()}{name}: maximum function nesting level exceeded ({MAX_FUNC_DEPTH})\n".encode()
+            )
+            self.last_exit_code = 1
+            self._advance()
+            return
         body = self.functions[name]
+        if len(self.cmdpending) + len(body) + 1 > MAX_CMDPENDING:
+            self._write_shell_error(
+                f"{self.error_prefix()}{name}: command queue limit exceeded\n".encode()
+            )
+            self.last_exit_code = 1
+            self._advance()
+            return
+        self._func_depth += 1
         saved = self._positional_params()
         self.replace_positional_params(args)
         # The caller's loops are not the body's: break / continue in the
         # body only see loops the body itself runs.
         saved_loop_depth, self._loop_depth = self._loop_depth, 0
 
-        def restore() -> None:
+        def cleanup() -> None:
+            self._func_depth = max(0, self._func_depth - 1)
             for key in self._positional_params():
                 del self.environ[key]
             self.environ.update(saved)
             self._loop_depth = saved_loop_depth
+
+        def restore() -> None:
+            cleanup()
             self._advance()
 
-        self.cmdpending[0:0] = [*body, _Continuation(restore, is_func_cont=True)]
+        self.cmdpending[0:0] = [
+            *body,
+            _Continuation(restore, is_func_cont=True, on_discard=cleanup),
+        ]
         self._advance()
 
     def source_script(
@@ -1121,10 +1195,13 @@ class HoneyPotShell:
             cleanup()
             self._advance()
 
-        self.cmdpending[0:0] = [
-            *queued,
-            _Continuation(restore, is_func_cont=True, on_discard=cleanup),
-        ]
+        if not self._prepend_pending(
+            [
+                *queued,
+                _Continuation(restore, is_func_cont=True, on_discard=cleanup),
+            ]
+        ):
+            cleanup()
 
     def _strip_exec(self, tokens: list[str]) -> tuple[bool, bool]:
         """Consume a leading ``exec`` and its options from ``tokens`` in place.
@@ -1275,7 +1352,7 @@ class HoneyPotShell:
             self._run_pipeline(command)
         elif isinstance(command, BraceGroup):
             # A { ...; } group runs its statements in the current shell.
-            self.cmdpending[0:0] = command.statements
+            self._prepend_pending(command.statements)
             self._advance()
         elif isinstance(command, ForClause):
             self._run_for(command)
@@ -1466,8 +1543,10 @@ class HoneyPotShell:
             piece = cmdAndArgs.pop(0)
             if ASSIGNMENT_WORD.match(piece):
                 key, val = piece.split("=", 1)
-                environ[key] = val
-                assignments[key] = val
+                if len(val) > MAX_VAR_VALUE_LEN:
+                    val = val[:MAX_VAR_VALUE_LEN]
+                if self._assign_var(environ, key, val):
+                    assignments[key] = val
                 continue
             cmd_tokens = [piece, *cmdAndArgs]
             break
@@ -1737,7 +1816,7 @@ class HoneyPotShell:
         except Exception:
             return
 
-        if not self.protocol.fs.exists(r):
+        if not self.protocol.fs.isdir(r):
             return
 
         files = []

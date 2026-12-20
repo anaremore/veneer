@@ -48,10 +48,10 @@ NEW_ENVIRON_VALUE = 1  # Variable value follows
 NEW_ENVIRON_ESC = 2  # Escape byte for literal VAR/VALUE/USERVAR bytes in data
 NEW_ENVIRON_USERVAR = 3  # User-defined variable name follows
 
-# The subnegotiation payload is attacker-controlled and Twisted buffers it
-# between IAC SB and IAC SE without a length limit of its own, so bound how
-# much of it the per-byte environment parser will accept. Real clients send
-# at most a few hundred bytes of environment variables.
+# The subnegotiation payload is attacker-controlled. CowrieTelnetTransport
+# caps subnegotiation buffering in dataReceived() at 4096 bytes; enforce the
+# same bound here as defense-in-depth for the per-byte environment parser.
+# Real clients send at most a few hundred bytes of environment variables.
 MAX_NEW_ENVIRON_SIZE = 4096
 
 

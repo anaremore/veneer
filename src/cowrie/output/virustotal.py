@@ -12,6 +12,8 @@ import base64
 import datetime
 import json
 import os
+import re
+import secrets
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlparse
 
@@ -136,21 +138,35 @@ class Output(cowrie.core.output.Output):
             if self.scan_url and "url" in event:
                 self._log.info("Checking url scan report at VT")
                 self.scanurl(event)
-            if self._is_new_shasum(event["shasum"]) and self.scan_file:
+            if (
+                self._is_new_shasum(event["shasum"], event.get("outfile"))
+                and self.scan_file
+            ):
                 self._log.info("Checking file scan report at VT")
                 self.scanfile(event)
 
         elif event["eventid"] == "cowrie.session.file_upload":
-            if self._is_new_shasum(event["shasum"]) and self.scan_file:
+            if (
+                self._is_new_shasum(event["shasum"], event.get("outfile"))
+                and self.scan_file
+            ):
                 self._log.info("Checking file scan report at VT")
                 self.scanfile(event)
 
-    def _is_new_shasum(self, shasum):
+    def _is_new_shasum(self, shasum: str, outfile: str | None = None) -> bool:
         # Get the downloaded file's modification time
-        shasumfile = os.path.join(CowrieConfig.get("honeypot", "download_path"), shasum)
-        file_modification_time = datetime.datetime.fromtimestamp(
-            os.stat(shasumfile).st_mtime
+        shasumfile = outfile or os.path.join(
+            CowrieConfig.get(
+                "honeypot", "download_path", fallback="var/lib/cowrie/downloads"
+            ),
+            shasum,
         )
+        try:
+            file_modification_time = datetime.datetime.fromtimestamp(
+                os.stat(shasumfile).st_mtime
+            )
+        except OSError:
+            return False
 
         # Assumptions:
         # 1. A downloaded file that was already downloaded before is not written instead of the first downloaded file
@@ -282,11 +298,20 @@ class Output(cowrie.core.output.Output):
                         fileName = b if b else event["shasum"]
                     except KeyError:
                         fileName = event["shasum"]
+                    fileName = (
+                        re.sub(r"[^A-Za-z0-9._-]", "_", fileName) or event["shasum"]
+                    )
 
                     if self.upload:
-                        return self.postfile(
-                            event["outfile"], fileName, event["shasum"]
+                        outfile = event.get("outfile") or os.path.join(
+                            CowrieConfig.get(
+                                "honeypot",
+                                "download_path",
+                                fallback="var/lib/cowrie/downloads",
+                            ),
+                            event["shasum"],
                         )
+                        return self.postfile(outfile, fileName, event["shasum"])
                 else:
                     self._log.info(
                         "VT: Error - {code}: {msg}",
@@ -746,7 +771,7 @@ def encode_multipart_formdata(fields, files):
     files is a sequence of (name, filename, value) elements for data to be uploaded as files
     Return (content_type, body) ready for httplib.HTTPS instance
     """
-    BOUNDARY = b"----------ThIs_Is_tHe_bouNdaRY_$"
+    BOUNDARY = f"----------{secrets.token_hex(16)}".encode("ascii")
     L = []
     for key, value in fields:
         L.append(b"--" + BOUNDARY)
@@ -754,10 +779,11 @@ def encode_multipart_formdata(fields, files):
         L.append(b"")
         L.append(value.encode())
     for key, filename, value in files:
+        safe_filename = re.sub(r"[^A-Za-z0-9._-]", "_", str(filename)) or "file"
         L.append(b"--" + BOUNDARY)
         L.append(
             b'Content-Disposition: form-data; name="%s"; filename="%s"'
-            % (key.encode(), filename.encode())
+            % (key.encode(), safe_filename.encode("ascii"))
         )
         L.append(b"Content-Type: application/octet-stream")
         L.append(b"")

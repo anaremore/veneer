@@ -480,6 +480,8 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
         @param desc: a description of the reason for the disconnection.
         @type desc: C{str}
         """
+        if isinstance(desc, str):
+            desc = desc.encode("utf-8", errors="replace")
         if not any(silent in desc for silent in SILENT_DISCONNECTS):
             self.sendPacket(
                 transport.MSG_DISCONNECT,

@@ -8,9 +8,11 @@ from __future__ import annotations
 import datetime
 import json
 import secrets
+import socket
 import string
 
 import oci
+from twisted.internet import threads
 from twisted.logger import Logger
 
 import cowrie.core.output
@@ -33,14 +35,18 @@ class Output(cowrie.core.output.Output):
         log_id = self.generate_random_log_id()
         # Initialize service client with default config file
         current_time = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-        self.log_ocid = CowrieConfig.get("output_oraclecloud", "log_ocid")
-        self.hostname = CowrieConfig.get("honeypot", "hostname")
+        log_ocid = getattr(self, "log_ocid", None) or CowrieConfig.get(
+            "output_oraclecloud", "log_ocid"
+        )
+        hostname = getattr(self, "hostname", None) or CowrieConfig.get(
+            "honeypot", "hostname", fallback=socket.gethostname()
+        )
 
         try:
             # Send the request to service, some parameters are not required, see API
             # doc for more info
             self.loggingingestion_client.put_logs(
-                log_id=self.log_ocid,
+                log_id=log_ocid,
                 put_logs_details=oci.loggingingestion.models.PutLogsDetails(
                     specversion="1.0",
                     log_entry_batches=[
@@ -52,7 +58,7 @@ class Output(cowrie.core.output.Output):
                                     time=current_time.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                                 )
                             ],
-                            source=self.hostname,
+                            source=hostname,
                             type="cowrie",
                         )
                     ],
@@ -76,6 +82,10 @@ class Output(cowrie.core.output.Output):
         """
         Initialize Oracle Cloud LoggingClient with user or instance principal authentication
         """
+        self.log_ocid = CowrieConfig.get("output_oraclecloud", "log_ocid")
+        self.hostname = CowrieConfig.get(
+            "honeypot", "hostname", fallback=socket.gethostname()
+        )
         authtype = CowrieConfig.get("output_oraclecloud", "authtype")
 
         if authtype == "instance_principals":
@@ -118,4 +128,10 @@ class Output(cowrie.core.output.Output):
         """
         Push to Oracle Cloud put_logs
         """
-        self.sendLogs(json.dumps(event))
+        d = threads.deferToThread(self.sendLogs, json.dumps(event))
+        d.addErrback(
+            lambda f: self._log.warn(
+                "Oracle Cloud plugin Error: {error}",
+                error=f.getErrorMessage(),
+            )
+        )

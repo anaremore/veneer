@@ -46,6 +46,10 @@ TELNET_OPTIONS: dict[int, str] = {
 }
 
 
+# Maximum bytes buffered inside a Telnet IAC SB ... IAC SE subnegotiation.
+MAX_SUBNEGOTIATION_SIZE = 4096
+
+
 class CowrieTelnetTransport(TelnetTransport, TimeoutMixin):
     """
     CowrieTelnetTransport
@@ -53,6 +57,7 @@ class CowrieTelnetTransport(TelnetTransport, TimeoutMixin):
 
     _log = Logger()
     transport: Any
+    _MAX_SUBNEGOTIATION_LENGTH = MAX_SUBNEGOTIATION_SIZE
 
     # The session's event emitter, bound in connectionMade (or, under the
     # PROXY protocol, on the first dataReceived) when the running application
@@ -136,6 +141,23 @@ class CowrieTelnetTransport(TelnetTransport, TimeoutMixin):
             data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         TelnetTransport.applicationDataReceived(self, data)
 
+    def _drop_oversized_subnegotiation(self) -> None:
+        if self.events:
+            self.events.dispatch(
+                "cowrie.telnet.error",
+                "Telnet subnegotiation exceeded %(limit)d bytes; dropping connection",
+                limit=MAX_SUBNEGOTIATION_SIZE,
+            )
+        else:
+            self._log.info(
+                "Telnet subnegotiation exceeded {limit} bytes; dropping connection",
+                limit=MAX_SUBNEGOTIATION_SIZE,
+            )
+        if hasattr(self, "commands"):
+            self.commands = []
+        if self.transport:
+            self.transport.loseConnection()
+
     def dataReceived(self, data: bytes) -> None:
         """
         Twisted's Telnet.dataReceived() raises ValueError on an unrecognised
@@ -159,32 +181,51 @@ class CowrieTelnetTransport(TelnetTransport, TimeoutMixin):
             self._emit_connect_pending = False
             self._emit_connect()
 
-        try:
-            TelnetTransport.dataReceived(self, data)
-        except ValueError as e:
-            if self.events:
-                self.events.dispatch(
-                    "cowrie.telnet.error",
-                    "Telnet protocol error %(error)s; dropping connection",
-                    error=str(e),
-                )
-            # Twisted's parser raises ValueError("Stumped", byte) for a byte
-            # that is not a valid command after IAC: a non-telnet or malformed
-            # client (scanners, binary garbage) probing the port. That is
-            # expected honeypot traffic, already recorded by the event above,
-            # so drop it without a traceback. Any other ValueError comes from
-            # re-entrant honeypot code and is a real bug worth the traceback.
-            stumped = bool(e.args) and e.args[0] == "Stumped"
-            if not stumped:
-                self._log.failure("Telnet protocol error; dropping connection")
-            elif not self.events:
-                self._log.info(
-                    "Telnet protocol error {error}; dropping connection",
-                    error=str(e),
-                )
-            if self.transport:
-                self.transport.loseConnection()
-            return
+        for offset in range(0, len(data), MAX_SUBNEGOTIATION_SIZE):
+            chunk = data[offset : offset + MAX_SUBNEGOTIATION_SIZE]
+            if (
+                self.state in ("subnegotiation", "subnegotiation-escaped")
+                and len(getattr(self, "commands", ())) > MAX_SUBNEGOTIATION_SIZE
+            ):
+                self._drop_oversized_subnegotiation()
+                return
+
+            try:
+                TelnetTransport.dataReceived(self, chunk)
+            except ValueError as e:
+                if self.events:
+                    self.events.dispatch(
+                        "cowrie.telnet.error",
+                        "Telnet protocol error %(error)s; dropping connection",
+                        error=str(e),
+                    )
+                # Twisted's parser raises ValueError("Stumped", byte) for a byte
+                # that is not a valid command after IAC: a non-telnet or malformed
+                # client (scanners, binary garbage) probing the port. That is
+                # expected honeypot traffic, already recorded by the event above,
+                # so drop it without a traceback. Any other ValueError comes from
+                # re-entrant honeypot code and is a real bug worth the traceback.
+                stumped = bool(e.args) and e.args[0] == "Stumped"
+                if not stumped:
+                    self._log.failure("Telnet protocol error; dropping connection")
+                elif not self.events:
+                    self._log.info(
+                        "Telnet protocol error {error}; dropping connection",
+                        error=str(e),
+                    )
+                if self.transport:
+                    self.transport.loseConnection()
+                return
+
+            if (
+                self.state in ("subnegotiation", "subnegotiation-escaped")
+                and len(getattr(self, "commands", ())) > MAX_SUBNEGOTIATION_SIZE
+            ):
+                self._drop_oversized_subnegotiation()
+                return
+
+            if self.transport is None or getattr(self.transport, "disconnecting", False):
+                return
 
         # A line ending in a bare CR leaves Twisted parked in the "newline"
         # state with the CR pending, so no terminator reaches the login reader

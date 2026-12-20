@@ -24,6 +24,28 @@ if TYPE_CHECKING:
 
 commands: dict[str, Callable[..., Any]] = {}
 
+# The same cap fs.mkfile() and fs.mkdir() apply to nodes a session creates.
+MAX_NEW_NODES = 10000
+
+
+def _count_nodes(node: Any, limit: int) -> int:
+    """Number of nodes in the tree under ``node``, counting it; stops early
+    once the count passes ``limit``. Symlinks are not followed."""
+    count = 0
+    seen: set[int] = set()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        count += 1
+        if count > limit:
+            break
+        if current[fs.A_TYPE] == fs.T_DIR and isinstance(current[fs.A_CONTENTS], list):
+            stack.extend(current[fs.A_CONTENTS])
+    return count
+
 
 class Command_cd(HoneyPotCommand):
     """
@@ -172,7 +194,34 @@ class Command_cp(HoneyPotCommand):
                 self.errorWrite(f"cp: -r not specified; omitting directory '{src}'\n")
                 self.exit_code = 1
                 continue
-            s = copy.deepcopy(self.fs.getfile(resolv(src)))
+            src_node = self.fs.getfile(resolv(src))
+            if src_node is None:
+                self.errorWrite(f"cp: cannot stat '{src}': No such file or directory\n")
+                self.exit_code = 1
+                continue
+            if isdir:
+                target = posixpath.join(resolv(dest), posixpath.basename(src))
+            else:
+                target = resolv(dest)
+            src_path = resolv(src)
+            if self.fs.isdir(src_path) and (
+                target == src_path
+                or target.startswith(src_path.rstrip("/") + "/")
+                or (isdir and resolv(dest).startswith(src_path.rstrip("/") + "/"))
+            ):
+                self.errorWrite(
+                    f"cp: cannot copy a directory, '{src}', into itself, "
+                    f"'{target}'\n"
+                )
+                self.exit_code = 1
+                continue
+            budget = MAX_NEW_NODES - self.fs.newcount
+            copied = _count_nodes(src_node, max(budget, 0))
+            if copied > budget:
+                self.errorWrite(f"cp: cannot create '{dest}': No space left on device\n")
+                self.exit_code = 1
+                continue
+            s = copy.deepcopy(src_node)
             if isdir:
                 destdir = resolv(dest)
                 outfile = posixpath.basename(src)
@@ -192,6 +241,7 @@ class Command_cp(HoneyPotCommand):
                 continue
             s[fs.A_NAME] = outfile
             self.fs.link_entry(s, destdir)
+            self.fs.newcount += copied
 
 
 commands["/bin/cp"] = Command_cp

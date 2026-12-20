@@ -131,7 +131,7 @@ $ veneer presets
 
 ### `veneer init`
 
-Creates a `persona.yaml` from a preset with a freshly generated 128-bit random seed (or an explicit `--seed` for reproducible builds).
+Creates a `persona.yaml` from a preset with a freshly generated 128-bit random seed (or an explicit `--seed` for reproducible builds). Pass `--canary-domain <domain>` to wire optional, passive per-sensor callback URLs (for `.env`, `.aws/config`, `.kube/config`, `.docker/config.json`, and ops notes) under an operator-controlled DNS zone.
 
 ```console
 $ veneer init --preset dgx-h100-8x -o persona.yaml

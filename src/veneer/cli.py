@@ -55,6 +55,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     spec = load_persona(preset_file)
     seed = normalize_seed(args.seed)
     spec.seed = generate_seed() if seed == "auto" else seed
+    if args.canary_domain:
+        spec.canary_domain = args.canary_domain.strip().lower().rstrip(".")
+        spec.validate()
     save_persona(spec, out)
     print(f"Initialized {out} from preset '{args.preset}' with unique seed {spec.seed}.")
     print(f"Next: edit {out} if desired, then run `veneer build -c {out}`.")
@@ -94,6 +97,11 @@ def cmd_build(args: argparse.Namespace) -> int:
     print(f"  Beacons:   {profile['services']['beacon_ports'] or 'none (SSH only)'}")
     if profile["services"]["vllm"]["enabled"]:
         print(f"  Model:     {profile['services']['vllm']['primary_model']}")
+    if profile["canaries"].get("canary_domain"):
+        print(
+            f"  Canary:    *.{profile['canaries']['canary_domain']} "
+            f"(tag={profile['canaries']['sensor_tag']})"
+        )
     if decoys is not None:
         print(f"  Decoys:    overlay from {decoys.resolve()}")
     return 0
@@ -145,6 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--preset", default="dgx-h100-8x", help="Preset name (see `veneer presets`).")
     p_init.add_argument("-o", "--output", default="persona.yaml", help="Output YAML path.")
     p_init.add_argument("--seed", default="", help="Optional deterministic seed (default: random).")
+    p_init.add_argument(
+        "--canary-domain",
+        default="",
+        help="Optional operator-controlled DNS domain for passive per-sensor canary callbacks.",
+    )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing output file.")
     p_init.set_defaults(func=cmd_init)
 

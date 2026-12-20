@@ -69,6 +69,8 @@ You can generate `persona.yaml` locally or directly on the VPS:
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 veneer init --preset dgx-h100-8x -o persona.yaml
+# Optional: enable passive per-sensor canary callback URLs under a domain you control:
+# veneer init --preset dgx-h100-8x --canary-domain canary.example.net -o persona.yaml
 ```
 
 ### 3. Run the Installer

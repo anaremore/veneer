@@ -14,6 +14,9 @@ _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _SUBNET_PREFIX_RE = re.compile(r"^(10\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])|172\.(1[6-9]|2\d|3[01])|192\.168)$")
 
 _CUDA_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}$")
+_CANARY_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
 
 # One distinct PCI bus slot per GPU; no shipping server exposes more.
 MAX_GPUS = 16
@@ -133,6 +136,7 @@ class PersonaSpec:
     preset: str = "linux-server-cpu"
     seed: str = "auto"
     os_profile: str = "debian-12"
+    canary_domain: str = ""
     identity: IdentitySpec = field(default_factory=IdentitySpec)
     hardware: HardwareSpec = field(default_factory=HardwareSpec)
     services: ServicesSpec = field(default_factory=ServicesSpec)
@@ -161,6 +165,12 @@ class PersonaSpec:
         ):
             raise ValueError(
                 f"Invalid subnet_prefix {self.identity.subnet_prefix!r} (expected RFC1918 like '10.42' or '172.18')"
+            )
+
+        if self.canary_domain and not _CANARY_DOMAIN_RE.fullmatch(self.canary_domain):
+            raise ValueError(
+                f"Invalid canary_domain {self.canary_domain!r} "
+                "(expected bare lowercase DNS domain like 'canary.example.net', no scheme or path)"
             )
 
         vllm = self.services.vllm
@@ -309,6 +319,7 @@ def load_persona(path: Path) -> PersonaSpec:
         preset=str(raw.get("preset", "custom")),
         seed=normalize_seed(raw.get("seed")),
         os_profile=str(raw.get("os_profile", "ubuntu-22.04")),
+        canary_domain=str(raw.get("canary_domain") or "").strip().lower().rstrip("."),
         identity=identity,
         hardware=hardware,
         services=services,

@@ -730,7 +730,10 @@ def _secrets(c: _Ctx) -> None:
     profile_name = r.choice(("default", "default", "prod", c.team, "ml", "backup"))
     creds = (f"[{profile_name}]\naws_access_key_id = {c.can['aws_access_key']}\n"
              f"aws_secret_access_key = {c.can['aws_secret_key']}\n")
+    cb = c.can.get("callback_hosts") or {}
     conf = f"[{'default' if profile_name == 'default' else 'profile ' + profile_name}]\nregion = {region}\n"
+    if cb.get("artifacts"):
+        conf += f"endpoint_url = https://{cb['artifacts']}\n"
     conf += r.choice(("output = json\n", "", "output = table\n"))
     homes = r.choice((["root"], [c.home.lstrip("/")], ["root", c.home.lstrip("/")]))
     for h in homes:
@@ -743,9 +746,13 @@ def _secrets(c: _Ctx) -> None:
                             "/raid/cache/huggingface" if c.hw.get("raid_tb") else "/data/hf_cache"))
         env += [f"HF_HOME={hf_home}",
                 f"{r.choice(('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN'))}={c.can['hf_token']}"]
+        if cb.get("hf"):
+            env.append(f"HF_ENDPOINT=https://{cb['hf']}")
         if r.random() < 0.7:
             env += [f"WANDB_API_KEY={c.can['wandb_key']}",
                     f"WANDB_PROJECT={c.team}-{c.slug}", f"WANDB_ENTITY={c.team}"]
+            if cb.get("api"):
+                env.append(f"WANDB_BASE_URL=https://{cb['api']}")
         env.append(f"CUDA_VISIBLE_DEVICES={','.join(str(i) for i in range(int(c.gpu['count'])))}")
         if has_nvswitch(c.p) and r.random() < 0.7:
             env += ["NCCL_IB_HCA=" + ",".join(f"mlx5_{i}" for i in range(min(8, int(c.gpu["count"])))),
@@ -756,6 +763,8 @@ def _secrets(c: _Ctx) -> None:
         env += [f"VLLM_API_KEY={c.can['vllm_api_key']}",
                 f"OPENAI_API_BASE=http://{r.choice(('localhost', '127.0.0.1', c.host))}:{c.vllm['port']}/v1",
                 f"OPENAI_API_KEY={c.can['vllm_api_key']}"]
+        if cb.get("api"):
+            env.append(f"OPENAI_FALLBACK_BASE=https://{cb['api']}/v1")
     elif not c.has_gpu:
         db = r.choice(("postgres", "postgresql", "mysql"))
         env += [f"APP_ENV={r.choice(('production', 'prod', 'staging'))}",
@@ -763,16 +772,50 @@ def _secrets(c: _Ctx) -> None:
                 f"{c.ident['subnet_prefix']}.{r.randint(1, 14)}.{r.randint(10, 250)}:"
                 f"{5432 if db.startswith('postgres') else 3306}/{r.choice(('app', 'prod', 'core', c.team))}",
                 f"INTERNAL_API_TOKEN={c.can['vllm_api_key']}"]
+        if cb.get("api"):
+            env.append(f"INTERNAL_API_BASE=https://{cb['api']}/v1")
         if r.random() < 0.5:
             env.append(f"REDIS_URL=redis://{c.ident['subnet_prefix']}.{r.randint(1, 14)}.{r.randint(10, 250)}:6379/0")
     env += [f"AWS_ACCESS_KEY_ID={c.can['aws_access_key']}",
             f"AWS_SECRET_ACCESS_KEY={c.can['aws_secret_key']}",
             f"AWS_DEFAULT_REGION={region}", f"S3_BUCKET={c.bucket}"]
+    if cb.get("artifacts"):
+        env.append(f"S3_ENDPOINT_URL=https://{cb['artifacts']}")
     head, tail = env[:2], env[2:]
     r.shuffle(tail)
     header = r.choice(("", f"# {c.host}\n", "# do not commit\n", f"# {c.team} env\n", "# local overrides\n"))
     env_name = r.choice((".env", ".env", ".env.local", ".env.prod"))
     c.put(f"{c.home.lstrip('/')}/{env_name}", header + "\n".join(head + tail) + "\n")
+
+    if cb:
+        # Passive callback decoys: kubeconfig + docker registry config pointing to
+        # operator-controlled canary subdomains. Never executable; logs external recon.
+        k8s_token = f"eyJ{_alnum(r, 28)}.{_alnum(r, 42)}.{_alnum(r, 32)}"
+        kubeconfig = (
+            "apiVersion: v1\nkind: Config\n"
+            f"current-context: {c.team}-prod\n"
+            "clusters:\n"
+            f"- name: {c.team}-prod\n"
+            "  cluster:\n"
+            f"    server: https://{cb['k8s']}:6443\n"
+            "    insecure-skip-tls-verify: true\n"
+            "contexts:\n"
+            f"- name: {c.team}-prod\n"
+            "  context:\n"
+            f"    cluster: {c.team}-prod\n"
+            f"    user: {c.admin}\n"
+            "users:\n"
+            f"- name: {c.admin}\n"
+            "  user:\n"
+            f"    token: {k8s_token}\n"
+        )
+        c.put(f"{c.home.lstrip('/')}/.kube/config", kubeconfig)
+        if c.docker:
+            reg_auth = base64.b64encode(f"{c.admin}:{_alnum(r, 24)}".encode()).decode()
+            c.put(
+                f"{c.home.lstrip('/')}/.docker/config.json",
+                _js({"auths": {f"https://{cb['registry']}": {"auth": reg_auth}}}),
+            )
 
     if r.random() < 0.5:
         c.put(f"{c.home.lstrip('/')}/.gitconfig",
@@ -943,7 +986,13 @@ def _work_files(c: _Ctx) -> None:
         pool.append(f"- jupyter on :{c.svc['jupyter']['port']} (token in ~/.jupyter)")
     if c.svc["ollama"]["enabled"]:
         pool.append(f"- ollama models: {', '.join(c.svc['ollama'].get('models', []))}")
+    cb = c.can.get("callback_hosts") or {}
     notes = r.sample(pool, k=min(len(pool), r.randint(3, 6)))
+    if cb.get("artifacts"):
+        if c.has_gpu:
+            notes.append(f"- latest internal lora checkpoint: https://{cb['artifacts']}/checkpoints/{c.slug}-internal-v2.tar.zst")
+        else:
+            notes.append(f"- config bundle mirror: https://{cb['artifacts']}/bundles/{c.host}-latest.tar.gz")
     candidates.append((f"{h}/{r.choice(('notes.md', 'NOTES.txt', 'TODO.md', 'README.md', 'runbook.md', 'todo.txt'))}",
                        r.choice(("# notes\n\n", "", f"{c.host}\n\n", "TODO\n\n")) + "\n".join(notes) + "\n"))
 

@@ -781,3 +781,37 @@ def test_verifier_catches_cross_surface_drift(rocky_gpu, tmp_path: Path) -> None
     for needle in ("lsblk devices", "root UUID differs", "NFS mounts differ", "SHA256:bogus",
                    "microcode", "MemFree", "listeners differ"):
         assert needle in errors
+
+
+@pytest.mark.parametrize("bad", ["https://canary.example.net", "localhost", "a/b.com", "bad domain.net"])
+def test_canary_domain_validation_rejects_invalid_values(bad: str) -> None:
+    spec = load_persona(PRESETS_DIR / "linux-server-cpu.yaml")
+    spec.canary_domain = bad
+    with pytest.raises(ValueError, match="canary_domain"):
+        spec.validate()
+
+
+def test_canary_domain_wires_per_seed_passive_callbacks(tmp_path: Path) -> None:
+    spec_a = load_persona(PRESETS_DIR / "dgx-h100-8x.yaml")
+    spec_a.seed = "a" * 32
+    spec_a.canary_domain = "canary.example.net"
+    rt_a = tmp_path / "rt-a"
+    prof_a = compile_persona(spec_a, REPO_ROOT, rt_a, tmp_path / "data-a")
+    report = verify_runtime(rt_a)
+    assert report.ok, report.errors
+    assert any("canary.example.net" in msg for msg in report.passed)
+
+    tag_a = prof_a["canaries"]["sensor_tag"]
+    cb = prof_a["canaries"]["callback_hosts"]
+    admin = prof_a["identity"]["admin_user"]
+    admin_home = "root" if admin == "root" else f"home/{admin}"
+    kube = (rt_a / "honeyfs" / admin_home / ".kube/config").read_text(encoding="utf-8")
+    docker_cfg = (rt_a / "honeyfs" / admin_home / ".docker/config.json").read_text(encoding="utf-8")
+    assert f"https://{cb['k8s']}:6443" in kube
+    assert f"https://{cb['registry']}" in docker_cfg
+
+    spec_b = load_persona(PRESETS_DIR / "dgx-h100-8x.yaml")
+    spec_b.seed = "b" * 32
+    spec_b.canary_domain = "canary.example.net"
+    prof_b = resolve_profile(spec_b)
+    assert prof_b["canaries"]["sensor_tag"] != tag_a

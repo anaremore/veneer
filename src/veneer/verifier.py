@@ -146,6 +146,21 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
     else:
         report.passed.append("Zero static/public canary tokens leaked")
 
+    # 5b. Passive canary callback check (when canary_domain is configured)
+    canary_domain = profile.get("canaries", {}).get("canary_domain", "")
+    if canary_domain:
+        sensor_tag = profile["canaries"].get("sensor_tag", "")
+        needle = f"-{sensor_tag}.{canary_domain}"
+        found = any(
+            p.is_file() and needle in _read(p)
+            for p in honeyfs_dir.rglob("*")
+            if p.suffix not in (".png", ".jpg", ".gz", ".bin", ".pickle")
+        )
+        if found:
+            report.passed.append(f"Canary callback endpoints wired (*.{canary_domain}, tag={sensor_tag})")
+        else:
+            report.errors.append(f"canary_domain={canary_domain!r} configured but no decoy references {needle}")
+
     # 6. Stealth check on exposed port count
     beacon_ports = services["beacon_ports"]
     if len(beacon_ports) >= 5:

@@ -580,13 +580,25 @@ def resolve_profile(spec: PersonaSpec) -> dict[str, Any]:
     models["model_created"] = fs_ctime + _rng_for(seed, "model-created").randint(20, 70) * 86400
 
     # Unique per-deployment canaries (NEVER shared across public deployments)
-    canaries = {
+    canaries: dict[str, Any] = {
         "aws_access_key": "AKIA" + _rand_alnum(rng_can, 16, upper_only=True),
         "aws_secret_key": _rand_alnum(rng_can, 40),
         "hf_token": "hf_" + _rand_alnum(rng_can, 34),
         "wandb_key": _rand_hex(rng_can, 40),
         "vllm_api_key": f"sk-{hostname[:8]}-{_rand_hex(rng_can, 32)}",
     }
+    if spec.canary_domain:
+        sensor_tag = _rand_hex(rng_can, 8)
+        cdom = spec.canary_domain
+        canaries["canary_domain"] = cdom
+        canaries["sensor_tag"] = sensor_tag
+        canaries["callback_hosts"] = {
+            "api": f"gw-{sensor_tag}.{cdom}",
+            "hf": f"hf-{sensor_tag}.{cdom}",
+            "artifacts": f"artifacts-{sensor_tag}.{cdom}",
+            "registry": f"registry-{sensor_tag}.{cdom}",
+            "k8s": f"k8s-{sensor_tag}.{cdom}",
+        }
 
     return {
         "schema_version": 1,

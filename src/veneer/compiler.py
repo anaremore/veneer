@@ -419,7 +419,7 @@ def compile_persona(
     data_dir: Path | None = None,
     decoys_dir: Path | None = None,
     now: float | None = None,
-    base_pickle: Path | None | object = _DEFAULT_BASE_PICKLE,
+    base_pickle: Path | object | None = _DEFAULT_BASE_PICKLE,
 ) -> dict[str, Any]:
     """Compile PersonaSpec into runtime_dir and return the resolved profile.
 

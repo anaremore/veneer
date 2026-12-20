@@ -130,9 +130,12 @@ def _bounded_binop(op: ast.operator, a: Any, b: Any) -> Any:
         fmt = a if isinstance(a, str) else a.decode("latin-1")
         if _format_size(fmt, b) > state._MAX_SYNTH_BYTES:
             raise MemoryError
-    elif isinstance(op, ast.Add) and isinstance(a, (*_BYTES_LIKE, list, tuple)):
-        if _value_size(a) + _value_size(b) > state._MAX_SYNTH_BYTES:
-            raise MemoryError
+    elif (
+        isinstance(op, ast.Add)
+        and isinstance(a, (*_BYTES_LIKE, list, tuple))
+        and _value_size(a) + _value_size(b) > state._MAX_SYNTH_BYTES
+    ):
+        raise MemoryError
     return _SAFE_BINOPS[type(op)](a, b)
 
 

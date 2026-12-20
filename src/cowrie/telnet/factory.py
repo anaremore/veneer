@@ -20,7 +20,6 @@ from twisted.logger import Logger
 from cowrie.core.honeyfs import read_honeyfs_bytes
 from cowrie.telnet.transport import CowrieTelnetTransport
 from cowrie.telnet.userauth import HoneyPotTelnetAuthProtocol
-from cowrie.telnet_proxy.server_transport import FrontendTelnetTransport
 
 if TYPE_CHECKING:
     from twisted.cred import portal as tp
@@ -61,12 +60,9 @@ class HoneyPotTelnetFactory(protocol.ServerFactory):
         self.starttime = time.time()
 
         # hook protocol
-        if self.backend == "proxy":
-            self.protocol = lambda: FrontendTelnetTransport()
-        else:
-            self.protocol = lambda: CowrieTelnetTransport(
-                HoneyPotTelnetAuthProtocol, self.portal
-            )
+        self.protocol = lambda: CowrieTelnetTransport(
+            HoneyPotTelnetAuthProtocol, self.portal
+        )
 
         super().startFactory()
         self._log.info("Ready to accept Telnet connections")

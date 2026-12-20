@@ -2,9 +2,15 @@ Veneer
 Copyright (c) 2026 Veneer Contributors
 
 This project includes a heavily customized SSH/SFTP shell emulation engine
-derived from Cowrie (https://github.com/cowrie/cowrie), licensed under the
+forked from Cowrie (https://github.com/cowrie/cowrie), licensed under the
 BSD 3-Clause License:
   Copyright (c) 2009-2024 Upi Tamminen <desaster@gmail.com>
   Copyright (c) 2017-2026 Michel Oosterhof <michel@oosterhof.net>
+
+Fork modifications include pruning unused upstream subsystems (ssh_proxy,
+telnet_proxy, llm, pool_interface, and third-party output plugins outside
+jsonlog/textlog), ancestor-spine copy-on-write VFS, bounded session/auth
+caches, OpenSSH MaxStartups pre-auth admission control, and Veneer persona
+integration.
 
 See LICENSE for the full BSD 3-Clause license text.

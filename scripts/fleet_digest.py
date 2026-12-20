@@ -3,7 +3,9 @@
 """Parallel, stateful fleet health & threat-intel digest for Veneer honeypot nodes.
 
 Queries all configured sensors in parallel over SSH, tracks a per-sensor
-timestamp watermark and seen-SHA256 set in ``var/fleet_digest_state.json``
+timestamp watermark, per-log ``(inode, byte offset)`` watermarks (so a run never re-parses a
+log from byte 0; a rotated or truncated log restarts cleanly) and seen-SHA256 set in
+``var/fleet_digest_state.json``
 (gitignored), separates Tier-1 high-signal findings from background bot noise,
 accumulates sanitized 14-day stats, and optionally posts formatted embeds to a
 Discord webhook.
@@ -101,6 +103,55 @@ NOISE_IPS = set(cfg.get("noise_ips") or [])
 NOISE_CREDS = set(cfg.get("noise_creds") or [])
 # Only the newest BEACON_MAX_BYTES of a (huge) beacon log are parsed per file.
 BEACON_MAX_BYTES = max(int(cfg.get("beacon_max_bytes") or 64 * 1024 * 1024), 1024 * 1024)
+# Per-file (inode, byte offset) watermarks from the last run: resume there instead of
+# re-parsing whole logs. A changed inode (rotation) or a shrunk file restarts at byte 0.
+USE_OFFSETS = bool(cfg.get("use_offsets"))
+OFFSETS_IN = {str(k): v for k, v in (cfg.get("offsets") or {}).items()
+              if isinstance(v, list) and len(v) == 2 and all(isinstance(x, int) for x in v)}
+_BY_INODE = {v[0]: v[1] for v in OFFSETS_IN.values() if v[0]}
+OFFSETS_OUT = {fp: v for fp, v in OFFSETS_IN.items() if os.path.isfile(fp)}
+_DEFERRED = {}
+
+def _resume_offset(fp, st):
+    prev = OFFSETS_IN.get(fp)
+    if prev and prev[0] == st.st_ino:
+        off = prev[1]
+    elif st.st_ino and st.st_ino in _BY_INODE:  # same file, renamed by log rotation
+        off = _BY_INODE[st.st_ino]
+    else:
+        return 0
+    return off if 0 <= off <= st.st_size else 0
+
+def tracked_lines(fp, max_bytes=0):
+    """``(line_start, text)`` for each complete line of ``fp`` past its watermark.
+
+    The new watermark is the end of the last complete line, or the start of the first line
+    passed to ``defer()`` (an event past CUTOFF, left for the next run).
+    """
+    try:
+        fb = open(fp, "rb")
+    except OSError:
+        return
+    with fb:
+        st = os.fstat(fb.fileno())
+        start = _resume_offset(fp, st) if USE_OFFSETS else 0
+        if max_bytes and st.st_size - start > max_bytes:
+            fb.seek(st.st_size - max_bytes)
+            fb.readline()
+            start = fb.tell()
+        fb.seek(start)
+        pos = start
+        for raw in fb:
+            if not raw.endswith(b"\n"):
+                break  # a line still being written: picked up next run
+            yield pos, raw.decode("utf-8", "replace")
+            pos += len(raw)
+        held = _DEFERRED.pop(fp, None)
+        OFFSETS_OUT[fp] = [st.st_ino, pos if held is None else min(held, pos)]
+
+def defer(fp, line_start):
+    if fp not in _DEFERRED or line_start < _DEFERRED[fp]:
+        _DEFERRED[fp] = line_start
 
 # Fixed before any log is read and used as the next watermark for both logs. Events past
 # it are left for the next run, so one log can never advance the watermark past events
@@ -161,49 +212,51 @@ BOT_SESSION_RE = re.compile(
 )
 
 for cf in cfiles:
-    with open(cf, "r", errors="replace") as f:
-        for line in f:
-            if not line.strip():
+    for line_start, line in tracked_lines(cf):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        ts = utc_ts(e.get("timestamp", ""))
+        if ts > CUTOFF:
+            defer(cf, line_start)
+            continue
+        if ts <= SINCE:
+            continue
+        ip = e.get("src_ip", "")
+        if ip in SKIP_IPS:
+            continue
+        eid = e.get("eventid", "")
+        if eid == "cowrie.login.failed":
+            failed_total += 1
+        elif eid == "cowrie.login.success":
+            logins_total += 1
+            unique_ssh_ips.add(ip)
+            cred = f"{e.get('username', '')}/{e.get('password', '')}"
+            if ip in NOISE_IPS:
+                noise[ip] += 1
+            elif cred in NOISE_CREDS:
+                noise[cred] += 1
+        elif eid == "cowrie.command.input":
+            unique_ssh_ips.add(ip)
+            cmd = e.get("input", "")
+            if ip in NOISE_IPS:
                 continue
-            try:
-                e = json.loads(line)
-            except Exception:
-                continue
-            ts = utc_ts(e.get("timestamp", ""))
-            if ts <= SINCE or ts > CUTOFF:
-                continue
-            ip = e.get("src_ip", "")
-            if ip in SKIP_IPS:
-                continue
-            eid = e.get("eventid", "")
-            if eid == "cowrie.login.failed":
-                failed_total += 1
-            elif eid == "cowrie.login.success":
-                logins_total += 1
-                unique_ssh_ips.add(ip)
-                cred = f"{e.get('username', '')}/{e.get('password', '')}"
-                if ip in NOISE_IPS:
-                    noise[ip] += 1
-                elif cred in NOISE_CREDS:
-                    noise[cred] += 1
-            elif eid == "cowrie.command.input":
-                unique_ssh_ips.add(ip)
-                cmd = e.get("input", "")
-                if ip in NOISE_IPS:
-                    continue
-                cmds_by_ip[ip].append((ts[:19], cmd[:200]))
-            elif eid in ("cowrie.session.file_download", "cowrie.session.file_upload"):
-                sha = e.get("shasum", "")
-                rec = {"ts": ts[:19], "ip": ip, "event": eid.rsplit(".", 1)[-1], "name": e.get("filename") or e.get("url") or "", "sha": sha[:16]}
-                all_files.append(rec)
-                if sha and sha[:16] not in KNOWN_SHAS:
-                    new_files.append(rec)
-            elif eid == "cowrie.elf.emulated":
-                elf_emus.append({
-                    "ts": ts[:19], "ip": ip, "arch": e.get("arch"), "status": e.get("status"),
-                    "rc": e.get("exit_code"), "stdout_len": e.get("stdout_len"),
-                    "connects": e.get("connects") or [],
-                })
+            cmds_by_ip[ip].append((ts[:19], cmd[:200]))
+        elif eid in ("cowrie.session.file_download", "cowrie.session.file_upload"):
+            sha = e.get("shasum", "")
+            rec = {"ts": ts[:19], "ip": ip, "event": eid.rsplit(".", 1)[-1], "name": e.get("filename") or e.get("url") or "", "sha": sha[:16]}
+            all_files.append(rec)
+            if sha and sha[:16] not in KNOWN_SHAS:
+                new_files.append(rec)
+        elif eid == "cowrie.elf.emulated":
+            elf_emus.append({
+                "ts": ts[:19], "ip": ip, "arch": e.get("arch"), "status": e.get("status"),
+                "rc": e.get("exit_code"), "stdout_len": e.get("stdout_len"),
+                "connects": e.get("connects") or [],
+            })
 
 # Classify SSH command IPs: whole-session bot template vs potential interactive human
 ssh_humans = []
@@ -253,19 +306,15 @@ def beacon_lines(base):
         try:
             if fp.endswith(".gz"):
                 with gzip.open(fp, "rt", errors="replace") as gz:
-                    yield from gz
+                    for line in gz:
+                        yield fp, None, line
                 continue
-            with open(fp, "rb") as fb:
-                size = os.fstat(fb.fileno()).st_size
-                if size > BEACON_MAX_BYTES:
-                    fb.seek(size - BEACON_MAX_BYTES)
-                    fb.readline()
-                for raw in fb:
-                    yield raw.decode("utf-8", "replace")
+            for line_start, line in tracked_lines(fp, BEACON_MAX_BYTES):
+                yield fp, line_start, line
         except (OSError, EOFError):
             continue
 
-for line in beacon_lines(blog):
+for bfp, line_start, line in beacon_lines(blog):
     if not line.strip():
         continue
     try:
@@ -273,7 +322,11 @@ for line in beacon_lines(blog):
     except Exception:
         continue
     ts = e.get("timestamp", "") or e.get("ts", "")
-    if ts <= SINCE or ts > CUTOFF:
+    if ts > CUTOFF:
+        if line_start is not None:
+            defer(bfp, line_start)
+        continue
+    if ts <= SINCE:
         continue
     ip = e.get("src_ip", "") or e.get("ip", "")
     if ip in SKIP_IPS:
@@ -302,6 +355,7 @@ for line in beacon_lines(blog):
 
 print(json.dumps({
     "latest_ts": max(SINCE, CUTOFF),
+    "offsets": OFFSETS_OUT,
     "health": {
         "services": svcs,
         "mem_total_mb": int(mem_line[0]) if len(mem_line) >= 3 else 0,
@@ -366,9 +420,18 @@ def _redact(text: str, redact_ips: set[str]) -> str:
     return text
 
 
-def _remote_payload(since: str, skip_ips: list[str], known_shas: list[str], opts: dict[str, Any]) -> str:
+def _remote_payload(
+    since: str,
+    skip_ips: list[str],
+    known_shas: list[str],
+    opts: dict[str, Any],
+    offsets: dict[str, list[int]] | None = None,
+) -> str:
+    """JSON handed to the sensor script; ``offsets`` (path -> [inode, byte offset]) resumes logs."""
     return json.dumps(
         {
+            "offsets": dict(offsets or {}),
+            "use_offsets": offsets is not None,
             "since": since,
             "skip_ips": skip_ips,
             "known_shas": known_shas,
@@ -395,10 +458,11 @@ def _query_node(
     skip_ips: list[str],
     known_shas: list[str],
     opts: dict[str, Any],
+    offsets: dict[str, list[int]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     name = node["name"]
     host = node["ssh_host"]
-    payload = _remote_payload(since, skip_ips, known_shas, opts)
+    payload = _remote_payload(since, skip_ips, known_shas, opts, offsets)
     cmd = [
         "ssh",
         "-i", os.path.expanduser(ssh_key),
@@ -432,8 +496,9 @@ def _query_local(
     skip_ips: list[str],
     known_shas: list[str],
     opts: dict[str, Any],
+    offsets: dict[str, list[int]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    payload = _remote_payload(since, skip_ips, known_shas, opts)
+    payload = _remote_payload(since, skip_ips, known_shas, opts, offsets)
     try:
         proc = subprocess.run(
             [sys.executable, "-"],
@@ -661,11 +726,14 @@ def _save_state(
     """Advance watermarks, known SHAs and (for --since last) the cumulative rollup."""
     watermarks = state.setdefault("watermarks", {})
     cum = state.setdefault("cumulative", {"ssh_logins": 0, "ssh_failed": 0, "beacon_reqs": 0, "elf_emus": 0, "docker_loads": 0, "canary_hits": 0})
+    offsets = state.setdefault("offsets", {})
     for name, data in ordered.items():
         if "error" in data:
             continue
         if data.get("latest_ts"):
             watermarks[name] = data["latest_ts"]
+        if isinstance(data.get("offsets"), dict):
+            offsets[name] = data["offsets"]
         for f in data["ssh"]["new_files"]:
             if f.get("sha"):
                 known_shas.add(f["sha"])
@@ -720,7 +788,13 @@ def main() -> None:
         return
 
     watermarks: dict[str, str] = state.setdefault("watermarks", {})
+    saved_offsets: dict[str, dict[str, list[int]]] = state.setdefault("offsets", {})
     known_shas: set[str] = set(state.get("known_shas", []))
+
+    def node_offsets(name: str) -> dict[str, list[int]] | None:
+        # Byte watermarks only make sense when resuming from the last run.
+        return dict(saved_offsets.get(name) or {}) if args.since == "last" else None
+
     since_map: dict[str, str] = {}
     ordered: dict[str, dict[str, Any]] = {}
 
@@ -735,7 +809,8 @@ def main() -> None:
         since = _parse_since(args.since, watermarks.get(node_name))
         since_map[node_name] = since
         local_opts = {"log_dir": args.log_dir, "services": DEFAULT_SERVICES, "noise_creds": ["contec/contec"]}
-        _, res = _query_local(node_name, since, skip_ips, sorted(known_shas), local_opts)
+        _, res = _query_local(node_name, since, skip_ips, sorted(known_shas), local_opts,
+                              node_offsets(node_name))
         ordered[node_name] = res
     else:
         nodes_path = Path(args.nodes)
@@ -772,6 +847,7 @@ def main() -> None:
                         skip_ips,
                         sorted(known_shas),
                         node_opts,
+                        node_offsets(node["name"]),
                     )
                 )
             for fut in concurrent.futures.as_completed(futs):

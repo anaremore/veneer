@@ -252,19 +252,18 @@ class Command_ls(HoneyPotCommand):
         try:
             link = self._operand_link(path, name)
             if link is not None:
-                file = link[:]
+                file = list(link)
                 file[fs.A_NAME] = name
                 return [file]
             if self.protocol.fs.isdir(path) and not self.showDirectories:
                 self._listing_dir = True
-                files = self.protocol.fs.get_path(path)[:]
+                files = list(self.protocol.fs.get_path(path))
                 if self.showHidden:
-                    dot = self.protocol.fs.getfile(path)[:]
+                    dot = list(self.protocol.fs.getfile(path))
                     dot[fs.A_NAME] = "."
                     files.append(dot)
-                    dotdot = self.protocol.fs.getfile(posixpath.split(path)[0])[:]
-                    if not dotdot:
-                        dotdot = self.protocol.fs.getfile(path)[:]
+                    raw_dotdot = self.protocol.fs.getfile(posixpath.split(path)[0])
+                    dotdot = list(raw_dotdot) if raw_dotdot else list(self.protocol.fs.getfile(path))
                     dotdot[fs.A_NAME] = ".."
                     files.append(dotdot)
                     for entry in (dot, dotdot):
@@ -285,7 +284,7 @@ class Command_ls(HoneyPotCommand):
                     if self.sort_reverse:
                         files.reverse()
             else:
-                file = self.protocol.fs.getfile(path)[:]
+                file = list(self.protocol.fs.getfile(path))
                 file[fs.A_NAME] = name
                 files = [file]
         except Exception:
@@ -301,10 +300,10 @@ class Command_ls(HoneyPotCommand):
         if file[fs.A_TYPE] != fs.T_DIR:
             return 1
         contents = file[fs.A_CONTENTS]
-        if not isinstance(contents, list):
+        if not isinstance(contents, (list, tuple)):
             return 2
         return 2 + sum(
-            1 for c in contents if isinstance(c, list) and c[fs.A_TYPE] == fs.T_DIR
+            1 for c in contents if isinstance(c, (list, tuple)) and c[fs.A_TYPE] == fs.T_DIR
         )
 
     def _inode_for(self, base_path: str, fname: str) -> int:

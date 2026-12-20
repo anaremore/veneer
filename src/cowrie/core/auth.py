@@ -10,9 +10,13 @@ This module contains authentication code
 from __future__ import annotations
 
 import configparser
+import hashlib
 import ipaddress
 import json
+import os
 import re
+import secrets
+import tempfile
 from collections import OrderedDict
 from os import path
 from pathlib import Path
@@ -20,6 +24,7 @@ from random import randint
 from re import Pattern
 from typing import Any
 
+from twisted.internet import reactor
 from twisted.logger import Logger
 
 from cowrie.core.config import CowrieConfig
@@ -39,6 +44,89 @@ _USERDB_DEFAULTS: list[str] = [
 # without limit.
 _IP_PASSWORDS: OrderedDict[tuple[str, bytes], bytes] = OrderedDict()
 MAX_IP_PASSWORDS = 4096
+
+# Bounded LRU cap on tracked source IPs / /24 subnets in AuthRandom.
+MAX_TRACKED_SUBNETS = 4096
+
+# Debounced checkpoint interval (seconds) when Twisted reactor is running.
+CHECKPOINT_INTERVAL = 5.0
+
+_META_KEYS = frozenset({"cache", "_salt"})
+
+# Singleton caches keyed by config path / mtime so login attempts do not
+# re-read and re-parse userdb.txt or auth_random.json from disk every time.
+_USERDB_CACHE: dict[tuple[str, int, int], UserDB] = {}
+_AUTHRANDOM_CACHE: dict[tuple[str, str], AuthRandom] = {}
+
+
+def clear_auth_cache() -> None:
+    """Clear singleton auth caches (primarily for tests)."""
+    for inst in list(_AUTHRANDOM_CACHE.values()):
+        call = getattr(inst, "_checkpoint_call", None)
+        if call is not None and call.active():
+            call.cancel()
+            inst._checkpoint_call = None
+    _USERDB_CACHE.clear()
+    _AUTHRANDOM_CACHE.clear()
+
+
+def _userdb_cache_key() -> tuple[str, int, int]:
+    try:
+        etc_path = CowrieConfig.get("honeypot", "etc_path")
+    except configparser.Error:
+        etc_path = ""
+    if etc_path:
+        userdb_path = Path(etc_path) / "userdb.txt"
+        try:
+            st = userdb_path.stat()
+            if userdb_path.is_file():
+                return (str(userdb_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
+    return ("", 0, 0)
+
+
+def _authrandom_cache_key() -> tuple[str, str]:
+    try:
+        state_path = CowrieConfig.get("honeypot", "state_path")
+    except configparser.Error:
+        state_path = ""
+    try:
+        params = CowrieConfig.get("honeypot", "auth_class_parameters")
+    except configparser.Error:
+        params = ""
+    return (f"{state_path}/auth_random.json", params)
+
+
+def get_auth_instance(auth_cls: Any) -> Any:
+    """Return a singleton-cached auth backend for ``UserDB`` / ``AuthRandom``.
+
+    Custom auth classes or test mocks bypass the cache and are instantiated
+    directly.
+    """
+    if auth_cls is _USERDB_CLASS:
+        key = _userdb_cache_key()
+        cached = _USERDB_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if len(_USERDB_CACHE) >= 8:
+            _USERDB_CACHE.clear()
+        inst = _USERDB_CLASS()
+        _USERDB_CACHE[key] = inst
+        return inst
+
+    if auth_cls is _AUTHRANDOM_CLASS:
+        key_ar = _authrandom_cache_key()
+        cached_ar = _AUTHRANDOM_CACHE.get(key_ar)
+        if cached_ar is not None:
+            return cached_ar
+        if len(_AUTHRANDOM_CACHE) >= 8:
+            _AUTHRANDOM_CACHE.clear()
+        inst_ar = _AUTHRANDOM_CLASS()
+        _AUTHRANDOM_CACHE[key_ar] = inst_ar
+        return inst_ar
+
+    return auth_cls()
 
 
 def client_instance_key(ip: str) -> str:
@@ -200,6 +288,7 @@ class AuthRandom:
     """
 
     _log = Logger()
+    checkpoint_interval: float = CHECKPOINT_INTERVAL
 
     def __init__(self) -> None:
         # Default values
@@ -224,41 +313,137 @@ class AuthRandom:
                 "maxtry < mintry, adjusting maxtry to: {maxtry}", maxtry=self.maxtry
             )
 
-        self.uservar: dict[Any, Any] = {}
+        self.uservar: OrderedDict[Any, Any] = OrderedDict()
         self.uservar_file: str = "{}/auth_random.json".format(
             CowrieConfig.get("honeypot", "state_path")
         )
+        self._dirty: bool = False
+        self._checkpoint_call: Any = None
+        self._shutdown_registered: bool = False
+        self._salt: str = ""
         self.loadvars()
+        if not self._salt:
+            self._salt = secrets.token_hex(16)
+            self.uservar["_salt"] = self._salt
+
+    def _digest_tried(self, userpass: str) -> str:
+        """Salted SHA-256 digest for tried password deduplication."""
+        return hashlib.sha256(
+            f"{self._salt}:{userpass}".encode("utf-8", errors="replace")
+        ).hexdigest()
+
+    def _evict_if_needed(self) -> None:
+        """Bound tracked subnet/IP entries to MAX_TRACKED_SUBNETS using LRU.
+
+        Evicts unauthenticated/in-progress entries first so successful logins
+        are preserved wherever possible; only evicts oldest successful logins
+        if every tracked entry has already succeeded.
+        """
+        tracked = [k for k in self.uservar if k not in _META_KEYS]
+        excess = len(tracked) - MAX_TRACKED_SUBNETS
+        if excess <= 0:
+            return
+        unauthenticated = [
+            k
+            for k in tracked
+            if not (
+                isinstance(self.uservar[k], dict)
+                and "user" in self.uservar[k]
+                and "pw" in self.uservar[k]
+            )
+        ]
+        for key in unauthenticated[:excess]:
+            self.uservar.pop(key, None)
+            excess -= 1
+        if excess > 0:
+            remaining = [k for k in self.uservar if k not in _META_KEYS]
+            for key in remaining[:excess]:
+                self.uservar.pop(key, None)
 
     def loadvars(self) -> None:
         """
-        Load user vars from json file
+        Load user vars from json file into bounded OrderedDict.
         """
         if path.isfile(self.uservar_file):
             with open(self.uservar_file, encoding="utf-8") as fp:
                 try:
-                    self.uservar = json.load(fp)
+                    loaded = json.load(fp)
                 except Exception:
-                    self.uservar = {}
+                    loaded = {}
+            if isinstance(loaded, dict):
+                self.uservar = OrderedDict(loaded)
+                salt = self.uservar.get("_salt")
+                if isinstance(salt, str) and salt:
+                    self._salt = salt
+                self._evict_if_needed()
+            else:
+                self.uservar = OrderedDict()
+
+    def flush_checkpoint(self) -> None:
+        """Atomically persist uservar to disk via tempfile + os.replace."""
+        if self._checkpoint_call is not None:
+            if self._checkpoint_call.active():
+                self._checkpoint_call.cancel()
+            self._checkpoint_call = None
+        if not self._dirty:
+            return
+        parent_dir = path.dirname(self.uservar_file) or "."
+        os.makedirs(parent_dir, exist_ok=True)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent_dir,
+                prefix=".auth_random_",
+                suffix=".tmp",
+                delete=False,
+            ) as fp:
+                tmp_path = fp.name
+                json.dump(self.uservar, fp)
+                fp.flush()
+                try:
+                    os.fsync(fp.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.uservar_file)
+            self._dirty = False
+        except Exception:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     def savevars(self) -> None:
-        """
-        Save the user vars to json file
-        """
-        data = self.uservar
-        # Note: this is subject to races between cowrie logins
-        with open(self.uservar_file, "w", encoding="utf-8") as fp:
-            json.dump(data, fp)
+        """Coalesce disk writes into debounced atomic checkpoints when the
+        Twisted reactor is running, or flush immediately otherwise."""
+        self._dirty = True
+        if getattr(reactor, "running", False):
+            if self._checkpoint_call is None or not self._checkpoint_call.active():
+                self._checkpoint_call = reactor.callLater(
+                    self.checkpoint_interval, self.flush_checkpoint
+                )
+            if not self._shutdown_registered and hasattr(
+                reactor, "addSystemEventTrigger"
+            ):
+                reactor.addSystemEventTrigger(
+                    "before", "shutdown", self.flush_checkpoint
+                )
+                self._shutdown_registered = True
+        else:
+            self.flush_checkpoint()
 
     def checklogin(self, thelogin: bytes, thepasswd: bytes, src_ip: str) -> bool:
         """
         Every new source IP will have to try a random number of times between
         'mintry' and 'maxtry' before succeeding to login.
-        All username/password combinations  must be different.
+        All username/password combinations must be different.
         The successful login combination is stored with the IP address.
         Successful username/passwords pairs are also cached for 'maxcache' times.
         This is to allow access for returns from different IP addresses.
-        Variables are saved in 'uservar.json' in the data directory.
+        Variables are saved in 'auth_random.json' in the state directory.
         """
         if CowrieConfig.getboolean("honeypot", "share_instance_by_ip", fallback=False):
             override = _IP_PASSWORDS.get((client_instance_key(src_ip), thelogin))
@@ -310,6 +495,8 @@ class AuthRandom:
         # Check if it is the first visit from this client / subnet
         if instance_key not in self.uservar:
             self.uservar[instance_key] = {}
+            self.uservar.move_to_end(instance_key)
+            self._evict_if_needed()
             ipinfo = self.uservar[instance_key]
             ipinfo["try"] = 0
             ipinfo["max"] = randint(self.mintry, self.maxtry)
@@ -333,6 +520,7 @@ class AuthRandom:
                 need=ipinfo["max"],
             )
         else:
+            self.uservar.move_to_end(instance_key)
             ipinfo = self.uservar[instance_key]
             if ipinfo.get("user") == login and ipinfo.get("pw") == passwd:
                 self._log.info("Returning IP {src_ip} matched saved creds", src_ip=src_ip)
@@ -348,8 +536,9 @@ class AuthRandom:
         if "tried" not in ipinfo:
             ipinfo["tried"] = []
 
+        tried_digest = self._digest_tried(userpass)
         # Don't count repeated username/password combinations
-        if userpass in ipinfo["tried"]:
+        if tried_digest in ipinfo["tried"] or userpass in ipinfo["tried"]:
             self._log.info("already tried this combination")
             self.savevars()
             return auth
@@ -361,7 +550,7 @@ class AuthRandom:
 
         # Check if enough login attempts are tried
         if attempts < need:
-            ipinfo["tried"].append(userpass)
+            ipinfo["tried"].append(tried_digest)
         elif attempts == need:
             ipinfo["user"] = login
             ipinfo["pw"] = passwd
@@ -373,7 +562,7 @@ class AuthRandom:
         elif attempts > need:
             if "user" not in ipinfo or "pw" not in ipinfo:
                 self._log.info("return, but username or password not set!!!")
-                ipinfo["tried"].append(userpass)
+                ipinfo["tried"].append(tried_digest)
                 ipinfo["try"] = 1
             else:
                 self._log.info(
@@ -385,3 +574,7 @@ class AuthRandom:
                     auth = True
         self.savevars()
         return auth
+
+
+_USERDB_CLASS = UserDB
+_AUTHRANDOM_CLASS = AuthRandom

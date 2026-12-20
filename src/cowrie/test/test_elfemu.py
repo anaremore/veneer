@@ -781,8 +781,9 @@ class ElfEmuHardeningTests(unittest.TestCase):
         raw = struct.pack("<H", 10) + struct.pack("!H", 443) + bytes(4) + bytes(15) + b"\x01"
         self.assertEqual(elfemu._parse_sockaddr(raw), "[::1]:443")
 
-    def test_daemon_answers_busy_without_reading_payload(self) -> None:
+    def test_daemon_answers_busy_when_queue_full(self) -> None:
         import importlib.util
+        import json
         import socket
         from pathlib import Path
 
@@ -792,17 +793,29 @@ class ElfEmuHardeningTests(unittest.TestCase):
         daemon = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(daemon)
 
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        self.addCleanup(listener.close)
+        sup = daemon.Supervisor(listener)
+        self.addCleanup(sup.close)
+
+        # Fill the wait queue to capacity with dummy connections.
+        for _ in range(daemon.QUEUE_MAX):
+            a, b = socket.socketpair()
+            self.addCleanup(a.close)
+            self.addCleanup(b.close)
+            sup.queue.append(daemon._Conn(b))
+
         client, server = socket.socketpair()
         self.addCleanup(client.close)
-        self.assertTrue(daemon._EMU_LOCK.acquire(blocking=False))
-        try:
-            # The client never sends: a daemon that buffered the request
-            # before checking capacity would sit in recv() here.
-            daemon._handle_client(server)
-        finally:
-            daemon._EMU_LOCK.release()
+        self.addCleanup(server.close)
+        conn = daemon._Conn(server)
+        conn.payload = b"{}"
+        sup._enqueue(conn)
+
         client.settimeout(1.0)
-        reply = elfemu.EmuResult.from_dict(__import__("json").loads(client.recv(65536)))
+        reply = elfemu.EmuResult.from_dict(json.loads(client.recv(65536)))
         self.assertEqual(reply.status, "busy")
 
     def test_protocol_emulation_runs_off_the_reactor_thread(self) -> None:

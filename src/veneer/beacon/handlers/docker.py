@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import random
 import re
 import secrets
+import tempfile
 import time
 import urllib.parse
-from typing import Any
+from pathlib import Path
+from typing import Any, BinaryIO
 
 from .. import state
 from ..docker_state import (
@@ -34,6 +38,62 @@ from ..http_base import _go_json_error, _QuietBaseHandler
 from ..limits import URL_RE
 from ..persona import _cpu_count, _docker_engine_id, _gpu_count, _hw, _ram_bytes
 from ..shell_engine import _container_argv, _synthesize_docker_logs
+
+# Upload bytes copied per read while streaming a capture to disk.
+_UPLOAD_CHUNK = 1024 * 1024
+# Captures land here when no capture directory is writable (spills to disk past 8 MiB).
+_SPOOL_BYTES = 8 * 1024 * 1024
+
+
+def _capture_dirs() -> list[Path]:
+    """Beacon-owned capture directories, most preferred first."""
+    dirs = [Path(state._CAPTURE_DIR)] if state._CAPTURE_DIR is not None else []
+    dirs.append(state._LOG_PATH.parent / "docker_captures")
+    return dirs
+
+
+def _open_capture() -> tuple[BinaryIO, Path | None, Path | None]:
+    """A temp file inside the first usable capture dir: ``(file, temp path, dir)``."""
+    for cap_dir in _capture_dirs():
+        try:
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".upload-", dir=cap_dir)
+        except OSError:
+            continue
+        return os.fdopen(fd, "w+b"), Path(name), cap_dir
+    return tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES), None, None  # type: ignore[return-value]
+
+
+def _capture_usage(cap_dir: Path) -> tuple[int, int]:
+    """``(files, bytes)`` of finished captures in ``cap_dir`` (temp uploads excluded)."""
+    files = used = 0
+    with os.scandir(cap_dir) as it:
+        for entry in it:
+            if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                continue
+            files += 1
+            used += entry.stat(follow_symlinks=False).st_size
+    return files, used
+
+
+def _keep_capture(tmp_path: Path, cap_dir: Path, sha: str, size: int) -> str:
+    """Promote a finished upload to ``<cap_dir>/<sha256>`` within quota; returns the saved path."""
+    saved = ""
+    try:
+        if sha and size:
+            final = cap_dir / sha
+            if final.exists():
+                saved = str(final)
+            else:
+                files, used = _capture_usage(cap_dir)
+                if files < state._CAPTURE_MAX_FILES and used + size <= state._CAPTURE_QUOTA_BYTES:
+                    os.replace(tmp_path, final)
+                    saved = str(final)
+    except OSError:
+        saved = ""
+    with contextlib.suppress(OSError):
+        tmp_path.unlink(missing_ok=True)
+    return saved
 
 
 class DockerAPIHandler(_QuietBaseHandler):
@@ -260,32 +320,52 @@ class DockerAPIHandler(_QuietBaseHandler):
                 _synth_tmp_drop_scope(_container_scope(cid))
         self._send_bytes(204, b"", "text/plain")
 
+    def _stream_upload(self, out: BinaryIO, max_bytes: int) -> tuple[int, str]:
+        """Copy the request body into ``out`` (at most ``max_bytes``), hashing as it goes.
+
+        Same framing/timeout rules as ``_read_body_stream``, but nothing is buffered whole.
+        """
+        digest = hashlib.sha256()
+        size = 0
+        body = self._body
+        if body is None:
+            return 0, digest.hexdigest()
+        deadline = time.monotonic() + state._UPLOAD_MAX_SECONDS
+        while size < max_bytes and not body.done:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                body._fail()
+                break
+            chunk = body.read(min(_UPLOAD_CHUNK, max_bytes - size), seconds=remaining)
+            if not chunk:
+                break
+            digest.update(chunk)
+            out.write(chunk)
+            size += len(chunk)
+        if not body.done and size >= max_bytes:
+            body.read(1)  # a chunked body exactly at the cap still has its terminator to read
+        if body.bad or not body.done:
+            self.close_connection = True
+        return size, digest.hexdigest()
+
     def _load_image(self, src_ip: str) -> None:
-        """Capture a `docker load` tarball and register the images it describes."""
-        tar_bytes = self._read_body_stream(state._UPLOAD_MAX_BYTES)
-        truncated = self.close_connection and self._body is not None and (self._body.bad or not self._body.done)
-        sha = hashlib.sha256(tar_bytes).hexdigest()
-        saved = ""
-        if tar_bytes:
-            for dl_dir in (
-                state._LOG_PATH.parent.parent.parent / "lib" / "cowrie" / "downloads",
-                state._LOG_PATH.parent / "docker_captures",
-            ):
-                try:
-                    dl_dir.mkdir(parents=True, exist_ok=True)
-                    # Cap saved docker tarballs at 20 files so unattended runs can't fill disk
-                    existing = list(dl_dir.glob("docker_*.tar"))
-                    out_path = dl_dir / f"docker_{sha[:16]}.tar"
-                    if out_path.exists():
-                        saved = str(out_path)
-                        break
-                    if len(existing) < 20:
-                        out_path.write_bytes(tar_bytes)
-                        saved = str(out_path)
-                    break
-                except OSError:
-                    continue
-        parsed_imgs = _parse_docker_load_tar(tar_bytes)
+        """Capture a `docker load` tarball and register the images it describes.
+
+        The upload streams into the beacon's capture directory under a temporary name while
+        its SHA-256 is computed incrementally; it is kept as ``<dir>/<sha256>`` when the
+        directory's byte/file quota allows, and parsed from disk (never held in memory twice).
+        """
+        out, tmp_path, cap_dir = _open_capture()
+        saved, size, sha = "", 0, ""
+        try:
+            size, sha = self._stream_upload(out, state._UPLOAD_MAX_BYTES)
+            truncated = self.close_connection and self._body is not None and (self._body.bad or not self._body.done)
+            out.flush()
+            parsed_imgs = _parse_docker_load_tar(out) if size else []
+        finally:
+            out.close()  # before any rename: Windows cannot replace an open file
+            if tmp_path is not None and cap_dir is not None:
+                saved = _keep_capture(tmp_path, cap_dir, sha, size)
         if parsed_imgs:
             resp_lines: list[str] = []
             all_tags: list[str] = []
@@ -325,7 +405,7 @@ class DockerAPIHandler(_QuietBaseHandler):
                     "method": "POST",
                     "path": self.path,
                     "user_agent": self.headers.get("User-Agent", ""),
-                    "size": len(tar_bytes),
+                    "size": size,
                     "truncated": truncated,
                     "sha256": sha,
                     "saved_path": saved,
@@ -340,9 +420,9 @@ class DockerAPIHandler(_QuietBaseHandler):
             return
         _remember_image_ref(sha[:12])
         _remember_image_ref(f"sha256:{sha}")
-        if tar_bytes:
+        if size:
             fallback_rec = _pulled_image_record(f"sha256:{sha}")
-            fallback_rec.update({"Id": f"sha256:{sha}", "RepoTags": [], "Size": len(tar_bytes),
+            fallback_rec.update({"Id": f"sha256:{sha}", "RepoTags": [], "Size": size,
                                  "Created": _utc_now_iso()})
             with state._DOCKER_LOCK:
                 state._DOCKER_IMAGES[fallback_rec["Id"]] = fallback_rec
@@ -355,7 +435,7 @@ class DockerAPIHandler(_QuietBaseHandler):
                 "method": "POST",
                 "path": self.path,
                 "user_agent": self.headers.get("User-Agent", ""),
-                "size": len(tar_bytes),
+                "size": size,
                 "truncated": truncated,
                 "sha256": sha,
                 "saved_path": saved,

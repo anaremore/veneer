@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import json
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from veneer.decoys import ssh_fingerprint
 from veneer.entropy import home_dir
 from veneer.hostmodel import cpu_identity, data_mountpoints, is_amd, lsblk_size
+from veneer.runtime.facts import FACTS_NAME, PersonaFacts
+from veneer.runtime.vfs_sqlite import SQLITE_NAME, SQLiteVFS
 from veneer.vfs import (
     A_CONTENTS,
     A_TYPE,
@@ -160,6 +166,14 @@ def verify_runtime(runtime_dir: Path) -> VerifyReport:
             report.passed.append(f"Canary callback endpoints wired (*.{canary_domain}, tag={sensor_tag})")
         else:
             report.errors.append(f"canary_domain={canary_domain!r} configured but no decoy references {needle}")
+
+    # 5c. Cross-surface parity: the beacon, loaded from this runtime/, must report exactly the
+    # compiled facts and filesystem (the SSH shell reads the same tree from fs.pickle).
+    parity = verify_parity(runtime_dir)
+    if parity:
+        report.errors.extend(f"Parity drift: {p}" for p in parity)
+    else:
+        report.passed.append("Beacon/SSH parity: facts, persona.sqlite and beacon views agree")
 
     # 6. Stealth check on exposed port count
     beacon_ports = services["beacon_ports"]
@@ -359,3 +373,128 @@ def _check_gpu_topology(
         report.errors.append(f"GPU topology mismatch (profile={expected}): {'; '.join(problems)}")
     else:
         report.passed.append(f"GPU topology consistent ({expected}x {gpu['short_name']})")
+
+
+# Beacon globals verify_parity() repoints; restored afterwards so verification has no side effects.
+_BEACON_STATE_NAMES = (
+    "_PROFILE",
+    "_RUNTIME_DIR",
+    "_HOST_FS_SQLITE",
+    "_HOST_FS_DB",
+    "_HOST_FS_PICKLE",
+    "_HONEYFS_ROOT",
+    "_HOST_FS_CACHE",
+    "_HOST_FS_LOADED",
+)
+# Files whose bytes every surface must serve identically.
+_PARITY_FILES = ("/etc/passwd", "/etc/hosts", "/etc/hostname", "/etc/os-release", "/proc/meminfo")
+_GPU_UUID_RE = re.compile(r"\(UUID: (GPU-[0-9A-Fa-f-]+)\)")
+
+
+@contextlib.contextmanager
+def _beacon_session() -> Iterator[Any]:
+    from veneer.beacon import state
+
+    saved = {name: getattr(state, name) for name in _BEACON_STATE_NAMES}
+    state._HOST_FS_DB = None  # so repointing the beacon never closes a caller's open database
+    try:
+        yield state
+    finally:
+        opened = state._HOST_FS_DB
+        for name, value in saved.items():
+            setattr(state, name, value)
+        if opened is not None and opened is not saved["_HOST_FS_DB"]:
+            opened.close()
+
+
+def _disk_bytes(honeyfs: Path, vpath: str) -> bytes | None:
+    path = honeyfs / vpath.lstrip("/")
+    if not path.is_file():
+        return None
+    raw = path.read_bytes()
+    return raw if b"\x00" in raw else raw.replace(b"\r\n", b"\n")
+
+
+def verify_parity(runtime_dir: Path) -> list[str]:
+    """Load ``runtime_dir`` into the beacon and diff what it serves against the compiled facts.
+
+    Returns every drift found (empty when the beacon, ``persona.sqlite``, ``honeyfs/``,
+    ``facts.json`` and its role views all agree with ``profile.json``).
+    """
+    runtime_dir = Path(runtime_dir).resolve()
+    profile_path = runtime_dir / "profile.json"
+    facts_path = runtime_dir / FACTS_NAME
+    beacon_facts_path = runtime_dir / "beacon" / FACTS_NAME
+    sqlite_path = runtime_dir / SQLITE_NAME
+    missing = [p.relative_to(runtime_dir).as_posix()
+               for p in (profile_path, facts_path, beacon_facts_path, sqlite_path) if not p.is_file()]
+    if missing:
+        return [f"missing compiled artifact(s): {', '.join(missing)}"]
+
+    problems: list[str] = []
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    try:
+        compiled = PersonaFacts.load(facts_path)
+        beacon_view = PersonaFacts.load(beacon_facts_path)
+        derived = PersonaFacts.from_profile(profile)
+    except ValueError as exc:
+        return [f"facts do not load: {exc}"]
+    if compiled != derived:
+        problems.append("facts.json does not match profile.json (stale or edited build)")
+    if dataclasses.replace(beacon_view, role="") != compiled:
+        problems.append("beacon/facts.json differs from facts.json")
+    if beacon_view.canaries or beacon_view.ssh_host_keys:
+        problems.append("beacon/facts.json exposes canaries or SSH host keys")
+
+    from veneer.beacon import hostfs, persona
+    from veneer.beacon.shell_commands import _synthesize_nvidia_smi
+
+    with _beacon_session(), SQLiteVFS(sqlite_path) as vfs:
+        try:
+            persona.load_profile_file(profile_path, strict=True)
+        except ValueError as exc:
+            return [*problems, f"beacon refuses this runtime: {exc}"]
+        honeyfs = runtime_dir / "honeyfs"
+        served: dict[str, bytes | None] = {}
+        for vpath in _PARITY_FILES:
+            beacon_bytes = hostfs._synth_read_known_file(vpath)
+            served[vpath] = beacon_bytes
+            vfs_bytes = vfs.read_file(vpath)
+            disk = _disk_bytes(honeyfs, vpath)
+            if beacon_bytes is None:
+                problems.append(f"beacon cannot read {vpath}")
+            elif beacon_bytes != vfs_bytes:
+                problems.append(f"beacon {vpath} differs from persona.sqlite")
+            if disk is not None and disk != vfs_bytes:
+                problems.append(f"honeyfs {vpath} differs from persona.sqlite")
+
+        def text(vpath: str) -> str:
+            return (served.get(vpath) or b"").decode("utf-8", errors="replace")
+
+        if text("/etc/hostname").strip() != compiled.hostname:
+            problems.append(f"/etc/hostname is not {compiled.hostname!r}")
+        hosts = text("/etc/hosts")
+        if compiled.hostname not in hosts or (compiled.internal_ip and compiled.internal_ip not in hosts):
+            problems.append("/etc/hosts lacks the persona hostname/internal IP")
+        if compiled.os_pretty_name not in text("/etc/os-release"):
+            problems.append("/etc/os-release does not name the persona OS")
+        if compiled.admin_user and not re.search(rf"^{re.escape(compiled.admin_user)}:", text("/etc/passwd"), re.M):
+            problems.append(f"/etc/passwd has no {compiled.admin_user} account")
+
+        boot = (hostfs._synth_read_known_file("/proc/sys/kernel/random/boot_id") or b"").decode().strip()
+        if boot != compiled.boot_id:
+            problems.append(f"beacon boot_id {boot!r} != facts {compiled.boot_id!r}")
+        if persona._docker_engine_id() != compiled.docker_engine_id:
+            problems.append("beacon Docker engine ID differs from facts")
+        uptime = (hostfs._synth_read_known_file("/proc/uptime") or b"0").split()[0]
+        if float(uptime) < compiled.boot_offset:
+            problems.append(f"beacon /proc/uptime {uptime.decode()} is below the boot offset")
+
+        active = [str(g[1]) for g in persona._active_gpus()]
+        listed = _GPU_UUID_RE.findall("\n".join(_synthesize_nvidia_smi(["-L"]))) if active else []
+        want = list(compiled.gpu_uuids)
+        if active != want or listed != want:
+            problems.append(
+                f"GPU UUIDs differ: facts {len(want)}, beacon {len(active)}, nvidia-smi -L {len(listed)}"
+            )
+    return problems

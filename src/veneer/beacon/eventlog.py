@@ -2,12 +2,56 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
+import os
 from typing import Any
 
 from . import state
 from .limits import MATH_PROMPT_RE, PROMPT_TAIL, TOKEN_PROMPT_RE
+
+# One persistent O_APPEND descriptor, reopened when state._LOG_PATH changes (tests, CLI) or
+# the UTC day rolls over (so an externally rotated file is let go within a day).
+_LOG_FD: int | None = None
+_LOG_KEY: tuple[str, str] | None = None
+_OPEN_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def close_log() -> None:
+    """Close the persistent log descriptor (it is reopened on the next event)."""
+    with state._LOG_LOCK:
+        _close_locked()
+
+
+def _close_locked() -> None:
+    global _LOG_FD, _LOG_KEY
+    fd, _LOG_FD, _LOG_KEY = _LOG_FD, None, None
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _log_fd_locked() -> int:
+    """The descriptor for today's ``state._LOG_PATH`` (caller holds ``state._LOG_LOCK``)."""
+    global _LOG_FD, _LOG_KEY
+    key = (os.fspath(state._LOG_PATH), datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d"))
+    if _LOG_FD is not None and key == _LOG_KEY:
+        return _LOG_FD
+    _close_locked()
+    try:
+        fd = os.open(key[0], _OPEN_FLAGS, 0o640)
+    except FileNotFoundError:
+        state._LOG_PATH.parent.mkdir(parents=True, exist_ok=True)  # only when it is missing
+        fd = os.open(key[0], _OPEN_FLAGS, 0o640)
+    _LOG_FD, _LOG_KEY = fd, key
+    return fd
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
 
 
 def log_event(event: dict[str, Any]) -> None:
@@ -24,11 +68,19 @@ def log_event(event: dict[str, Any]) -> None:
             for k, v in event.items()
         }
         line = json.dumps(flat, ensure_ascii=False) + "\n"
+    # Client text may hold lone surrogates, which strict UTF-8 refuses to write.
+    data = line.encode("utf-8", errors="backslashreplace")
     with state._LOG_LOCK:
-        state._LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        # Client text may hold lone surrogates, which strict UTF-8 refuses to write.
-        with state._LOG_PATH.open("a", encoding="utf-8", errors="backslashreplace") as f:
-            f.write(line)
+        try:
+            _write_all(_log_fd_locked(), data)
+        except OSError:
+            # A stale descriptor (file removed, disk hiccup): reopen once, then give up quietly
+            # rather than failing the request being served.
+            _close_locked()
+            try:
+                _write_all(_log_fd_locked(), data)
+            except OSError:
+                _close_locked()
 
 
 def _extract_prompt_text(data: dict[str, Any]) -> str:

@@ -18,7 +18,6 @@ from twisted.plugin import IPlugin
 from twisted.python import usage
 from zope.interface import implementer, provider
 
-import cowrie.llm.realm
 import cowrie.shell.realm
 import cowrie.ssh.factory
 import cowrie.telnet.factory
@@ -29,7 +28,6 @@ from cowrie.core.config import CowrieConfig
 from cowrie.core.events import ConsoleRenderer, EventDispatcher
 from cowrie.core.output import Output, load_plugins
 from cowrie.core.utils import create_endpoint_services, get_endpoints_from_section
-from cowrie.pool_interface.handler import PoolHandler
 
 # Explicit namespace: this module lives under twisted.plugins, but its
 # lines are Cowrie startup diagnostics and must answer to the operator's
@@ -93,11 +91,6 @@ class CowrieServiceMaker:
             "telnet", "enabled", fallback=False
         )
 
-        # pool is disabled by default, but need to check this setting in case user only wants to run the pool
-        self.pool_only: bool = CowrieConfig.getboolean(
-            "backend_pool", "pool_only", fallback=False
-        )
-
         self.uuid = uuid.get_uuid()
         CowrieConfig.set("honeypot", "uuid", str(self.uuid))
 
@@ -107,7 +100,7 @@ class CowrieServiceMaker:
         """
 
         if options["help"] is True:
-            print(  # noqa: T201
+            print(
                 """Usage: twistd [options] cowrie [-h]
 Options:
   -h, --help             print this help message.
@@ -118,7 +111,7 @@ Makes a Cowrie SSH/Telnet honeypot.
             sys.exit(1)
 
         if os.name == "posix" and os.getuid() == 0:
-            print("ERROR: You must not run cowrie as root!")  # noqa: T201
+            print("ERROR: You must not run cowrie as root!")
             sys.exit(1)
 
         tz: str = CowrieConfig.get("honeypot", "timezone", fallback="UTC")
@@ -139,9 +132,9 @@ Makes a Cowrie SSH/Telnet honeypot.
         _log.info("Sensor UUID: {uuid}", uuid=self.uuid)
 
         # check configurations
-        if not self.enableTelnet and not self.enableSSH and not self.pool_only:
-            print(  # noqa: T201
-                "ERROR: You must at least enable SSH or Telnet, or run the backend pool"
+        if not self.enableTelnet and not self.enableSSH:
+            print(
+                "ERROR: You must at least enable SSH or Telnet"
             )
             sys.exit(1)
 
@@ -171,62 +164,19 @@ Makes a Cowrie SSH/Telnet honeypot.
         application = service.Application("cowrie")
         self.topService.setServiceParent(application)
 
-        # initialise VM pool handling - only if proxy AND pool set to enabled, and pool is to be deployed here
-        # or also enabled if pool_only is true
-        backend_type: str = CowrieConfig.get("honeypot", "backend", fallback="shell")
-        proxy_backend: str = CowrieConfig.get("proxy", "backend", fallback="simple")
-
-        if (backend_type == "proxy" and proxy_backend == "pool") or self.pool_only:
-            # in this case we need to set some kind of pool connection
-
-            local_pool: bool = (
-                CowrieConfig.get("proxy", "pool", fallback="local") == "local"
-            )
-            pool_host: str = CowrieConfig.get(
-                "proxy", "pool_host", fallback="127.0.0.1"
-            )
-            pool_port: int = CowrieConfig.getint("proxy", "pool_port", fallback=6415)
-
-            if local_pool or self.pool_only:
-                # start a pool locally (optional backend_pool package)
-                from backend_pool.pool_server import PoolServerFactory
-
-                f = PoolServerFactory()
-                f.tac = self  # type: ignore[assignment]
-
-                listen_endpoints = get_endpoints_from_section(
-                    CowrieConfig, "backend_pool", 6415
-                )
-                create_endpoint_services(reactor, self.topService, listen_endpoints, f)
-
-                pool_host = "127.0.0.1"  # force use of local interface
-
-            # either way (local or remote) we set up a client to the pool
-            # unless this instance has no SSH and Telnet (pool only)
-            if (self.enableTelnet or self.enableSSH) and not self.pool_only:
-                self.pool_handler = PoolHandler(pool_host, pool_port, self)  # type: ignore[assignment]
-
-        else:
-            # we initialise the services directly
-            self.pool_ready()
+        self.pool_ready()
 
         return self.topService
 
     def pool_ready(self) -> None:
         backend: str = CowrieConfig.get("honeypot", "backend", fallback="shell")
+        if backend != "shell":
+            raise ValueError(f"Unsupported backend: {backend!r}")
 
-        # this method is never called if self.pool_only is False,
-        # since we do not start the pool handler that would call it
         if self.enableSSH:
             factory = cowrie.ssh.factory.CowrieSSHFactory(backend, self.pool_handler)
             factory.tac = self  # type: ignore[attr-defined]
-
-            if backend in ("shell", "proxy"):
-                factory.portal = portal.Portal(cowrie.shell.realm.HoneyPotRealm())
-            elif backend == "llm":
-                factory.portal = portal.Portal(cowrie.llm.realm.HoneyPotRealm())
-            else:
-                raise ValueError(backend)
+            factory.portal = portal.Portal(cowrie.shell.realm.HoneyPotRealm())
 
             factory.portal.registerChecker(checkers.HoneypotPublicKeyChecker())
             factory.portal.registerChecker(checkers.HoneypotPasswordChecker())
@@ -248,12 +198,7 @@ Makes a Cowrie SSH/Telnet honeypot.
         if self.enableTelnet:
             f = cowrie.telnet.factory.HoneyPotTelnetFactory(backend, self.pool_handler)
             f.tac = self
-            if backend in ("shell", "proxy"):
-                f.portal = portal.Portal(cowrie.shell.realm.HoneyPotRealm())
-            elif backend == "llm":
-                f.portal = portal.Portal(cowrie.llm.realm.HoneyPotRealm())
-            else:
-                raise ValueError(backend)
+            f.portal = portal.Portal(cowrie.shell.realm.HoneyPotRealm())
 
             f.portal.registerChecker(checkers.HoneypotPasswordChecker())
 

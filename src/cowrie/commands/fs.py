@@ -42,7 +42,7 @@ def _count_nodes(node: Any, limit: int) -> int:
         count += 1
         if count > limit:
             break
-        if current[fs.A_TYPE] == fs.T_DIR and isinstance(current[fs.A_CONTENTS], list):
+        if current[fs.A_TYPE] == fs.T_DIR and isinstance(current[fs.A_CONTENTS], (list, tuple)):
             stack.extend(current[fs.A_CONTENTS])
     return count
 
@@ -221,7 +221,7 @@ class Command_cp(HoneyPotCommand):
                 self.errorWrite(f"cp: cannot create '{dest}': No space left on device\n")
                 self.exit_code = 1
                 continue
-            s = copy.deepcopy(src_node)
+            s = fs._clone_node(src_node)
             if isdir:
                 destdir = resolv(dest)
                 outfile = posixpath.basename(src)

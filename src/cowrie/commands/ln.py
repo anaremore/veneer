@@ -228,7 +228,7 @@ class Command_ln(HoneyPotCommand):
             self.errorWrite(f"ln: {target}: hard link not allowed for directory\n")
             self.exit_code = 1
             return
-        new_node = copy.deepcopy(src_node)
+        new_node = fs._clone_node(src_node)
         new_node[fs.A_NAME] = link_name
         self.fs.link_entry(new_node, parent_dir)
         self.fs.newcount += 1

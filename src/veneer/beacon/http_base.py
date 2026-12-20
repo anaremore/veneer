@@ -129,8 +129,25 @@ class _QuietBaseHandler(_SurfacesMixin, BaseHTTPRequestHandler):
     head_paths: tuple[str, ...] | None = ()
     _body: _RequestBody | None = None
 
+    _header_token: int | None = None
+
+    def _disarm_header_deadline(self) -> bool:
+        """Stop the head deadline; ``False`` if it already fired (socket was shut down)."""
+        token, self._header_token = self._header_token, None
+        ctx = getattr(self.server, "context", None)
+        if token is None or ctx is None:
+            return True
+        return bool(ctx.disarm(token))
+
     def parse_request(self) -> bool:
-        if not super().parse_request():
+        try:
+            parsed = super().parse_request()
+        finally:
+            in_time = self._disarm_header_deadline()
+        if not in_time:
+            self.close_connection = True
+            return False
+        if not parsed:
             return False
         self._body = _RequestBody(self.rfile, self.headers)
         # A body GET/HEAD/DELETE handlers never read is skipped afterwards if
@@ -143,7 +160,22 @@ class _QuietBaseHandler(_SurfacesMixin, BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         self._body = None
-        super().handle_one_request()
+        ctx = getattr(self.server, "context", None)
+        if ctx is not None and getattr(ctx, "header_timeout", 0) > 0:
+            # Idle keep-alive waits are bounded by `timeout`; once the first byte of a request
+            # arrives, the whole head must follow within the context's header deadline.
+            try:
+                if not self.rfile.peek(1):
+                    self.close_connection = True
+                    return
+            except (TimeoutError, OSError):
+                self.close_connection = True
+                return
+            self._header_token = ctx.arm_header_deadline(self.connection)
+        try:
+            super().handle_one_request()
+        finally:
+            self._disarm_header_deadline()
         body = self._body
         if body is None or (body.done and not body.bad):
             return

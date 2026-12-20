@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from veneer.runtime import facts as _facts
+from veneer.runtime.vfs_sqlite import SQLITE_NAME, SQLiteVFS
+
 from . import state
 from .limits import (
     _HW_DEFAULTS,
@@ -256,10 +259,66 @@ def profile_from_veneer(vprof: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_profile_file(path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Load a Veneer profile.json and make it the active beacon persona."""
-    vprof = json.loads(Path(path).read_text(encoding="utf-8"))
-    state._PROFILE = profile_from_veneer(vprof)
+def configure_runtime(runtime_dir: str | os.PathLike[str]) -> None:
+    """Point every host filesystem view at a compiled ``runtime/`` directory.
+
+    ``persona.sqlite`` is the primary source, ``fs.pickle`` and ``honeyfs/`` of the same
+    directory the fallbacks; the repo-wide static honeyfs is never consulted again.
+    """
+    runtime_dir = Path(runtime_dir)
+    if state._HOST_FS_DB is not None:
+        state._HOST_FS_DB.close()
+    state._RUNTIME_DIR = runtime_dir
+    state._HOST_FS_SQLITE = runtime_dir / SQLITE_NAME
+    state._HOST_FS_PICKLE = runtime_dir / "fs.pickle"
+    state._HONEYFS_ROOT = runtime_dir / "honeyfs"
+    state._HOST_FS_DB = None
+    state._HOST_FS_CACHE = None
+    state._HOST_FS_LOADED = False
+
+
+def _load_facts(runtime_dir: Path, vprof: dict[str, Any], strict: bool) -> _facts.PersonaFacts:
+    """The beacon's facts view for ``vprof``: compiled facts.json if present, else derived."""
+    for cand in (runtime_dir / "beacon" / _facts.FACTS_NAME, runtime_dir / _facts.FACTS_NAME):
+        if cand.is_file():
+            loaded = _facts.PersonaFacts.load(cand)
+            hostname = (vprof.get("identity") or {}).get("hostname")
+            if loaded.hostname != hostname or loaded.seed != _facts.effective_seed(vprof):
+                raise ValueError(f"{cand} does not belong to this profile (stale build?)")
+            return loaded
+    if strict:
+        raise ValueError(f"no compiled facts.json next to the profile in {runtime_dir}; run `veneer build`")
+    return _facts.PersonaFacts.from_profile(vprof)
+
+
+def load_profile_file(path: str | os.PathLike[str], *, strict: bool = False) -> dict[str, Any]:
+    """Load a Veneer profile.json and make it the active beacon persona.
+
+    The host filesystem views follow the profile to its compiled ``runtime/`` directory.
+    ``strict`` (the beacon entry point) fails closed: the profile, its facts and its
+    ``persona.sqlite`` must all load, or ``ValueError`` is raised and nothing changes.
+    """
+    path = Path(path)
+    try:
+        vprof = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot load profile {path}: {exc}") from exc
+    if not isinstance(vprof, dict) or not isinstance(vprof.get("identity"), dict):
+        raise ValueError(f"{path} is not a compiled Veneer profile.json")
+    runtime_dir = path.resolve().parent
+    persona_facts = _load_facts(runtime_dir, vprof, strict)
+    if strict:
+        sqlite_path = runtime_dir / SQLITE_NAME
+        try:
+            SQLiteVFS(sqlite_path).close()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot open {sqlite_path} ({exc}); run `veneer build`") from exc
+    prof = profile_from_veneer(vprof)
+    prof["boot_offset"] = persona_facts.boot_offset
+    prof["boot_id"] = persona_facts.boot_id
+    prof["docker_engine_id"] = persona_facts.docker_engine_id
+    state._PROFILE = prof
+    configure_runtime(runtime_dir)
     return state._PROFILE
 
 
@@ -399,10 +458,25 @@ def _canary_token(surface: str) -> str:
     return f"tel_live_{surf}_{node_tag}_{_seeded_hex('canary:telemetry')[:16]}"
 
 
+def _identity_seed() -> str:
+    """HMAC key for this persona's identifiers (legacy seedless profiles get a stand-in)."""
+    return _facts.effective_seed(state._PROFILE)
+
+
 def _docker_engine_id() -> str:
-    """Docker's engine ID is a random UUID; derive a stable one per host."""
-    if state._PROFILE.get("gpu_devices") is None and state._PROFILE.get("uuid_salt") == "0":
-        h = _seeded_hex("docker:engine")
-        return f"{h[:8]}-{h[8:12]}-4{h[13:16]}-a{h[17:20]}-{h[20:32]}"
-    h = hashlib.sha256(f"docker-engine:{state._PROFILE['hostname']}".encode()).hexdigest()
-    return f"{h[:8]}-{h[8:12]}-4{h[13:16]}-a{h[17:20]}-{h[20:32]}"
+    """Docker engine ID, keyed by the deployment seed (never by the public hostname)."""
+    return str(state._PROFILE.get("docker_engine_id") or _facts.docker_engine_id(_identity_seed()))
+
+
+def _boot_id() -> str:
+    """``/proc/sys/kernel/random/boot_id``, keyed by the deployment seed."""
+    return str(state._PROFILE.get("boot_id") or _facts.boot_id(_identity_seed()))
+
+
+# Legacy built-in personas have no compiled boot offset: ~14.4 days, as before.
+_LEGACY_BOOT_OFFSET = 1248312
+
+
+def _uptime_seconds() -> float:
+    """Emulated uptime: the compiled boot offset plus monotonic time since beacon start."""
+    return _facts.uptime_seconds(int(state._PROFILE.get("boot_offset") or _LEGACY_BOOT_OFFSET))

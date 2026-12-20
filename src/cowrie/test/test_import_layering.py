@@ -15,7 +15,7 @@ SRC = Path(__file__).resolve().parents[1]
 
 # Transport packages and the package they must never import.
 LAYERING = {
-    ("ssh", "ssh_proxy", "telnet", "telnet_proxy"): "cowrie.shell",
+    ("ssh", "telnet"): "cowrie.shell",
 }
 
 

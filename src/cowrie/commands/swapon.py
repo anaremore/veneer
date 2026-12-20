@@ -69,10 +69,9 @@ def _write_swaps(
     hfs: fs.HoneyPotFilesystem, entries: list[tuple[str, str, int, int, int]]
 ) -> None:
     text = _format_proc_swaps(entries).encode("utf-8")
-    # The nodes below are edited in place: copy the shared base tree first so
-    # one session's swapoff never shows up in another session.
-    hfs._ensure_private_fs()
-    node = hfs.getfile("/proc/swaps")
+    # Copy only the /proc/swaps ancestor spine so one session's swapoff never
+    # leaks into the shared base tree or another session.
+    node = hfs._cow_path("/proc/swaps")
     if node is not None:
         node[fs.A_CONTENTS] = text
         node[fs.A_SIZE] = 0

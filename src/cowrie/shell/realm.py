@@ -19,7 +19,8 @@ _ACTIVE_REALM: HoneyPotRealm | None = None
 # Shared per-IP machines kept for returning clients. Past this many, the least
 # recently used idle ones (no live session) are dropped so a scan from many
 # addresses cannot grow memory without bound.
-MAX_SHARED_SERVERS = 1024
+MAX_CACHED_REALMS = 512
+MAX_SHARED_SERVERS = MAX_CACHED_REALMS
 
 
 def get_server_for_ip(ip: str) -> shellserver.CowrieServer | None:
@@ -52,7 +53,8 @@ class HoneyPotRealm:
         return shellserver.CowrieServer(self)
 
     def _evict_idle_servers(self) -> None:
-        excess = len(self._servers_by_ip) - MAX_SHARED_SERVERS
+        cap = min(MAX_CACHED_REALMS, MAX_SHARED_SERVERS)
+        excess = len(self._servers_by_ip) - cap
         if excess <= 0:
             return
         idle = [

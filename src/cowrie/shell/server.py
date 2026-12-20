@@ -138,11 +138,15 @@ class CowrieServer:
                 if os.path.getsize(realfile) == 0:
                     os.remove(realfile)
                     if fnode is not None and fnode[fs.A_REALFILE] == realfile:
-                        fnode[fs.A_REALFILE] = None
+                        fnode = self.fs._cow_path(destfile, follow_symlinks=False)
+                        if fnode is not None:
+                            fnode[fs.A_REALFILE] = None
                     continue
                 shasum, stored, duplicate = store_by_hash(realfile, download_path)
                 if fnode is not None and fnode[fs.A_REALFILE] == realfile:
-                    fnode[fs.A_REALFILE] = stored
+                    fnode = self.fs._cow_path(destfile, follow_symlinks=False)
+                    if fnode is not None:
+                        fnode[fs.A_REALFILE] = stored
             except FileNotFoundError:
                 continue
             except OSError as e:

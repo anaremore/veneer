@@ -1,4 +1,4 @@
-# Veneer multi-service honeypot stack.
+# Veneer multi-service honeypot stack (one unprivileged uid per role).
 #
 # Usage (from the repository root):
 #   veneer init --preset dgx-h100-8x
@@ -10,11 +10,41 @@
 # so the exposed surface always matches the persona. Paths below are relative to
 # this file's directory (the compose project directory).
 #
+# Role isolation:
+#   ssh      uid 10001  data/ssh    (rw)  runtime/ (ro, canaries.json masked)  emu socket
+#   beacon   uid 10002  data/beacon (rw)  runtime/ (ro, canaries/facts/ssh masked)
+#   elf-emu  uid 10003  NOTHING from the host: no runtime/, no data/, network_mode: none;
+#                       only the shared socket volume. ssh and elf-emu share the primary
+#                       gid 10010 (VENEER_SOCK_GID) purely to reach that socket.
+#
 # Optional host-side variables (e.g. in a .env file next to this file; never commit it):
 #   VENEER_HOST_RUNTIME  compiled runtime dir   (default: ../runtime, mounted read-only)
-#   VENEER_HOST_DATA     persistent data dir    (default: ../data, mounted read-write)
-#   VENEER_UID/GID       container user         (default: 10001, matches the image)
+#   VENEER_HOST_DATA     persistent data dir    (default: ../data; its ssh/ and beacon/
+#                        subdirectories are mounted read-write into the matching role only)
+#   VENEER_SSH_UID / VENEER_BEACON_UID / VENEER_EMU_UID / VENEER_SOCK_GID
+#                        container ids (default: 10001 / 10002 / 10003 / 10010; must match
+#                        the ids baked into the image, so pass them at build time too)
 #   VENEER_IMAGE         image tag              (default: veneer:local)
+#
+# EGRESS (docker does not filter container egress; do it on the host, once):
+#   The ssh and beacon services sit on dedicated bridges, br-veneer-ssh and
+#   br-veneer-bcn, so DOCKER-USER can match them by interface name (DOCKER-USER is
+#   evaluated before docker's own FORWARD rules and survives container restarts):
+#
+#     # beacon: never initiates anything (replies to published ports are ESTABLISHED)
+#     iptables -I DOCKER-USER -i br-veneer-bcn -m conntrack --ctstate NEW -j DROP
+#
+#     # ssh: allow DNS to your resolver(s), then refuse every non-global destination
+#     iptables -I DOCKER-USER -i br-veneer-ssh -d 10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,\
+#       169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,224.0.0.0/3 -j DROP
+#     iptables -I DOCKER-USER -i br-veneer-ssh -d <resolver-ip> -p udp --dport 53 -j ACCEPT
+#     iptables -I DOCKER-USER -i br-veneer-ssh -d <resolver-ip> -p tcp --dport 53 -j ACCEPT
+#     # (-I inserts at the top: list the ACCEPTs LAST so they end up first.) Add the
+#     # ip6tables equivalents (fc00::/7, fe80::/10, ::1, ::ffff:0:0/96, 64:ff9b::/96,
+#     # ff00::/8) if your docker daemon has ipv6 enabled. 169.254.169.254 and
+#     # 100.100.100.200 (cloud metadata) are covered by the ranges above.
+#   The bare-metal installer applies the same policy per uid with nftables
+#   (deploy/veneer-redirect.sh egress-up).
 
 name: veneer
 
@@ -22,8 +52,10 @@ x-veneer-build: &veneer-build
   context: ..
   dockerfile: docker/Dockerfile
   args:
-    VENEER_UID: ${VENEER_UID:-10001}
-    VENEER_GID: ${VENEER_GID:-10001}
+    VENEER_SSH_UID: ${VENEER_SSH_UID:-10001}
+    VENEER_BEACON_UID: ${VENEER_BEACON_UID:-10002}
+    VENEER_EMU_UID: ${VENEER_EMU_UID:-10003}
+    VENEER_SOCK_GID: ${VENEER_SOCK_GID:-10010}
 
 x-veneer-logging: &veneer-logging
   driver: json-file
@@ -40,14 +72,14 @@ x-veneer-healthcheck: &veneer-healthcheck
 
 x-veneer-env: &veneer-env
   VENEER_RUNTIME_DIR: /opt/veneer/runtime
-  VENEER_DATA_DIR: /opt/veneer/data
   VENEER_PROFILE: /opt/veneer/runtime/profile.json
   VENEER_SSH_CFG: /opt/veneer/runtime/ssh.cfg
 
 services:
-  # One-shot: make data/ writable by the unprivileged runtime user (veneer build
-  # creates it as the host user) and stage the persona's SSH host keys (0600, host-owned
-  # in runtime/) where that user can read them. Minimal capabilities, no network.
+  # One-shot: make each role's data tree writable by that role's unprivileged user only
+  # (veneer build creates data/ as the host user) and stage the persona's SSH host keys
+  # (0600, host-owned in runtime/) where ONLY the ssh user can read them. Minimal
+  # capabilities, no network. This is the only container that sees all of data/.
   data-init:
     image: ${VENEER_IMAGE:-veneer:local}
     build: *veneer-build
@@ -57,22 +89,25 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        D=/opt/veneer/data; R=/opt/veneer/runtime; O="$${VENEER_UID}:$${VENEER_GID}"
-        mkdir -p "$$D/log" "$$D/downloads" "$$D/tty" "$$D/.hostkeys"
-        chown "$$O" "$$D" "$$D/log" "$$D/downloads" "$$D/tty" "$$D/.hostkeys"
-        chmod 0750 "$$D"; chmod 0700 "$$D/.hostkeys"
-        rm -f "$$D"/.hostkeys/ssh_host_*
+        D=/opt/veneer/data; R=/opt/veneer/runtime
+        S="$${VENEER_SSH_UID}:$${VENEER_SSH_UID}"; B="$${VENEER_BEACON_UID}:$${VENEER_BEACON_UID}"
+        mkdir -p "$$D/ssh/log" "$$D/ssh/downloads" "$$D/ssh/tty" "$$D/ssh/.hostkeys" \
+                 "$$D/beacon/log" "$$D/beacon/downloads"
+        chown "$$S" "$$D/ssh" "$$D/ssh/log" "$$D/ssh/downloads" "$$D/ssh/tty" "$$D/ssh/.hostkeys"
+        chown "$$B" "$$D/beacon" "$$D/beacon/log" "$$D/beacon/downloads"
+        chmod 0700 "$$D/ssh" "$$D/beacon" "$$D/ssh/.hostkeys"; chmod 0711 "$$D"
+        rm -f "$$D"/ssh/.hostkeys/ssh_host_*
         for k in "$$R"/ssh_host_*; do
           [ -f "$$k" ] || continue
-          cp "$$k" "$$D/.hostkeys/"
+          cp "$$k" "$$D/ssh/.hostkeys/"
         done
-        if ls "$$D"/.hostkeys/ssh_host_* >/dev/null 2>&1; then
-          chown "$$O" "$$D"/.hostkeys/ssh_host_*
-          chmod 0600 "$$D"/.hostkeys/ssh_host_*
+        if ls "$$D"/ssh/.hostkeys/ssh_host_* >/dev/null 2>&1; then
+          chown "$$S" "$$D"/ssh/.hostkeys/ssh_host_*
+          chmod 0600 "$$D"/ssh/.hostkeys/ssh_host_*
         fi
     environment:
-      VENEER_UID: ${VENEER_UID:-10001}
-      VENEER_GID: ${VENEER_GID:-10001}
+      VENEER_SSH_UID: ${VENEER_SSH_UID:-10001}
+      VENEER_BEACON_UID: ${VENEER_BEACON_UID:-10002}
     volumes:
       - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
       - ${VENEER_HOST_DATA:-../data}:/opt/veneer/data:rw
@@ -94,17 +129,23 @@ services:
     build: *veneer-build
     restart: unless-stopped
     init: true
-    user: "${VENEER_UID:-10001}:${VENEER_GID:-10001}"
+    # uid veneer-ssh, primary gid veneer-sock (emulator socket only; owns no files).
+    user: "${VENEER_SSH_UID:-10001}:${VENEER_SOCK_GID:-10010}"
     entrypoint: ["python", "-u", "/opt/veneer/scripts/run_cowrie.py"]
     command: []
     environment:
       <<: *veneer-env
       VENEER_ROLE: ssh
-      VENEER_SSH_KEY_DIR: /opt/veneer/data/.hostkeys
+      VENEER_DATA_DIR: /opt/veneer/data/ssh
+      VENEER_SSH_KEY_DIR: /opt/veneer/data/ssh/.hostkeys
     volumes:
       - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
-      - ${VENEER_HOST_DATA:-../data}:/opt/veneer/data:rw
+      - ${VENEER_HOST_DATA:-../data}/ssh:/opt/veneer/data/ssh:rw
+      # Local-only audit file: this role never needs the canary registry.
+      - /dev/null:/opt/veneer/runtime/canaries.json:ro
       - elf-emu-sock:/run/cowrie-elf-emu
+    networks:
+      - ssh-net
     depends_on:
       data-init:
         condition: service_completed_successfully
@@ -119,6 +160,7 @@ services:
       - no-new-privileges:true
     pids_limit: 256
     mem_limit: 768m
+    cpus: 2.0
     healthcheck: *veneer-healthcheck
     logging: *veneer-logging
 
@@ -127,51 +169,62 @@ services:
     build: *veneer-build
     restart: unless-stopped
     init: true
-    user: "${VENEER_UID:-10001}:${VENEER_GID:-10001}"
+    user: "${VENEER_BEACON_UID:-10002}:${VENEER_BEACON_UID:-10002}"
     entrypoint:
       - python
       - -u
       - /opt/veneer/scripts/gpu_ai_beacon.py
       - --bind=0.0.0.0
       - --profile-file=/opt/veneer/runtime/profile.json
-      - --log=/opt/veneer/data/log/beacon.jsonl
+      - --log=/opt/veneer/data/beacon/log/beacon.jsonl
     command: []
     environment:
       <<: *veneer-env
       VENEER_ROLE: beacon
+      VENEER_DATA_DIR: /opt/veneer/data/beacon
     volumes:
       - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
-      - ${VENEER_HOST_DATA:-../data}:/opt/veneer/data:rw
+      - ${VENEER_HOST_DATA:-../data}/beacon:/opt/veneer/data/beacon:rw
+      # The beacon needs profile.json, persona.sqlite, fs.pickle, honeyfs/ and
+      # beacon/facts.json. Mask what it must never see: the canary registry, the full
+      # facts.json (carries canaries) and the ssh role view (ssh/facts.json).
+      - /dev/null:/opt/veneer/runtime/canaries.json:ro
+      - /dev/null:/opt/veneer/runtime/facts.json:ro
+    networks:
+      - beacon-net
     depends_on:
       data-init:
         condition: service_completed_successfully
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,nodev,size=32m
+      - /opt/veneer/runtime/ssh:ro,noexec,nosuid,nodev,size=4k
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
     mem_limit: 512m
+    cpus: 1.0
     healthcheck: *veneer-healthcheck
     logging: *veneer-logging
 
-  # Unicorn ELF emulator: no network at all, talks to ssh over a shared unix socket.
+  # Unicorn ELF emulator: no network, and NOTHING mounted from the host (no runtime/, no
+  # data/). It only shares the emulator socket volume with ssh. The daemon forks a fresh
+  # rlimit-ed worker per job; physical memory is capped here (mem_limit) because the
+  # emulator deliberately sets no RLIMIT_AS (Unicorn's JIT needs address space).
   elf-emu:
     image: ${VENEER_IMAGE:-veneer:local}
     build: *veneer-build
     restart: unless-stopped
     init: true
-    user: "${VENEER_UID:-10001}:${VENEER_GID:-10001}"
+    user: "${VENEER_EMU_UID:-10003}:${VENEER_SOCK_GID:-10010}"
     network_mode: none
     entrypoint: ["python", "-u", "/opt/veneer/scripts/elf_emu_daemon.py"]
     command: []
     environment:
-      <<: *veneer-env
       VENEER_ROLE: elf-emu
     volumes:
-      - ${VENEER_HOST_RUNTIME:-../runtime}:/opt/veneer/runtime:ro
       - elf-emu-sock:/run/cowrie-elf-emu
     read_only: true
     tmpfs:
@@ -186,11 +239,24 @@ services:
     healthcheck: *veneer-healthcheck
     logging: *veneer-logging
 
+networks:
+  # Dedicated, named bridges so host egress rules (see EGRESS above) can address each
+  # role by interface name instead of by a subnet that depends on docker's allocator.
+  ssh-net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-veneer-ssh
+  beacon-net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-veneer-bcn
+
 volumes:
-  # Ephemeral tmpfs shared between ssh and elf-emu for the emulator unix socket.
+  # Ephemeral tmpfs shared between ssh and elf-emu for the emulator unix socket. Owned by
+  # the emulator user, group veneer-sock (the ssh container's primary gid): 0770.
   elf-emu-sock:
     driver: local
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: "size=1m,mode=0770,uid=${VENEER_UID:-10001},gid=${VENEER_GID:-10001}"
+      o: "size=1m,mode=0770,uid=${VENEER_EMU_UID:-10003},gid=${VENEER_SOCK_GID:-10010}"

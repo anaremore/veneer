@@ -103,7 +103,7 @@ class Command_locate(HoneyPotCommand):
         stack = [(curdir, root)] if root is not None else []
         while stack and len(visited) < _MAX_DIRECTORIES:
             directory, node = stack.pop()
-            if id(node) in visited or not isinstance(node[fs.A_CONTENTS], list):
+            if id(node) in visited or not isinstance(node[fs.A_CONTENTS], (list, tuple)):
                 continue
             visited.add(id(node))
             subdirs = []

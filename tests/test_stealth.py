@@ -538,6 +538,94 @@ def test_beacon_cpu_profile_has_no_gpu_runtime(beacon: Any, tmp_path: Path) -> N
         srv.server_close()
     assert "NVIDIA-SMI has failed" in beacon._synthesize_nvidia_smi(["-q"])[0]
 
+@pytest.fixture(scope="module")
+def compiled_a100(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Any]]:
+    """A compiled non-default persona (gpu-infer-a100-4x): full runtime/ with persona.sqlite."""
+    from veneer.compiler import compile_persona
+
+    base = tmp_path_factory.mktemp("a100-runtime")
+    spec = load_persona(PRESETS_DIR / "gpu-infer-a100-4x.yaml")
+    spec.seed = "e" * 32
+    prof = compile_persona(spec, REPO_ROOT, base / "runtime", base / "data")
+    return base / "runtime", prof
+
+
+def test_beacon_serves_the_compiled_runtime_not_the_repo_honeyfs(
+    beacon: Any, compiled_a100: tuple[Path, dict[str, Any]]
+) -> None:
+    rt, prof = compiled_a100
+    facts = json.loads((rt / "beacon" / "facts.json").read_text(encoding="utf-8"))
+    beacon.load_profile_file(rt / "profile.json", strict=True)
+    state = beacon.state
+    assert rt.resolve() / "persona.sqlite" == state._HOST_FS_SQLITE
+    assert rt.resolve() / "honeyfs" == state._HONEYFS_ROOT
+    host, ip, admin = (prof["identity"][k] for k in ("hostname", "internal_ip", "admin_user"))
+    assert admin != "mladmin" and host != "dgx-h100-01"
+
+    hosts = beacon._synthesize_shell_reply("cat /etc/hosts")
+    assert host in hosts and ip in hosts and "dgx-h100-01" not in hosts
+    assert hosts.encode() == (rt / "honeyfs" / "etc" / "hosts").read_bytes().replace(b"\r\n", b"\n")
+    passwd = beacon._synthesize_shell_reply("cat /etc/passwd")
+    assert f"\n{admin}:" in passwd and "mladmin" not in passwd
+    assert prof["os"]["pretty_name"] in beacon._synthesize_shell_reply("cat /etc/os-release")
+    meminfo = beacon._synthesize_shell_reply("cat /proc/meminfo")
+    assert meminfo.encode() == (rt / "honeyfs" / "proc" / "meminfo").read_bytes().replace(b"\r\n", b"\n")
+    # Directory listings come from persona.sqlite (the GPU topology exists only in the VFS).
+    gpus = beacon._synthesize_shell_reply("ls /proc/driver/nvidia/gpus").split()
+    assert sorted(gpus) == sorted(d["pci_bus"] for d in prof["hardware"]["gpu"]["devices"])
+    assert admin in beacon._synthesize_shell_reply("ls /home").split()
+
+    # Keyed identifiers and monotonic uptime follow facts.json on every surface.
+    assert beacon._synthesize_shell_reply("cat /proc/sys/kernel/random/boot_id").strip() == facts["boot_id"]
+    up = float(beacon._synthesize_shell_reply("cat /proc/uptime").split()[0])
+    assert up >= prof["os"]["boot_offset"]
+    assert beacon._docker_engine_id() == facts["docker_engine_id"]
+    srv, port = _serve(beacon.DockerAPIHandler)
+    try:
+        info = json.loads(_get(port, "/info")[2])
+        assert info["ID"] == facts["docker_engine_id"] and info["Name"] == host
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    smi = "\n".join(beacon._synthesize_nvidia_smi(["-L"]))
+    assert re.findall(r"UUID: (GPU-[0-9a-f-]+)", smi) == facts["hardware"]["gpu_uuids"]
+
+
+def test_beacon_profile_file_fails_closed(beacon: Any, tmp_path: Path) -> None:
+    bare, _prof = _write_profile(tmp_path, "gpu-infer-a100-4x", "f" * 32)
+    before = dict(beacon.state._PROFILE)
+    with pytest.raises(ValueError, match="facts"):
+        beacon.load_profile_file(bare, strict=True)  # no compiled facts.json / persona.sqlite
+    assert before == beacon.state._PROFILE  # nothing half-loaded
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        beacon.load_profile_file(broken)
+    log = tmp_path / "log" / "beacon.jsonl"
+    for path in (bare, broken, tmp_path / "missing.json"):
+        assert beacon.main(["--profile-file", str(path), "--log", str(log)]) == 2
+
+
+def test_beacon_rejects_facts_from_another_build(
+    beacon: Any, compiled_a100: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    import shutil
+
+    rt = tmp_path / "rt"
+    shutil.copytree(compiled_a100[0], rt)
+    view = rt / "beacon" / "facts.json"
+    data = json.loads(view.read_text(encoding="utf-8"))
+    data["identity"]["hostname"] = "someone-elses-node"
+    view.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not belong"):
+        beacon.load_profile_file(rt / "profile.json")
+    (rt / "beacon" / "facts.json").unlink()
+    (rt / "facts.json").unlink()
+    (rt / "persona.sqlite").write_bytes(b"garbage")
+    with pytest.raises(ValueError):
+        beacon.load_profile_file(rt / "profile.json", strict=True)
+
+
 # --------------------------------------------------------------------------
 # SSH KEXINIT / HASSH-server alignment
 # --------------------------------------------------------------------------

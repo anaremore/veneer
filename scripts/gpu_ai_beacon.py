@@ -26,9 +26,10 @@ _ROOT = Path(__file__).resolve().parent.parent
 _SRC = str(_ROOT / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
-os.environ.setdefault("VENEER_ROOT", str(_ROOT))  # where honeyfs/ and etc/fs.pickle live
+os.environ.setdefault("VENEER_ROOT", str(_ROOT))  # legacy honeyfs/ root when no profile is loaded
 
 import veneer.beacon as _pkg  # noqa: E402
+from veneer.beacon import eventlog as _eventlog  # noqa: E402
 from veneer.beacon import state  # noqa: E402
 from veneer.beacon.server import main  # noqa: E402
 
@@ -47,12 +48,16 @@ class _ShimModule(types.ModuleType):
     def __setattr__(self, name: str, value: Any) -> None:
         if name in _STATE_NAMES:
             _DELETED.discard(name)
+            if name == "_LOG_PATH":
+                _eventlog.close_log()  # release the persistent descriptor on the old file
             setattr(state, name, value)
         else:
             super().__setattr__(name, value)
 
     def __delattr__(self, name: str) -> None:
         if name in _STATE_NAMES:
+            if name == "_LOG_PATH":
+                _eventlog.close_log()
             _DELETED.add(name)  # patch.__exit__ deletes, sees it gone, then setattr()s the original
         else:
             super().__delattr__(name)

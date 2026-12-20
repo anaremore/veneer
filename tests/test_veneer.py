@@ -954,8 +954,297 @@ def test_triage_admin_port_and_download_dir(monkeypatch) -> None:
     assert triage._admin_port() == "2222"
     monkeypatch.setenv("VENEER_ADMIN_SSH_PORT", "22022")
     assert triage._admin_port() == "22022"
-    assert "DOWNLOAD_DIR = '/opt/veneer/data/downloads'" in triage.REMOTE_SCRIPT
-    assert "DOWNLOAD_DIR = \"/x/'q\"" in triage.remote_script("/x/'q")
-    for bad in ("relative/dir", "/tmp/x\nPY\nrm -rf /"):
+    # SSH captures (both layouts) and the beacon's docker-load captures are scanned by default.
+    assert ("DOWNLOAD_DIRS = ['/opt/veneer/data/downloads', '/opt/veneer/data/ssh/downloads', "
+            "'/opt/veneer/data/beacon/downloads']") in triage.REMOTE_SCRIPT
+    assert "DOWNLOAD_DIRS = [\"/x/'q\"]" in triage.remote_script("/x/'q")
+    assert triage.download_dirs_from_env("") == list(triage.DEFAULT_DOWNLOAD_DIRS)
+    assert triage.download_dirs_from_env(" /a , /b ") == ["/a", "/b"]
+    assert "DOWNLOAD_DIRS = ['/a', '/b']" in triage.remote_script(["/a", "/b"])
+    for bad in ("relative/dir", "/tmp/x\nPY\nrm -rf /", ["/ok", "rel"], []):
         with pytest.raises(ValueError):
             triage.remote_script(bad)
+
+
+
+# --------------------------------------------------------------------------
+# Single source of truth: facts.json, persona.sqlite, parity gate
+# --------------------------------------------------------------------------
+
+
+def _walk_pickle(node: list, path: str = "/"):
+    yield path, node
+    if node[A_TYPE] == T_DIR:
+        for child in node[A_CONTENTS]:
+            yield from _walk_pickle(child, path.rstrip("/") + "/" + str(child[0]))
+
+
+def test_persona_sqlite_round_trips_fs_pickle_lazily(compiled_presets) -> None:
+    import sqlite3
+
+    from veneer.runtime.vfs_sqlite import SQLiteVFS
+
+    rt, prof = compiled_presets["gpu-infer-a100-4x"]
+    tree = load_fs_pickle(rt / "fs.pickle")
+    nodes = dict(_walk_pickle(tree))
+    with SQLiteVFS(rt / "persona.sqlite") as vfs:
+        assert vfs.node_count() == len(nodes)
+        for vpath in ("/etc/passwd", "/etc/hosts", "/proc/meminfo", "/dev/nvidia0", "/root"):
+            want = nodes[vpath]
+            got = vfs.get_node(vpath)
+            assert got is not None, vpath
+            assert (got.type, got.mode, got.uid, got.gid, got.size, got.ctime) == (
+                want[A_TYPE], want[A_MODE], want[2], want[A_GID], want[4], want[A_CTIME]), vpath
+            if want[A_TYPE] == T_FILE:
+                assert vfs.read_file(vpath) == want[A_CONTENTS]
+        assert vfs.read_file("/etc/hostname") == (prof["identity"]["hostname"] + "\n").encode()
+        assert vfs.read_file("/etc/hostname", max_bytes=3) == prof["identity"]["hostname"][:3].encode()
+        assert [n.name for n in vfs.listdir("/etc")] == sorted(str(c[0]) for c in nodes["/etc"][A_CONTENTS])
+        assert vfs.isdir("/proc/driver/nvidia/gpus") and not vfs.isdir("/etc/passwd")
+        assert vfs.read_file("/etc") is None and vfs.read_file("/nope") is None
+        assert not vfs.exists("/etc/passwd/x") and vfs.get_node("/no/such") is None
+        # Symlinks resolve inside the virtual tree (/dev/stdin -> /proc/self/fd/0 is dangling).
+        link = vfs.get_node("/dev/rtc")
+        assert link is not None and link.is_link and vfs.get_node("/dev/rtc", follow=True).name == "rtc0"
+        assert vfs.get_node("/dev/stdin", follow=True) is None
+        # The connection is read-only: nothing can be written through a reader.
+        with pytest.raises(sqlite3.OperationalError):
+            vfs._conn.execute("DELETE FROM nodes")
+    conn = sqlite3.connect(rt / "persona.sqlite")
+    try:
+        ddl = " ".join(r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE type='table'"))
+    finally:
+        conn.close()
+    assert ddl.count("WITHOUT ROWID") == 2 and "data BLOB" in ddl
+
+
+def test_write_vfs_sqlite_skips_hostile_names(tmp_path: Path) -> None:
+    from veneer.runtime.vfs_sqlite import SQLiteVFS, write_vfs_sqlite
+
+    tree = ["/", T_DIR, 0, 0, 4096, 0o40755, 1, [
+        ["etc", T_DIR, 0, 0, 4096, 0o40755, 1, [["x", T_FILE, 0, 0, 2, 0o100644, 1, b"hi", None, None]]],
+        ["..", T_DIR, 0, 0, 4096, 0o40755, 1, []],
+        ["a/b", T_FILE, 0, 0, 1, 0o100644, 1, b"z", None, None],
+        ["meta", T_FILE, 0, 0, 99, 0o100644, 1, b"", None, None],  # size without contents
+    ]]
+    assert write_vfs_sqlite(tree, tmp_path / "v.sqlite") == 4
+    with SQLiteVFS(tmp_path / "v.sqlite") as vfs:
+        assert [n.name for n in vfs.listdir("/")] == ["etc", "meta"]
+        assert vfs.read_file("/etc/x") == b"hi" and vfs.read_file("/etc/../etc/x") == b"hi"
+        assert vfs.read_file("/meta") is None  # metadata-only entries never read as empty files
+    (tmp_path / "junk.sqlite").write_bytes(b"not a database at all")
+    with pytest.raises(ValueError):
+        SQLiteVFS(tmp_path / "junk.sqlite")
+    with pytest.raises(FileNotFoundError):
+        SQLiteVFS(tmp_path / "missing.sqlite")
+
+
+def test_identifiers_are_keyed_and_uptime_is_monotonic() -> None:
+    import hashlib
+    import hmac
+    import uuid
+
+    from veneer.runtime import facts
+
+    assert facts.hmac_hex("s3cret", "boot_id") == hmac.new(b"s3cret", b"boot_id", hashlib.sha256).hexdigest()
+    assert len(facts.hmac_hex("s", "x", 100)) == 100 and facts.hmac_hex("s", "x", 100)[:64] == facts.hmac_hex("s", "x")
+    with pytest.raises(ValueError):
+        facts.hmac_hex("", "boot_id")  # identifiers are never derived unkeyed
+
+    bid = facts.boot_id("seed-a")
+    parsed = uuid.UUID(bid)
+    assert parsed.version == 4 and parsed.variant == uuid.RFC_4122 and str(parsed) == bid
+    assert bid == facts.boot_id("seed-a") != facts.boot_id("seed-b")
+    eid = facts.docker_engine_id("seed-a")
+    assert re.fullmatch(r"[0-9A-F]{4}(?::[0-9A-F]{4}){11}", eid)
+    assert eid != facts.docker_engine_id("seed-b")
+    host = "dgx-h100-01"
+    for unkeyed in (hashlib.md5(host.encode()).hexdigest(), hashlib.sha256(host.encode()).hexdigest()):
+        assert unkeyed[:8] not in bid.replace("-", "") and unkeyed[:8].upper() not in eid.replace(":", "")
+
+    start = 1000.0
+    assert facts.uptime_seconds(500, now=start + 7.5, started=start) == 507.5
+    assert facts.uptime_seconds(500, now=start + 3 * 86400, started=start) == 500 + 3 * 86400  # no daily wrap
+    assert facts.uptime_seconds(500, now=start - 10, started=start) == 500  # never below the offset
+    a = facts.uptime_seconds(42)
+    assert facts.uptime_seconds(42) >= a >= 42
+
+
+def test_compiled_facts_views_ports_env_and_ssh_cfg(compiled_presets) -> None:
+    from veneer.runtime.facts import PersonaFacts, boot_id, docker_engine_id
+
+    rt, prof = compiled_presets["gpu-infer-a100-4x"]
+    full = PersonaFacts.load(rt / "facts.json")
+    assert full == PersonaFacts.from_profile(prof) == PersonaFacts.load(rt / "profile.json")
+    assert full.boot_id == boot_id(prof["seed"]) and full.docker_engine_id == docker_engine_id(prof["seed"])
+    assert full.gpu_uuids == tuple(d["uuid"] for d in prof["hardware"]["gpu"]["devices"])
+    assert full.boot_offset == prof["os"]["boot_offset"] and full.hostname == prof["identity"]["hostname"]
+
+    ssh_view = json.loads((rt / "ssh" / "facts.json").read_text(encoding="utf-8"))
+    beacon_view = json.loads((rt / "beacon" / "facts.json").read_text(encoding="utf-8"))
+    assert ssh_view["role"] == "ssh" and beacon_view["role"] == "beacon"
+    assert ssh_view["canaries"] == prof["canaries"] and set(ssh_view["ssh_host_keys"]) == {"rsa", "ecdsa", "ed25519"}
+    assert "canaries" not in beacon_view and "ssh_host_keys" not in beacon_view
+    blob = json.dumps(ssh_view)
+    assert "PRIVATE KEY" not in blob and prof["canaries"]["aws_secret_key"] not in json.dumps(beacon_view)
+    with pytest.raises(ValueError):  # identifiers must be the seed's
+        PersonaFacts.from_dict({**beacon_view, "boot_id": boot_id("someone-else")})
+
+    env = dict(line.split("=", 1) for line in (rt / "ports.env").read_text(encoding="utf-8").splitlines()
+               if line and not line.startswith("#"))
+    assert env == {
+        "VENEER_SSH_PORT": str(prof["services"]["ssh"]["listen_port"]),
+        "VENEER_BEACON_PORTS": ",".join(map(str, prof["services"]["beacon_ports"])),
+        "VENEER_BEACON_ENABLED": "true" if prof["services"]["beacon_ports"] else "false",
+    }
+    cfg = (rt / "ssh.cfg").read_text(encoding="utf-8")
+    assert "contents_path" not in cfg  # fs.pickle / persona.sqlite embed every honeyfs file
+    assert f"filesystem = {(rt / 'fs.pickle').resolve().as_posix()}" in cfg
+
+
+def test_verify_parity_passes_and_catches_drift(compiled_presets, tmp_path: Path) -> None:
+    from veneer.beacon import state as beacon_state
+    from veneer.verifier import verify_parity
+
+    src, prof = compiled_presets["gpu-infer-a100-4x"]
+    rt = tmp_path / "rt"
+    shutil.copytree(src, rt)
+    before = (beacon_state._PROFILE, beacon_state._HOST_FS_SQLITE, beacon_state._HONEYFS_ROOT)
+    from veneer.runtime.vfs_sqlite import SQLiteVFS
+
+    caller_db = SQLiteVFS(src / "persona.sqlite")
+    beacon_state._HOST_FS_DB = caller_db
+    try:
+        assert verify_parity(rt) == []
+        assert beacon_state._HOST_FS_DB is caller_db and caller_db.exists("/etc/hosts")  # still open
+    finally:
+        beacon_state._HOST_FS_DB = None
+        caller_db.close()
+    assert verify_runtime(rt).ok
+    # Verification never leaves the in-process beacon pointed at the checked runtime.
+    assert before == (beacon_state._PROFILE, beacon_state._HOST_FS_SQLITE, beacon_state._HONEYFS_ROOT)
+
+    hosts = rt / "honeyfs" / "etc" / "hosts"
+    original = hosts.read_bytes()
+    hosts.write_bytes(original.replace(prof["identity"]["hostname"].encode(), b"dgx-h100-01"))
+    assert any("honeyfs /etc/hosts differs from persona.sqlite" in p for p in verify_parity(rt))
+    hosts.write_bytes(original)
+
+    view_path = rt / "beacon" / "facts.json"
+    view = json.loads(view_path.read_text(encoding="utf-8"))
+    view_path.write_text(json.dumps({**view, "canaries": {"vllm_api_key": "x"}}), encoding="utf-8")
+    assert any("exposes canaries" in p for p in verify_parity(rt))
+    view["hardware"]["gpu_uuids"] = view["hardware"]["gpu_uuids"][:2]
+    view["hardware"]["gpu_count"] = 2
+    view_path.write_text(json.dumps(view), encoding="utf-8")
+    assert any("beacon/facts.json differs" in p for p in verify_parity(rt))
+    view_path.write_text(json.dumps({**view, "boot_id": "00000000-0000-4000-8000-000000000000"}), encoding="utf-8")
+    assert any("facts do not load" in p for p in verify_parity(rt))
+
+    (rt / "persona.sqlite").unlink()
+    assert verify_parity(rt) == ["missing compiled artifact(s): persona.sqlite"]
+    report = verify_runtime(rt)
+    assert not report.ok and any(e.startswith("Parity drift:") for e in report.errors)
+
+
+def test_cli_beacon_and_emu_delegate(monkeypatch) -> None:
+    import types
+
+    import veneer.beacon.server as beacon_server
+    import veneer.cli as cli
+
+    seen: dict[str, list[str]] = {}
+    monkeypatch.setattr(beacon_server, "main", lambda argv=None: seen.setdefault("beacon", argv) and 0)
+    assert cli_main(["beacon", "--profile-file", "runtime/profile.json", "--ports", "9400"]) == 0
+    assert seen["beacon"] == ["--profile-file", "runtime/profile.json", "--ports", "9400"]
+
+    fake = types.SimpleNamespace(main=lambda: seen.setdefault("emu", list(sys.argv)) and None)
+    monkeypatch.setattr(cli, "_load_elf_emu", lambda: fake)
+    argv_before = list(sys.argv)
+    assert cli_main(["emu", "--socket", "/run/veneer/emu.sock"]) == 0
+    assert seen["emu"] == ["elf_emu_daemon", "--socket", "/run/veneer/emu.sock"]
+    assert sys.argv == argv_before
+
+
+def test_fleet_digest_resumes_from_inode_offset_watermarks(tmp_path: Path) -> None:
+    digest = _load_script("fleet_digest")
+    log_dir = tmp_path / "log"
+    log_dir.mkdir()
+    beacon_log = log_dir / "beacon.jsonl"
+    cowrie_log = log_dir / "cowrie.json"
+
+    def beacon_ev(n: int, ts: str = "2026-12-01T00:00:00.000000Z") -> bytes:
+        return b"".join(
+            json.dumps({"timestamp": ts, "src_ip": f"198.51.100.{i % 200 + 1}", "service": "dcgm_9400",
+                        "path": "/metrics"}).encode() + b"\n" for i in range(n))
+
+    def cowrie_ev(n: int) -> bytes:
+        return b"".join(
+            json.dumps({"timestamp": "2026-12-01T00:00:00.000000Z", "eventid": "cowrie.login.failed",
+                        "src_ip": "203.0.113.9"}).encode() + b"\n" for _ in range(n))
+
+    beacon_log.write_bytes(beacon_ev(5))
+    cowrie_log.write_bytes(cowrie_ev(3))
+    opts = {"log_dir": str(log_dir), "services": []}
+    since = "2020-01-01T00:00:00"
+
+    def run(offsets):
+        _name, res = digest._query_local("n1", since, ["127.0.0.1"], [], opts, offsets)
+        assert "error" not in res, res
+        return res
+
+    def offset(res: dict, path: Path) -> int:
+        # Keys are the sensor's own path spelling (the remote side joins with "/").
+        return next(v[1] for k, v in res["offsets"].items() if Path(k) == path)
+
+    first = run({})
+    assert (first["beacon"]["total"], first["ssh"]["failed"]) == (5, 3)
+    offs = first["offsets"]
+    assert offset(first, beacon_log) == beacon_log.stat().st_size
+    assert offset(first, cowrie_log) == cowrie_log.stat().st_size
+
+    # New lines plus a half-written one: only complete new lines count; the partial waits.
+    with beacon_log.open("ab") as f:
+        f.write(beacon_ev(2) + b'{"timestamp": "2026-12-01T00:00:01')
+    with cowrie_log.open("ab") as f:
+        f.write(cowrie_ev(1))
+    second = run(offs)
+    assert (second["beacon"]["total"], second["ssh"]["failed"]) == (2, 1)
+    assert offset(second, beacon_log) < beacon_log.stat().st_size
+    # Events past the run's cutoff are left for later: the watermark stops before them.
+    with beacon_log.open("ab") as f:
+        f.write(b'", "src_ip": "198.51.100.7"}\n' + beacon_ev(1, ts="2999-01-01T00:00:00.000000Z"))
+    third = run(second["offsets"])
+    assert third["beacon"]["total"] == 1
+    assert offset(third, beacon_log) < beacon_log.stat().st_size
+
+    # Without watermarks (e.g. --since 24h) every log is parsed from byte 0 again.
+    assert run(None)["beacon"]["total"] == 8
+
+    # Rotation: a new file at the same path (new inode) restarts at byte 0; the renamed old
+    # file resumes from its inode's watermark instead of being re-parsed.
+    rotated = log_dir / "beacon.jsonl.1"
+    beacon_log.replace(rotated)
+    beacon_log.write_bytes(beacon_ev(4))
+    fourth = run(third["offsets"])
+    assert fourth["beacon"]["total"] == 4
+    assert offset(fourth, beacon_log) == beacon_log.stat().st_size
+    assert offset(fourth, rotated) == rotated.stat().st_size - len(beacon_ev(1))
+
+    # A truncated log (offset beyond its size) is re-read from the start.
+    cowrie_log.write_bytes(cowrie_ev(2))
+    assert run(fourth["offsets"])["ssh"]["failed"] == 2
+
+
+def test_fleet_digest_saves_offsets_in_state(tmp_path: Path) -> None:
+    digest = _load_script("fleet_digest")
+    state: dict = {}
+    data = {"latest_ts": "2026-12-01T00:00:00", "offsets": {"/opt/veneer/data/log/beacon.jsonl": [7, 99]},
+            "ssh": {"new_files": [], "logins": 0, "failed": 0, "elf_emus": []},
+            "beacon": {"total": 0, "docker_loads": [], "canary_hits": []}}
+    digest._save_state(tmp_path / "s.json", state, {"n1": data, "n2": {"error": "x"}}, set(), accumulate=True)
+    saved = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert saved["offsets"] == {"n1": {"/opt/veneer/data/log/beacon.jsonl": [7, 99]}}
+    payload = json.loads(digest._remote_payload("x", [], [], {}, saved["offsets"]["n1"]))
+    assert payload["use_offsets"] is True and payload["offsets"] == saved["offsets"]["n1"]
+    assert json.loads(digest._remote_payload("x", [], [], {}))["use_offsets"] is False

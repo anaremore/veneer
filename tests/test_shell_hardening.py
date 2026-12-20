@@ -7,11 +7,18 @@ synthesis. Skipped when the interpreter running pytest has no Twisted."""
 
 from __future__ import annotations
 
+import builtins
 import errno
+import hashlib
+import hmac
 import os
+import re
+import stat
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -25,8 +32,9 @@ os.environ["COWRIE_HONEYPOT_DOWNLOAD_PATH"] = tempfile.gettempdir()
 os.environ["COWRIE_SHELL_FILESYSTEM"] = str(REPO_ROOT / "src/cowrie/data/fs.pickle")
 
 from twisted.internet.protocol import connectionDone  # noqa: E402
+from twisted.internet.task import Clock  # noqa: E402
 
-from cowrie.core import auth  # noqa: E402
+from cowrie.core import artifact, auth, honeyfs  # noqa: E402
 from cowrie.core.config import CowrieConfig  # noqa: E402
 from cowrie.insults import insults  # noqa: E402
 from cowrie.shell import (  # noqa: E402
@@ -37,6 +45,7 @@ from cowrie.shell import (  # noqa: E402
     fs,
     honeypot,
     pipe,
+    procfs,
     protocol,
     pwd,
     realm,
@@ -47,6 +56,7 @@ from cowrie.shell.protocol import (  # noqa: E402
     HoneyPotExecProtocol,
     HoneyPotInteractiveProtocol,
 )
+from cowrie.ssh import factory as ssh_factory  # noqa: E402
 from cowrie.test.eventcapture import CaptureSink, make_exec_transport  # noqa: E402
 from cowrie.test.fake_bash import FakeContext  # noqa: E402
 from cowrie.test.fake_server import FakeAvatar, FakeServer  # noqa: E402
@@ -379,7 +389,9 @@ class _StubServer:
 class BoundedCacheTests(unittest.TestCase):
     def test_realm_evicts_only_idle_servers(self) -> None:
         r = realm.HoneyPotRealm()
+        self.assertEqual(realm.MAX_CACHED_REALMS, 512)
         with (
+            patch.object(realm, "MAX_CACHED_REALMS", 2),
             patch.object(realm, "MAX_SHARED_SERVERS", 2),
             patch.object(realm.shellserver, "CowrieServer", _StubServer),
             patch.object(realm.CowrieConfig, "getboolean", return_value=True),
@@ -388,7 +400,27 @@ class BoundedCacheTests(unittest.TestCase):
             busy.active_sessions = 1
             r._server_for_client("198.51.100.1")
             r._server_for_client("203.0.113.1")
-        self.assertEqual(list(r._servers_by_ip), [realm.client_instance_key(ip) for ip in ("192.0.2.1", "203.0.113.1")])
+        self.assertEqual(
+            list(r._servers_by_ip),
+            [realm.client_instance_key(ip) for ip in ("192.0.2.1", "203.0.113.1")],
+        )
+
+    def test_realm_lru_refreshes_on_revisit(self) -> None:
+        r = realm.HoneyPotRealm()
+        with (
+            patch.object(realm, "MAX_CACHED_REALMS", 2),
+            patch.object(realm.shellserver, "CowrieServer", _StubServer),
+            patch.object(realm.CowrieConfig, "getboolean", return_value=True),
+        ):
+            r._server_for_client("192.0.2.1")
+            r._server_for_client("198.51.100.1")
+            # Revisit first IP so it becomes MRU; second IP becomes LRU.
+            r._server_for_client("192.0.2.1")
+            r._server_for_client("203.0.113.1")
+        self.assertEqual(
+            list(r._servers_by_ip),
+            [realm.client_instance_key(ip) for ip in ("192.0.2.1", "203.0.113.1")],
+        )
 
     def test_ip_passwords_are_bounded(self) -> None:
         self.addCleanup(auth.clear_ip_passwords)
@@ -446,6 +478,292 @@ class SFTPSetAttrsTests(unittest.TestCase):
                     handle.writeChunk(offset, data)
                 handle.sftpserver.fs.lseek.assert_not_called()
                 handle.sftpserver.fs.write.assert_not_called()
+
+
+class SpineCowVFSTests(unittest.TestCase):
+    def test_read_only_sessions_share_immutable_tuple_base(self) -> None:
+        fs_a = fs.HoneyPotFilesystem("linux-x64-lsb", "/root")
+        fs_b = fs.HoneyPotFilesystem("linux-x64-lsb", "/root")
+        self.assertIsInstance(fs_a.fs, tuple)
+        self.assertIs(fs_a.fs, fs_b.fs)
+        self.assertFalse(fs_a._private_fs)
+        with self.assertRaises(TypeError):
+            fs_a.fs[fs.A_CTIME] = 0  # type: ignore[index]
+
+    def test_spine_cow_copies_only_mutated_spine_and_isolates_sessions(self) -> None:
+        base = honeyfs.get_tree()
+        fs_a = fs.HoneyPotFilesystem("linux-x64-lsb", "/root")
+        fs_b = fs.HoneyPotFilesystem("linux-x64-lsb", "/root")
+        base_usr = fs_a.getfile("/usr", follow_symlinks=False)
+        base_etc = fs_a.getfile("/etc", follow_symlinks=False)
+
+        self.assertTrue(fs_a.mkfile("/tmp/session_a.txt", 0, 0, 5, stat.S_IFREG | 0o644))
+        fs_a.mkdir("/tmp/sub_a", 0, 0, 4096, stat.S_IFDIR | 0o755)
+        fs_a.chmod("/tmp/session_a.txt", 0o600)
+        fs_a.update_size("/tmp/session_a.txt", 42)
+        fs_a.rename("/tmp/session_a.txt", "/tmp/renamed_a.txt")
+
+        # Only the mutated spine (/, /tmp) was thawed; untouched subtrees remain shared tuples.
+        self.assertIsInstance(fs_a.fs, list)
+        self.assertIsInstance(fs_a.getfile("/tmp", follow_symlinks=False), list)
+        self.assertIs(fs_a.getfile("/usr", follow_symlinks=False), base_usr)
+        self.assertIs(fs_a.getfile("/etc", follow_symlinks=False), base_etc)
+        self.assertIsInstance(fs_a.getfile("/usr", follow_symlinks=False), tuple)
+
+        # Shared base and sibling session remain completely isolated.
+        self.assertIs(fs_b.fs, base)
+        self.assertFalse(fs_b.exists("/tmp/renamed_a.txt"))
+        self.assertFalse(fs_b.exists("/tmp/sub_a"))
+
+        fs_b.mkfile("/tmp/session_b.txt", 0, 0, 3, stat.S_IFREG | 0o644)
+        self.assertFalse(fs_a.exists("/tmp/session_b.txt"))
+        self.assertTrue(fs_b.exists("/tmp/session_b.txt"))
+
+        fs_a.remove("/tmp/renamed_a.txt")
+        self.assertFalse(fs_a.exists("/tmp/renamed_a.txt"))
+        self.assertTrue(fs_b.exists("/tmp/session_b.txt"))
+
+    def test_persona_sqlite_loads_into_immutable_tuple_tree(self) -> None:
+        from veneer.runtime.vfs_sqlite import write_vfs_sqlite
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "persona.sqlite"
+            payload = b"persona-host-01\n"
+            mini_tree = [
+                "/", fs.T_DIR, 0, 0, 4096, stat.S_IFDIR | 0o755, 1700000000,
+                [
+                    [
+                        "etc", fs.T_DIR, 0, 0, 4096, stat.S_IFDIR | 0o755, 1700000000,
+                        [
+                            [
+                                "hostname", fs.T_FILE, 0, 0, len(payload),
+                                stat.S_IFREG | 0o644, 1700000000, payload, None, None,
+                            ],
+                        ],
+                        None, None,
+                    ],
+                ],
+                None, None,
+            ]
+            write_vfs_sqlite(mini_tree, db_path)
+
+            orig_fs = os.environ.get("COWRIE_SHELL_FILESYSTEM")
+            try:
+                os.environ["COWRIE_SHELL_FILESYSTEM"] = str(Path(tmpdir) / "fs.pickle")
+                honeyfs.clear_tree_cache()
+                vfs = fs.HoneyPotFilesystem("linux-x64-lsb", "/root")
+                self.assertIsInstance(vfs.fs, tuple)
+                self.assertEqual(vfs.file_contents("/etc/hostname"), payload)
+            finally:
+                if orig_fs is not None:
+                    os.environ["COWRIE_SHELL_FILESYSTEM"] = orig_fs
+                honeyfs.clear_tree_cache()
+
+
+class AuthHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        auth.clear_auth_cache()
+        self.addCleanup(auth.clear_auth_cache)
+
+    def test_userdb_singleton_cache_and_mtime_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            userdb_file = Path(tmpdir) / "userdb.txt"
+            userdb_file.write_text("root:x:firstpass\n", encoding="ascii")
+            old_etc = CowrieConfig.get("honeypot", "etc_path", fallback="")
+            CowrieConfig.set("honeypot", "etc_path", tmpdir)
+            try:
+                first = auth.get_auth_instance(auth.UserDB)
+                second = auth.get_auth_instance(auth.UserDB)
+                self.assertIs(first, second)
+                self.assertTrue(first.checklogin(b"root", b"firstpass", "192.0.2.1"))
+
+                userdb_file.write_text("root:x:secondpassword\n", encoding="ascii")
+                third = auth.get_auth_instance(auth.UserDB)
+                self.assertIsNot(first, third)
+                self.assertTrue(third.checklogin(b"root", b"secondpassword", "192.0.2.1"))
+                self.assertFalse(third.checklogin(b"root", b"firstpass", "192.0.2.1"))
+            finally:
+                CowrieConfig.set("honeypot", "etc_path", old_etc)
+
+    def test_authrandom_singleton_lru_salted_digests_and_debounced_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            old_state = CowrieConfig.get("honeypot", "state_path", fallback=".")
+            old_params = CowrieConfig.get("honeypot", "auth_class_parameters", fallback="2,5,10")
+            CowrieConfig.set("honeypot", "state_path", tmpdir)
+            CowrieConfig.set("honeypot", "auth_class_parameters", "2,2,10")
+            clock = Clock()
+            clock.running = True  # type: ignore[attr-defined]
+            clock.addSystemEventTrigger = MagicMock()  # type: ignore[attr-defined]
+            try:
+                with (
+                    patch.object(auth, "reactor", clock),
+                    patch.object(auth, "MAX_TRACKED_SUBNETS", 3),
+                ):
+                    ar1 = auth.get_auth_instance(auth.AuthRandom)
+                    ar2 = auth.get_auth_instance(auth.AuthRandom)
+                    self.assertIs(ar1, ar2)
+
+                    # Subnet 1 fails once (stored as salted SHA-256, not plaintext), then succeeds.
+                    self.assertFalse(ar1.checklogin(b"root", b"secret-attempt-1", "198.51.100.1"))
+                    tried = ar1.uservar["198.51.100.1"]["tried"]
+                    self.assertEqual(len(tried), 1)
+                    self.assertNotIn("secret-attempt-1", tried[0])
+                    self.assertRegex(tried[0], r"^[0-9a-f]{64}$")
+                    # Replaying same password does not advance attempt counter.
+                    self.assertFalse(ar1.checklogin(b"root", b"secret-attempt-1", "198.51.100.1"))
+                    self.assertTrue(ar1.checklogin(b"root", b"secret-win", "198.51.100.1"))
+
+                    # Flood 4 unauthenticated subnets past MAX_TRACKED_SUBNETS=3.
+                    for octet in range(1, 5):
+                        ar1.checklogin(b"root", b"probe-pw", f"203.0.113.{octet}")
+
+                    tracked = [k for k in ar1.uservar if k not in auth._META_KEYS]
+                    self.assertEqual(len(tracked), 3)
+                    # Successful subnet is preserved while oldest failing subnets are evicted.
+                    self.assertIn("198.51.100.1", ar1.uservar)
+                    self.assertNotIn("203.0.113.1", ar1.uservar)
+
+                    # Debounced checkpoint: no file written until interval elapses.
+                    state_file = Path(tmpdir) / "auth_random.json"
+                    self.assertFalse(state_file.exists())
+                    self.assertEqual(len(clock.getDelayedCalls()), 1)
+
+                    clock.advance(auth.CHECKPOINT_INTERVAL)
+                    self.assertTrue(state_file.exists())
+                    self.assertFalse(ar1._dirty)
+            finally:
+                CowrieConfig.set("honeypot", "state_path", old_state)
+                CowrieConfig.set("honeypot", "auth_class_parameters", old_params)
+
+
+class StreamingArtifactTests(unittest.TestCase):
+    def test_artifact_incremental_sha256_skips_disk_reread(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            payload = b"chunk-1-" + b"A" * 4096 + b"-chunk-2"
+            expected = hashlib.sha256(payload).hexdigest()
+            with (
+                patch.object(artifact.Artifact, "artifactDir", tmpdir),
+                patch.object(artifact.Artifact, "idle_timeout", 0),
+                patch.object(artifact.Artifact, "open_artifacts", set()),
+            ):
+                a = artifact.Artifact("streamed.bin")
+                a.write(payload[:128])
+                a.write(payload[128:])
+
+                real_open = builtins.open
+                read_opens: list[str] = []
+
+                def spy_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                    if "r" in mode and str(file) == a.tempFilename:
+                        read_opens.append(str(file))
+                    return real_open(file, mode, *args, **kwargs)
+
+                with patch.object(builtins, "open", side_effect=spy_open):
+                    res = a.close()
+
+                self.assertEqual(read_opens, [])
+                self.assertIsNotNone(res)
+                self.assertEqual(a.shasum, expected)
+                self.assertFalse(a.duplicate)
+                self.assertEqual(Path(a.shasumFilename).read_bytes(), payload)
+
+                # Duplicate upload also streams hash and deduplicates cleanly.
+                b = artifact.Artifact("streamed-dup.bin")
+                b.write(payload)
+                b.close()
+                self.assertEqual(b.shasum, expected)
+                self.assertTrue(b.duplicate)
+
+
+class MaxStartupsTests(unittest.TestCase):
+    def test_per_subnet_preauth_cap_and_release_on_auth_or_disconnect(self) -> None:
+        factory = ssh_factory.CowrieSSHFactory("shell", None)
+        factory.max_startups_start = 10
+        factory.max_startups_rate = 30
+        factory.max_startups_full = 100
+        factory.max_startups_per_subnet = 4
+
+        admitted = []
+        for octet in range(1, 5):
+            proto = factory.buildProtocol(SimpleNamespace(host=f"203.0.113.{octet}", port=50000 + octet))
+            self.assertIsNotNone(proto)
+            admitted.append(proto)
+
+        # 5th concurrent pre-auth connection from same /24 is dropped.
+        self.assertIsNone(factory.buildProtocol(SimpleNamespace(host="203.0.113.5", port=50005)))
+        # A different /24 is still admitted.
+        other = factory.buildProtocol(SimpleNamespace(host="198.51.100.1", port=50006))
+        self.assertIsNotNone(other)
+        self.assertEqual(factory._preauth_total, 5)
+
+        # Auth completion (setService ssh-connection) releases one pre-auth slot idempotently.
+        admitted[0].setTimeout = MagicMock()
+        admitted[0].transport = MagicMock()
+        admitted[0].outgoingCompressionType = b"none"
+        admitted[0].incomingCompressionType = b"none"
+        with patch("twisted.conch.ssh.transport.SSHServerTransport.setService"):
+            admitted[0].setService(SimpleNamespace(name=b"ssh-connection"))
+        self.assertEqual(factory._preauth_total, 4)
+        # Subsequent disconnect does not double-decrement.
+        with patch("twisted.conch.ssh.transport.SSHServerTransport.connectionLost"):
+            admitted[0].connectionLost(connectionDone)
+        self.assertEqual(factory._preauth_total, 4)
+
+        # Now 203.0.113.5 can connect again.
+        retry = factory.buildProtocol(SimpleNamespace(host="203.0.113.5", port=50007))
+        self.assertIsNotNone(retry)
+
+        # Disconnecting a pre-auth transport releases its slot cleanly.
+        admitted[1].setTimeout = MagicMock()
+        admitted[1].transport = MagicMock()
+        with patch("twisted.conch.ssh.transport.SSHServerTransport.connectionLost"):
+            admitted[1].connectionLost(connectionDone)
+        self.assertEqual(factory._preauth_by_subnet["203.0.113.0/24"], 3)
+
+    def test_max_startups_full_limit_drops_connections(self) -> None:
+        factory = ssh_factory.CowrieSSHFactory("shell", None)
+        factory.max_startups_start = 2
+        factory.max_startups_rate = 30
+        factory.max_startups_full = 2
+        factory.max_startups_per_subnet = 4
+
+        self.assertIsNotNone(factory.buildProtocol(SimpleNamespace(host="192.0.2.1", port=1)))
+        self.assertIsNotNone(factory.buildProtocol(SimpleNamespace(host="198.51.100.1", port=2)))
+        self.assertIsNone(factory.buildProtocol(SimpleNamespace(host="203.0.113.1", port=3)))
+
+
+class KeyedBootIdTests(unittest.TestCase):
+    def test_procfs_boot_id_uses_hmac_sha256_with_seed_and_falls_back(self) -> None:
+        from veneer.runtime.facts import boot_id as facts_boot_id
+
+        proto = SimpleNamespace(
+            hostname="gpu-node-01",
+            boot_time=lambda: 1700000000.0,
+            user=SimpleNamespace(server=SimpleNamespace(hostname="gpu-node-01")),
+        )
+        seed = "veneer-test-seed-42"
+        expected_digest = hmac.new(seed.encode("utf-8"), b"boot_id", hashlib.sha256).digest()
+        expected = f"{uuid.UUID(bytes=expected_digest[:16], version=4)}\n".encode()
+        self.assertEqual(expected, f"{facts_boot_id(seed)}\n".encode())
+
+        with patch("cowrie.core.node_profile.veneer_profile", return_value={"seed": seed}):
+            got = procfs.boot_id(proto)
+        self.assertEqual(got, expected)
+        self.assertRegex(
+            got,
+            re.compile(rb"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\n$"),
+        )
+
+        # Fallback when no seed is present still produces a valid deterministic v4 UUID.
+        with patch("cowrie.core.node_profile.veneer_profile", return_value={}):
+            fallback_1 = procfs.boot_id(proto)
+            fallback_2 = procfs.boot_id(proto)
+        self.assertEqual(fallback_1, fallback_2)
+        self.assertNotEqual(fallback_1, expected)
+        self.assertRegex(
+            fallback_1,
+            re.compile(rb"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\n$"),
+        )
 
 
 if __name__ == "__main__":

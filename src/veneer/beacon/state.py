@@ -19,10 +19,21 @@ from typing import Any
 from .limits import PROFILES
 
 # --- Sensor layout ----------------------------------------------------------
-# <root>/src/veneer/beacon/state.py -> <root> (holds honeyfs/ and etc/fs.pickle).
+# <root>/src/veneer/beacon/state.py -> <root>. Without a compiled profile the legacy layout
+# (<root>/honeyfs, <root>/etc/fs.pickle) is used; persona.load_profile_file() repoints every
+# path below at the compiled runtime/ directory the profile lives in.
 _SENSOR_ROOT: Path = Path(os.environ.get("VENEER_ROOT") or Path(__file__).resolve().parents[3])
 _HONEYFS_ROOT: Path = _SENSOR_ROOT / "honeyfs"
 _HOST_FS_PICKLE: Path = _SENSOR_ROOT / "etc" / "fs.pickle"
+# Compiled runtime/persona.sqlite (preferred over fs.pickle when set); opened lazily.
+_HOST_FS_SQLITE: Path | None = None
+_HOST_FS_DB: Any = None
+_RUNTIME_DIR: Path | None = None
+# Where docker-load uploads are kept (None: <log dir>/docker_captures).
+_CAPTURE_DIR: Path | None = None
+# Total bytes the capture directory may hold, and the most files it may hold.
+_CAPTURE_QUOTA_BYTES = 1024 * 1024 * 1024
+_CAPTURE_MAX_FILES = 64
 
 # --- Active persona and event log ---------------------------------------------
 _PROFILE: dict[str, Any] = dict(PROFILES["dgx-h100-01"])
@@ -100,6 +111,9 @@ _DRAIN_CAP = 256 * 1024
 STATE_NAMES: tuple[str, ...] = (
     "_BEACON_START",
     "_BUILTIN_IMAGE_REFS",
+    "_CAPTURE_DIR",
+    "_CAPTURE_MAX_FILES",
+    "_CAPTURE_QUOTA_BYTES",
     "_CHROOT_MAX_DEPTH",
     "_CHROOT_MAX_SCRIPT",
     "_DCGM_STARTED",
@@ -115,8 +129,10 @@ STATE_NAMES: tuple[str, ...] = (
     "_HONEYFS_FILE_MAX_BYTES",
     "_HONEYFS_ROOT",
     "_HOST_FS_CACHE",
+    "_HOST_FS_DB",
     "_HOST_FS_LOADED",
     "_HOST_FS_PICKLE",
+    "_HOST_FS_SQLITE",
     "_JUPYTER_LOCK",
     "_JUPYTER_TMP_FS",
     "_LOG_LOCK",
@@ -133,6 +149,7 @@ STATE_NAMES: tuple[str, ...] = (
     "_RAY_JOB_COUNTER",
     "_RAY_JOB_LOCK",
     "_RAY_NODE_ID",
+    "_RUNTIME_DIR",
     "_SENSOR_ROOT",
     "_SYNTH_TMP_DIRS",
     "_SYNTH_TMP_FILES",
@@ -155,4 +172,10 @@ def reset() -> None:
     Re-executing the module rebinds the names, and every other module reads them as
     ``state.NAME``, so the new objects are picked up everywhere.
     """
+    eventlog = sys.modules.get("veneer.beacon.eventlog")
+    if eventlog is not None:
+        eventlog.close_log()
+    db = globals().get("_HOST_FS_DB")
+    if db is not None:
+        db.close()
     importlib.reload(sys.modules[__name__])

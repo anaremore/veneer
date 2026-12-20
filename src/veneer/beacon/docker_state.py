@@ -10,7 +10,7 @@ import json
 import lzma
 import re
 import tarfile
-from typing import Any
+from typing import Any, BinaryIO
 
 from . import state
 from .eventlog import _utc_now_iso
@@ -81,15 +81,22 @@ def _norm_tar_path(name: str) -> str:
 class _BoundedReader:
     """Read-only stream over an uploaded tarball yielding at most ``limit`` decompressed bytes."""
 
-    def __init__(self, data: bytes, limit: int) -> None:
+    def __init__(self, data: bytes | BinaryIO, limit: int) -> None:
         self._left = limit
         self._xz: lzma.LZMADecompressor | None = None
-        self._src: Any = io.BytesIO(data)
-        if data.startswith(b"\x1f\x8b"):
+        if isinstance(data, bytes | bytearray | memoryview):
+            self._src: Any = io.BytesIO(bytes(data))
+            head = bytes(data[:6])
+        else:  # a seekable binary file (a streamed capture): sniff the magic, then rewind
+            self._src = data
+            self._src.seek(0)
+            head = self._src.read(6)
+            self._src.seek(0)
+        if head.startswith(b"\x1f\x8b"):
             self._src = gzip.GzipFile(fileobj=self._src)
-        elif data.startswith(b"BZh"):
+        elif head.startswith(b"BZh"):
             self._src = bz2.BZ2File(self._src)
-        elif data.startswith(b"\xfd7zXZ\x00"):
+        elif head.startswith(b"\xfd7zXZ\x00"):
             # LZMAFile has no memory limit, and an .xz header may ask for a 4 GiB dictionary.
             self._xz = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=64 * 1024 * 1024)
 
@@ -133,13 +140,18 @@ def _str_list(val: Any) -> list[str] | None:
     return [x for x in val if isinstance(x, str)] if isinstance(val, list) else None
 
 
-def _parse_docker_load_tar(tar_bytes: bytes) -> list[dict[str, Any]]:
-    """Parse a docker-save tarball strictly in memory (never extract or execute).
+def _parse_docker_load_tar(tar_bytes: bytes | BinaryIO) -> list[dict[str, Any]]:
+    """Parse a docker-save tarball (bytes or a seekable file) without extracting or executing.
 
-    One forward pass: layers are skipped, only small JSON members are kept.
+    One forward pass: layers are skipped, only small JSON members are kept in memory.
     """
-    if not tar_bytes:
-        return []
+    if isinstance(tar_bytes, bytes | bytearray | memoryview):
+        if not tar_bytes:
+            return []
+    else:
+        tar_bytes.seek(0, io.SEEK_END)
+        if tar_bytes.tell() == 0:
+            return []
     sizes: dict[str, int] = {}
     blobs: dict[str, bytes] = {}
     kept = 0

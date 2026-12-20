@@ -436,6 +436,9 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
         if service.name == b"ssh-connection":
             self.setTimeout(self.interactive_timeout)
             self._idle_timer_running = True
+            release = getattr(getattr(self, "factory", None), "release_preauth", None)
+            if callable(release):
+                release(self)
 
         # when auth is successful we enable compression
         # this is called right after MSG_USERAUTH_SUCCESS
@@ -452,6 +455,9 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
         This seems to be the only reliable place of catching lost connection
         """
         self.setTimeout(None)
+        release = getattr(getattr(self, "factory", None), "release_preauth", None)
+        if callable(release):
+            release(self)
         transport.SSHServerTransport.connectionLost(self, reason)
         if self._emit_connect_pending:
             # A proxied connection whose PROXY header carried no trailing data

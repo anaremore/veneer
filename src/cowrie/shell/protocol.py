@@ -388,8 +388,13 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                 """
                 import posixpath
                 from cowrie.commands import ps as psmod
+                from cowrie.core.node_profile import veneer_profile
                 from cowrie.shell import elfemu
                 from twisted.internet import threads
+
+                prof = veneer_profile()
+                if prof.get("services", {}).get("elf_emulation") is False:
+                    return False
 
                 cls = elfemu.classify_elf(raw)
                 if cls.action == "exec_format_error":

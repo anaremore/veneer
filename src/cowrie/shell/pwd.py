@@ -246,8 +246,7 @@ def install_session_user(fs: HoneyPotFilesystem, entry: dict[str, Any]) -> None:
         if data and not data.endswith(b"\n"):
             data += b"\n"
         data += line.encode("utf-8", errors="replace") + b"\n"
-        fs._ensure_private_fs()
-        node = fs.getfile(path)
+        node = fs._cow_path(path)
         if node is None:
             continue
         node[fsmod.A_CONTENTS] = data

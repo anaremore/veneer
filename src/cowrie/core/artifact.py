@@ -61,17 +61,23 @@ def temp_download_path(prefix: str) -> str:
     )
 
 
-def store_by_hash(path: str, artifact_dir: str) -> tuple[str, str, bool]:
+def store_by_hash(
+    path: str, artifact_dir: str, shasum: str | None = None
+) -> tuple[str, str, bool]:
     """Move a finished file into the artifact store, named by its SHA-256.
+
+    When ``shasum`` is supplied (e.g. streamed incrementally during
+    ``Artifact.write()``), avoids re-reading the file from disk.
 
     Returns the hash, the stored path, and whether that content was already
     stored. A duplicate is deleted; the caller reports the outcome once, on
     its file_download event (duplicate=True)."""
-    hasher = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(1024 * 1024):
-            hasher.update(chunk)
-    shasum = hasher.hexdigest()
+    if not shasum:
+        hasher = hashlib.sha256()
+        with open(path, "rb") as f:
+            while chunk := f.read(1024 * 1024):
+                hasher.update(chunk)
+        shasum = hasher.hexdigest()
     stored = os.path.join(artifact_dir, shasum)
     if os.path.exists(stored):
         os.remove(path)
@@ -136,6 +142,8 @@ class Artifact:
         self.shasum: str = ""
         self.shasumFilename: str = ""
         self.duplicate: bool = False
+        self._hasher = hashlib.sha256()
+        self._bytes_written: int = 0
 
         # Set by the owner of the transfer that fills this artifact: stops the
         # transfer and reports it as failed. Without one, ending only closes.
@@ -163,6 +171,8 @@ class Artifact:
             # what was stored stays as it is.
             return
         self.fp.write(data)
+        self._hasher.update(data)
+        self._bytes_written += len(data)
         if self._idle_call is not None and self._idle_call.active():
             self._idle_call.reset(self.idle_timeout)
 
@@ -208,7 +218,10 @@ class Artifact:
 
         self.fp.close()
         self.closed = True
+        streamed_digest = (
+            self._hasher.hexdigest() if size == self._bytes_written else None
+        )
         self.shasum, self.shasumFilename, self.duplicate = store_by_hash(
-            self.fp.name, self.artifactDir
+            self.fp.name, self.artifactDir, shasum=streamed_digest
         )
         return self.shasum, self.shasumFilename

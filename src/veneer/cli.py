@@ -1,8 +1,9 @@
-"""Veneer CLI: init, presets, build, verify, and audit."""
+"""Veneer CLI: init, presets, build, verify, audit, and the beacon / emu service entrypoints."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -11,6 +12,9 @@ from veneer.compiler import compile_persona
 from veneer.entropy import generate_seed
 from veneer.schema import load_persona, normalize_seed, save_persona
 from veneer.verifier import verify_runtime
+
+# Arguments after the subcommand are passed through untouched to the service's own parser.
+_PASSTHROUGH = argparse.REMAINDER
 
 
 def _repo_root() -> Path:
@@ -117,6 +121,39 @@ def cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_beacon(args: argparse.Namespace) -> int:
+    """Run the GPU/AI beacon (``veneer.beacon.server.main``) with the remaining arguments."""
+    from veneer.beacon.server import main as beacon_main
+
+    return int(beacon_main(_passthrough(args.args)))
+
+
+def _load_elf_emu() -> object:
+    path = Path(__file__).resolve().parent.parent.parent / "scripts" / "elf_emu_daemon.py"
+    spec = importlib.util.spec_from_file_location("veneer_elf_emu_daemon", path)
+    if spec is None or spec.loader is None or not path.is_file():
+        raise ValueError(f"ELF emulator daemon not found: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def cmd_emu(args: argparse.Namespace) -> int:
+    """Run the hardened ELF emulator daemon (``scripts/elf_emu_daemon.py``)."""
+    module = _load_elf_emu()
+    saved_argv = sys.argv
+    sys.argv = ["elf_emu_daemon", *_passthrough(args.args)]  # its main() parses sys.argv
+    try:
+        rc = module.main()  # type: ignore[attr-defined]
+    finally:
+        sys.argv = saved_argv
+    return int(rc or 0)
+
+
+def _passthrough(rest: list[str]) -> list[str]:
+    return rest[1:] if rest[:1] == ["--"] else list(rest)
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     report = verify_runtime(Path(args.runtime))
     for msg in report.passed:
@@ -193,10 +230,31 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Canary manifest path (pass '' to skip canary matching).")
     p_audit.set_defaults(func=cmd_audit)
 
+    p_beacon = sub.add_parser(
+        "beacon", help="Run the GPU/AI beacon (arguments are passed to it; try `beacon -- -h`)."
+    )
+    p_beacon.add_argument("args", nargs=_PASSTHROUGH, help="Beacon arguments (--profile-file, --log, ...).")
+    p_beacon.set_defaults(func=cmd_beacon)
+
+    p_emu = sub.add_parser("emu", help="Run the hardened ELF emulator daemon (arguments passed through).")
+    p_emu.add_argument("args", nargs=_PASSTHROUGH, help="Emulator arguments (--socket, ...).")
+    p_emu.set_defaults(func=cmd_emu)
+
     return parser
 
 
+_SERVICE_COMMANDS = {"beacon": cmd_beacon, "emu": cmd_emu}
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in _SERVICE_COMMANDS:
+        # Service arguments (often starting with "--") go verbatim to the service's own parser.
+        try:
+            return _SERVICE_COMMANDS[argv[0]](argparse.Namespace(args=argv[1:]))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

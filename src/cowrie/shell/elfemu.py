@@ -272,7 +272,123 @@ def _build_stat64_x86(size: int, is_dir: bool = False) -> bytes:
     return bytes(buf)
 
 
-def _spoof_cpuid(mu: Any, is_64: bool) -> None:
+@dataclass(frozen=True)
+class _CpuidProfile:
+    vendor: bytes  # 12-byte ASCII vendor string (GenuineIntel / AuthenticAMD)
+    brand: bytes  # 48-byte NUL-padded ASCII brand string
+    max_basic_leaf: int
+    signature_eax: int
+    feature_edx: int
+    is_amd: bool
+
+
+_DEFAULT_CPUID = _CpuidProfile(
+    vendor=b"GenuineIntel",
+    brand=b"Intel(R) Xeon(R) Platinum 8480+".ljust(48, b"\x00"),
+    max_basic_leaf=0x20,
+    signature_eax=0x000806F8,  # Sapphire Rapids Xeon
+    feature_edx=0xBFEBFBFF,
+    is_amd=False,
+)
+
+
+def _encode_cpuid_eax(family: int, model: int, stepping: int) -> int:
+    """Encode x86 CPUID leaf 1 EAX (family, model, stepping)."""
+    base_fam = 0xF if family >= 0xF else (family & 0xF)
+    ext_fam = (family - 0xF) & 0xFF if family >= 0xF else 0
+    base_mod = model & 0xF
+    ext_mod = ((model >> 4) & 0xF) if (family == 6 or family >= 0xF) else 0
+    return (
+        (ext_fam << 20)
+        | (ext_mod << 16)
+        | (base_fam << 8)
+        | (base_mod << 4)
+        | (stepping & 0xF)
+    )
+
+
+def _cpu_from_cpuinfo(cpuinfo: bytes) -> dict[str, Any] | None:
+    """Extract vendor and model name from /proc/cpuinfo bytes if present."""
+    vendor = ""
+    model = ""
+    for raw_line in cpuinfo.splitlines():
+        if b":" not in raw_line:
+            continue
+        k, v = raw_line.split(b":", 1)
+        key = k.strip().lower()
+        val = v.strip().decode("ascii", "replace")
+        if key == b"vendor_id" and not vendor:
+            vendor = val
+        elif key == b"model name" and not model:
+            model = val
+        if vendor and model:
+            break
+    if vendor or model:
+        return {"vendor": vendor, "model": model}
+    return None
+
+
+def _resolve_cpuid_profile(
+    cpu: dict[str, Any] | None = None,
+    vfiles: dict[str, bytes] | None = None,
+) -> _CpuidProfile:
+    """Build CPUID leaves matching the persona's CpuIdentity (Intel or AMD)."""
+    cpu_dict = dict(cpu) if cpu else None
+    if not cpu_dict and vfiles and vfiles.get("/proc/cpuinfo"):
+        cpu_dict = _cpu_from_cpuinfo(vfiles["/proc/cpuinfo"])
+    if not cpu_dict:
+        try:
+            from cowrie.core.node_profile import veneer_profile
+
+            prof_cpu = veneer_profile().get("hardware", {}).get("cpu")
+            if isinstance(prof_cpu, dict) and prof_cpu:
+                cpu_dict = dict(prof_cpu)
+        except Exception:
+            pass
+    if not cpu_dict:
+        return _DEFAULT_CPUID
+
+    vendor_raw = str(cpu_dict.get("vendor") or "")
+    model_raw = str(cpu_dict.get("model") or "")
+    amd = "AMD" in vendor_raw.upper() or (
+        not vendor_raw and any(tok in model_raw.upper() for tok in ("EPYC", "THREADRIPPER", "RYZEN", "AMD"))
+    )
+    vendor_bytes = b"AuthenticAMD" if amd else b"GenuineIntel"
+    if not model_raw:
+        model_raw = (
+            "AMD EPYC 9654 96-Core Processor"
+            if amd
+            else "Intel(R) Xeon(R) Platinum 8480+"
+        )
+    brand_bytes = model_raw.encode("ascii", "replace")[:48].ljust(48, b"\x00")
+
+    family, model_id, stepping, cpuid_level = (
+        (25, 1, 1, 16) if amd else (6, 143, 8, 32)
+    )
+    try:
+        from veneer.hostmodel import cpu_identity
+
+        ident = cpu_identity({"vendor": vendor_raw or ("AMD" if amd else "Intel"), "model": model_raw})
+        family = int(ident.family)
+        model_id = int(ident.model)
+        stepping = int(ident.stepping)
+        cpuid_level = int(ident.cpuid_level)
+    except Exception:
+        pass
+
+    return _CpuidProfile(
+        vendor=vendor_bytes,
+        brand=brand_bytes,
+        max_basic_leaf=cpuid_level,
+        signature_eax=_encode_cpuid_eax(family, model_id, stepping),
+        feature_edx=0x178BFBFF if amd else 0xBFEBFBFF,
+        is_amd=amd,
+    )
+
+
+def _spoof_cpuid(
+    mu: Any, is_64: bool, profile: _CpuidProfile = _DEFAULT_CPUID
+) -> None:
     from unicorn.x86_const import (
         UC_X86_REG_EAX,
         UC_X86_REG_EBX,
@@ -281,20 +397,23 @@ def _spoof_cpuid(mu: Any, is_64: bool) -> None:
     )
 
     leaf = mu.reg_read(UC_X86_REG_EAX) & 0xFFFFFFFF
-    brand = b"Intel(R) Xeon(R) Platinum 8480+".ljust(48, b"\x00")
     if leaf == 0:
-        eax = 0x20
-        ebx, edx, ecx = struct.unpack("<III", b"GenuineIntel")
+        eax = profile.max_basic_leaf
+        ebx, edx, ecx = struct.unpack("<III", profile.vendor)
     elif leaf == 1:
-        eax = 0x000806F8  # Sapphire Rapids Xeon
+        eax = profile.signature_eax
         ebx = 0x00400800
         ecx = 0x7FFAFBBF & ~(1 << 31)  # Clear hypervisor bit (bit 31)
-        edx = 0xBFEBFBFF
+        edx = profile.feature_edx
     elif leaf == 0x80000000:
-        eax, ebx, ecx, edx = 0x80000004, 0, 0, 0
+        eax = 0x80000004
+        if profile.is_amd:
+            ebx, edx, ecx = struct.unpack("<III", profile.vendor)
+        else:
+            ebx = ecx = edx = 0
     elif leaf in (0x80000002, 0x80000003, 0x80000004):
         idx = (leaf - 0x80000002) * 16
-        eax, ebx, ecx, edx = struct.unpack("<IIII", brand[idx : idx + 16])
+        eax, ebx, ecx, edx = struct.unpack("<IIII", profile.brand[idx : idx + 16])
     else:
         eax = ebx = ecx = edx = 0
 
@@ -416,6 +535,7 @@ def emulate_elf(
     pid: int = 4217,
     vfiles: dict[str, bytes] | None = None,
     procs: list[dict[str, Any]] | None = None,
+    cpu: dict[str, Any] | None = None,
     max_insns: int = DEFAULT_MAX_INSNS,
     timeout_us: int = DEFAULT_TIMEOUT_US,
 ) -> EmuResult:
@@ -1270,8 +1390,10 @@ def emulate_elf(
 
         uc.reg_write(UC_X86_REG_EAX, ret & 0xFFFFFFFF)
 
+    cpuid_profile = _resolve_cpuid_profile(cpu=cpu, vfiles=vfiles)
+
     def hook_cpuid(uc: Any, _user_data: Any) -> int:
-        _spoof_cpuid(uc, is_64)
+        _spoof_cpuid(uc, is_64, cpuid_profile)
         return 1
 
     # Any guest pointer a syscall dereferences may be unmapped; Linux answers
@@ -1360,6 +1482,7 @@ def emulate_via_socket(
     pid: int,
     vfiles: dict[str, bytes] | None = None,
     procs: list[dict[str, Any]] | None = None,
+    cpu: dict[str, Any] | None = None,
     socket_path: str = DEFAULT_SOCKET_PATH,
     timeout: float = 2.5,
 ) -> EmuResult:
@@ -1382,6 +1505,8 @@ def emulate_via_socket(
     }
     if procs is not None:
         payload["procs"] = procs
+    if cpu is not None:
+        payload["cpu"] = cpu
     wire = json.dumps(payload).encode("utf-8") + b"\n"
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)

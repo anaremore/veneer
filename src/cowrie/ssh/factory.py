@@ -4,14 +4,18 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """
-This module contains ...
+SSH server factory with OpenSSH-aligned KEX/cipher proposals and MaxStartups
+pre-auth admission control.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import random
+import re
 import time
 from configparser import NoOptionError, NoSectionError
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from twisted.conch.openssh_compat import primes
 from twisted.conch.ssh import factory, keys, transport
@@ -22,11 +26,51 @@ from cowrie.ssh import connection
 from cowrie.ssh import keys as cowriekeys
 from cowrie.ssh import transport as shellTransport
 from cowrie.ssh.userauth import HoneyPotSSHUserAuthServer
-from cowrie.ssh_proxy import server_transport as proxyTransport
-from cowrie.ssh_proxy.userauth import ProxySSHAuthServer
 
 if TYPE_CHECKING:
     from twisted.cred import portal as tp
+
+# OpenSSH default MaxStartups start:rate:full and per-/24 pre-auth socket cap.
+DEFAULT_MAX_STARTUPS: tuple[int, int, int] = (10, 30, 100)
+DEFAULT_MAX_STARTUPS_PER_SUBNET: int = 4
+
+_IPV4_MAPPED_RE = re.compile(r"^::ffff:(\d+\.\d+\.\d+\.\d+)$", re.IGNORECASE)
+
+
+def parse_max_startups(spec: str) -> tuple[int, int, int]:
+    """Parse an OpenSSH MaxStartups string ('start:rate:full' or 'full')."""
+    raw = spec.strip()
+    if not raw:
+        return DEFAULT_MAX_STARTUPS
+    parts = raw.split(":")
+    try:
+        if len(parts) == 1:
+            full = max(1, int(parts[0]))
+            return (full, 100, full)
+        if len(parts) == 3:
+            start = max(1, int(parts[0]))
+            rate = max(0, min(100, int(parts[1])))
+            full = max(start, int(parts[2]))
+            return (start, rate, full)
+    except ValueError:
+        pass
+    return DEFAULT_MAX_STARTUPS
+
+
+def _preauth_subnet_key(host: str) -> str:
+    """Group pre-auth peers by IPv4 /24 or IPv6 /64 subnet."""
+    if not host:
+        return ""
+    m = _IPV4_MAPPED_RE.match(host)
+    if m:
+        host = m.group(1)
+    try:
+        addr = ipaddress.ip_address(host)
+        if isinstance(addr, ipaddress.IPv4Address):
+            return str(ipaddress.ip_network(f"{host}/24", strict=False))
+        return str(ipaddress.ip_network(f"{host}/64", strict=False))
+    except ValueError:
+        return host
 
 
 # [ssh] ciphers/macs/compression exactly as shipped in upstream Cowrie's
@@ -61,22 +105,99 @@ class CowrieSSHFactory(factory.SSHFactory):
     publicKeys: dict[bytes, bytes]
     primes: dict[int, list[tuple[int, int]]] | None = None
     portal: tp.Portal | None = None  # gets set by plugin
-    ourVersionString: bytes
+    ourVersionString: bytes = b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"
 
-    def __init__(self, backend, pool_handler):
+    def __init__(self, backend: str = "shell", pool_handler: Any = None) -> None:
         self.pool_handler = pool_handler
         self.backend: str = backend
         self.privateKeys = {}
         self.publicKeys = {}
         self.services = {
-            b"ssh-userauth": (
-                ProxySSHAuthServer
-                if self.backend == "proxy"
-                else HoneyPotSSHUserAuthServer
-            ),
+            b"ssh-userauth": HoneyPotSSHUserAuthServer,
             b"ssh-connection": connection.CowrieSSHConnection,
         }
+        start, rate, full = parse_max_startups(
+            CowrieConfig.get("ssh", "max_startups", fallback="10:30:100")
+        )
+        self.max_startups_start: int = start
+        self.max_startups_rate: int = rate
+        self.max_startups_full: int = full
+        self.max_startups_per_subnet: int = max(
+            1,
+            CowrieConfig.getint(
+                "ssh",
+                "max_startups_per_subnet",
+                fallback=DEFAULT_MAX_STARTUPS_PER_SUBNET,
+            ),
+        )
+        self._preauth_total: int = 0
+        self._preauth_by_subnet: dict[str, int] = {}
+        self._preauth_transports: dict[Any, str] = {}
         super().__init__()
+
+    def _admit_preauth(self, peer_host: str) -> bool:
+        """OpenSSH-shaped MaxStartups admission control plus per-/24 pre-auth cap."""
+        subnet = _preauth_subnet_key(peer_host)
+        if subnet and self._preauth_by_subnet.get(subnet, 0) >= self.max_startups_per_subnet:
+            self._log.info(
+                "MaxStartups per-subnet cap reached for {subnet} ({count}/{limit}); dropping pre-auth connection",
+                subnet=subnet,
+                count=self._preauth_by_subnet[subnet],
+                limit=self.max_startups_per_subnet,
+            )
+            return False
+
+        n = self._preauth_total
+        if n >= self.max_startups_full:
+            self._log.info(
+                "MaxStartups full ({count}/{full}); dropping pre-auth connection from {host}",
+                count=n,
+                full=self.max_startups_full,
+                host=peer_host,
+            )
+            return False
+
+        if n >= self.max_startups_start:
+            span = max(1, self.max_startups_full - self.max_startups_start)
+            drop_prob = self.max_startups_rate + (
+                (100.0 - self.max_startups_rate) * (n - self.max_startups_start) / span
+            )
+            if random.uniform(0.0, 100.0) < drop_prob:
+                self._log.info(
+                    "MaxStartups RED drop ({count}/{start}:{rate}:{full}, p={prob:.1f}%) for {host}",
+                    count=n,
+                    start=self.max_startups_start,
+                    rate=self.max_startups_rate,
+                    full=self.max_startups_full,
+                    prob=drop_prob,
+                    host=peer_host,
+                )
+                return False
+
+        return True
+
+    def register_preauth(self, proto: Any, peer_host: str) -> None:
+        """Track a newly accepted unauthenticated SSH transport."""
+        if proto in self._preauth_transports:
+            return
+        subnet = _preauth_subnet_key(peer_host)
+        self._preauth_transports[proto] = subnet
+        self._preauth_total += 1
+        if subnet:
+            self._preauth_by_subnet[subnet] = self._preauth_by_subnet.get(subnet, 0) + 1
+
+    def release_preauth(self, proto: Any) -> None:
+        """Decrement pre-auth tracking on auth completion or disconnect (idempotent)."""
+        subnet = self._preauth_transports.pop(proto, None)
+        if subnet is None:
+            return
+        self._preauth_total = max(0, self._preauth_total - 1)
+        if subnet:
+            remaining = self._preauth_by_subnet.get(subnet, 0) - 1
+            if remaining <= 0:
+                self._preauth_by_subnet.pop(subnet, None)
+            else:
+                self._preauth_by_subnet[subnet] = remaining
 
     def startFactory(self) -> None:
         # For use by the uptime command
@@ -126,19 +247,20 @@ class CowrieSSHFactory(factory.SSHFactory):
 
     def buildProtocol(self, addr):
         """
-        Create an instance of the server side of the SSH protocol.
+        Create an instance of the server side of the SSH protocol, or return
+        None when MaxStartups admission control drops the pre-auth connection.
 
         @type addr: L{twisted.internet.interfaces.IAddress} provider
-        @param addr: The address at which the server will listen.
+        @param addr: The peer address connecting to the server.
 
-        @rtype: L{cowrie.ssh.transport.HoneyPotSSHTransport}
-        @return: The built transport.
+        @rtype: L{cowrie.ssh.transport.HoneyPotSSHTransport} | None
+        @return: The built transport, or None if refused by MaxStartups.
         """
-        t: transport.SSHServerTransport
-        if self.backend == "proxy":
-            t = proxyTransport.FrontendSSHTransport()
-        else:
-            t = shellTransport.HoneyPotSSHTransport()
+        peer_host = str(getattr(addr, "host", "") or "")
+        if not self._admit_preauth(peer_host):
+            return None
+
+        t: transport.SSHServerTransport = shellTransport.HoneyPotSSHTransport()
 
         t.ourVersionString = self.ourVersionString
         # Host-key algorithms for the keys actually loaded, in sshd order.
@@ -166,6 +288,7 @@ class CowrieSSHFactory(factory.SSHFactory):
         )
 
         t.factory = self
+        self.register_preauth(t, peer_host)
 
         return t
 

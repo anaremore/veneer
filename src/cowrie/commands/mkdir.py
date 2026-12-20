@@ -134,7 +134,8 @@ class Command_rmdir(HoneyPotCommand):
                 )
                 self.exit_code = 1
                 continue
-            for i in directory[:]:
+            parent_dir = "/".join(pname.split("/")[:-1]) or "/"
+            for i in list(directory):
                 if i[fs.A_NAME] == fname:
                     if i[fs.A_TYPE] != fs.T_DIR:
                         self.errorWrite(
@@ -151,7 +152,7 @@ class Command_rmdir(HoneyPotCommand):
                         self.exit_code = 1
                         break
                     self.fs.drop_attrs(i)
-                    directory.remove(i)
+                    self.fs.unlink_entry(i, parent_dir)
                     break
 
 

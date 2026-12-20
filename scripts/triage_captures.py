@@ -12,9 +12,12 @@ the environment (never commit live IPs or key paths):
                          is unset; note that elsewhere VENEER_SSH_PORT means the
                          *honeypot* port, so prefer VENEER_ADMIN_SSH_PORT.
   VENEER_SSH_USER        Admin login (default root).
-  VENEER_DOWNLOAD_DIR    Remote capture directory (default /opt/veneer/data/downloads).
+  VENEER_DOWNLOAD_DIR    Comma-separated remote capture directories (default: the SSH
+                         captures in /opt/veneer/data/downloads and
+                         /opt/veneer/data/ssh/downloads, plus the beacon's docker-load
+                         captures in /opt/veneer/data/beacon/downloads).
 
-Inspects every captured file in the remote capture directory strictly
+Inspects every captured file in the remote capture directories strictly
 read-only (never executes captured artifacts):
   - File type, size, Shannon entropy
   - Runtime/packer/family signatures (UPX, Go/CGO, Rust, GCC, XMRig/RandomX, PAM, CUDA)
@@ -32,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 
 _UNSAFE_TERM_RE = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
@@ -56,16 +60,26 @@ def _nodes() -> list[tuple[str, str]]:
 
 
 DEFAULT_DOWNLOAD_DIR = "/opt/veneer/data/downloads"
+# SSH captures (legacy and per-role layout) and the beacon's docker-load captures.
+DEFAULT_DOWNLOAD_DIRS = (
+    DEFAULT_DOWNLOAD_DIR,
+    "/opt/veneer/data/ssh/downloads",
+    "/opt/veneer/data/beacon/downloads",
+)
 
-# DOWNLOAD_DIR is substituted as a Python string literal (repr), inside a quoted
-# heredoc, so the value can neither break out into the shell nor into code.
+# DOWNLOAD_DIRS is substituted as a Python literal (repr of a list of str), inside a quoted
+# heredoc, so the values can neither break out into the shell nor into code.
 REMOTE_SCRIPT_TEMPLATE = r'''
 python3 - << 'PY'
 import glob, math, os, re, subprocess
 
-DOWNLOAD_DIR = @DOWNLOAD_DIR@
+DOWNLOAD_DIRS = @DOWNLOAD_DIRS@
 files = sorted(
-    glob.glob(os.path.join(glob.escape(DOWNLOAD_DIR), "*")),
+    {
+        os.path.realpath(p)
+        for d in DOWNLOAD_DIRS
+        for p in glob.glob(os.path.join(glob.escape(d), "*"))
+    },
     key=os.path.getmtime,
     reverse=True,
 )
@@ -114,7 +128,8 @@ for path in files:
             if m:
                 xor_wallets.append(f"xor=0x{key:02x}:{m.group(0).decode('ascii', 'ignore')}")
 
-    print(f"  [{name[:12]}] {size:,} B | ent={ent:.2f} | {ftype[:90]}")
+    where = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    print(f"  [{where}/{name[:12]}] {size:,} B | ent={ent:.2f} | {ftype[:90]}")
     if hits:
         print(f"    sigs: {', '.join(hits)}")
     if wallets:
@@ -127,15 +142,25 @@ PY
 '''
 
 
-def remote_script(download_dir: str) -> str:
-    """Remote triage script for ``download_dir`` (absolute, no control characters)."""
-    if not download_dir.startswith("/") or _UNSAFE_TERM_RE.search(download_dir):
-        raise ValueError(f"VENEER_DOWNLOAD_DIR must be an absolute path: {download_dir!r}")
-    return REMOTE_SCRIPT_TEMPLATE.replace("@DOWNLOAD_DIR@", repr(download_dir), 1)
+def remote_script(download_dirs: str | Sequence[str] = DEFAULT_DOWNLOAD_DIRS) -> str:
+    """Remote triage script scanning ``download_dirs`` (absolute, no control characters)."""
+    dirs = [download_dirs] if isinstance(download_dirs, str) else list(download_dirs)
+    if not dirs:
+        raise ValueError("at least one capture directory is required")
+    for d in dirs:
+        if not isinstance(d, str) or not d.startswith("/") or _UNSAFE_TERM_RE.search(d):
+            raise ValueError(f"VENEER_DOWNLOAD_DIR must be an absolute path: {d!r}")
+    return REMOTE_SCRIPT_TEMPLATE.replace("@DOWNLOAD_DIRS@", repr(dirs), 1)
 
 
-# Backwards-compatible module constant (default capture directory).
-REMOTE_SCRIPT = remote_script(DEFAULT_DOWNLOAD_DIR)
+def download_dirs_from_env(value: str) -> list[str]:
+    """``VENEER_DOWNLOAD_DIR`` (comma-separated) or the default capture directories."""
+    dirs = [d.strip() for d in value.split(",") if d.strip()]
+    return dirs or list(DEFAULT_DOWNLOAD_DIRS)
+
+
+# Backwards-compatible module constant (default capture directories).
+REMOTE_SCRIPT = remote_script()
 
 
 def _admin_port() -> str:
@@ -155,7 +180,7 @@ def main() -> int:
     port = _admin_port()
     user = os.environ.get("VENEER_SSH_USER", "").strip() or "root"
     try:
-        script = remote_script(os.environ.get("VENEER_DOWNLOAD_DIR", "").strip() or DEFAULT_DOWNLOAD_DIR)
+        script = remote_script(download_dirs_from_env(os.environ.get("VENEER_DOWNLOAD_DIR", "")))
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2

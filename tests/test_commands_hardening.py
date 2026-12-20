@@ -433,3 +433,112 @@ def test_download_limit_has_a_finite_default() -> None:
 
     assert ftpget.configured_limit_size() > 0
     assert wget.Command_wget.limit_size > 0
+
+
+def test_elf_emulation_disabled_in_profile_skips_emulator(sh, monkeypatch) -> None:
+    import stat
+    import struct
+    from unittest import mock
+
+    from cowrie.core import node_profile
+    from cowrie.shell import elfemu
+
+    # Minimal static x86_64 ELF header with one PT_LOAD segment.
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        2,
+        62,
+        1,
+        0x400078,
+        64,
+        0,
+        0,
+        64,
+        56,
+        1,
+        0,
+        0,
+        0,
+    )
+    phdr = struct.pack("<IIQQQQQQ", 1, 7, 0, 0x400000, 0x400000, 128, 128, 0x1000)
+    raw_elf = ehdr + phdr + b"\x90" * 8
+    sh.proto.user.server.simulated_gpu_jobs = []
+    sh.proto.fs.mkfile("/tmp/probe", 0, 0, len(raw_elf), stat.S_IFREG | 0o755)
+    node = sh.proto.fs.getfile("/tmp/probe")
+    node[fs.A_CONTENTS] = raw_elf
+    node[fs.A_SIZE] = len(raw_elf)
+
+    monkeypatch.setattr(
+        node_profile,
+        "veneer_profile",
+        lambda: {"services": {"elf_emulation": False}},
+    )
+    with mock.patch.object(elfemu, "emulate_via_socket") as spy_emu:
+        out = sh.run(b"/tmp/probe; echo rc=$?")
+    spy_emu.assert_not_called()
+    assert b"rc=0" in out
+
+
+@pytest.mark.parametrize(
+    ("cpu_dict", "expected_vendor", "expected_is_amd", "expected_brand_sub"),
+    [
+        (
+            {"vendor": "AuthenticAMD", "model": "AMD EPYC 9654 96-Core Processor"},
+            b"AuthenticAMD",
+            True,
+            b"AMD EPYC 9654",
+        ),
+        (
+            {"vendor": "AMD", "model": "AMD Ryzen Threadripper PRO 7985WX 64-Cores"},
+            b"AuthenticAMD",
+            True,
+            b"Threadripper PRO 7985WX",
+        ),
+        (
+            {"vendor": "GenuineIntel", "model": "Intel(R) Xeon(R) Platinum 8480+"},
+            b"GenuineIntel",
+            False,
+            b"Xeon(R) Platinum 8480+",
+        ),
+    ],
+)
+def test_elfemu_cpuid_honors_persona_cpu_identity(
+    cpu_dict, expected_vendor, expected_is_amd, expected_brand_sub
+) -> None:
+    from cowrie.shell import elfemu
+    from veneer.hostmodel import cpu_identity
+
+    prof = elfemu._resolve_cpuid_profile(cpu=cpu_dict)
+    ident = cpu_identity(cpu_dict)
+    assert prof.vendor == expected_vendor
+    assert prof.is_amd is expected_is_amd
+    assert expected_brand_sub in prof.brand
+    assert prof.max_basic_leaf == ident.cpuid_level
+    assert prof.signature_eax == elfemu._encode_cpuid_eax(
+        ident.family, ident.model, ident.stepping
+    )
+
+    # Also resolves identically from /proc/cpuinfo when invoked via daemon vfiles.
+    cpuinfo = (
+        f"vendor_id\t: {cpu_dict['vendor']}\n"
+        f"model name\t: {cpu_dict['model']}\n"
+    ).encode("ascii")
+    from_vfiles = elfemu._resolve_cpuid_profile(vfiles={"/proc/cpuinfo": cpuinfo})
+    assert from_vfiles == prof
+
+
+def test_spine_cow_shell_commands_isolate_sessions() -> None:
+    s1 = Session()
+    s2 = Session()
+    try:
+        assert s1.run(b"mkdir -p /tmp/iso/sub && echo ok | dd of=/tmp/iso/sub/f; chmod 600 /tmp/iso/sub/f; echo rc=$?")
+        assert s1.proto.fs.exists("/tmp/iso/sub/f")
+        assert not s2.proto.fs.exists("/tmp/iso")
+        assert s1.proto.fs.getfile("/usr", follow_symlinks=False) is s2.proto.fs.getfile("/usr", follow_symlinks=False)
+        assert isinstance(s1.proto.fs.getfile("/usr", follow_symlinks=False), tuple)
+        assert s1.run(b"rm /tmp/iso/sub/f && rmdir /tmp/iso/sub /tmp/iso; echo rc=$?") == b"rc=0\n"
+        assert not s1.proto.fs.exists("/tmp/iso")
+    finally:
+        s1.proto.connectionLost()
+        s2.proto.connectionLost()

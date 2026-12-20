@@ -1,16 +1,19 @@
-"""Synthetic host filesystem views (fs.pickle, honeyfs, overlay and /tmp emulation)."""
+"""Synthetic host filesystem views (persona.sqlite / fs.pickle, honeyfs, overlay and /tmp emulation)."""
 
 from __future__ import annotations
 
 import datetime
-import hashlib
 import io
 import pickle
 import posixpath
+import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from veneer.runtime.vfs_sqlite import SQLiteVFS, VFSNode
 
 from . import state
 from .limits import (
@@ -20,7 +23,7 @@ from .limits import (
     _NVIDIA_SMI_FAKE_SIZE,
     _SYNTH_TMP_PREFIXES,
 )
-from .persona import _gpu_count, _gpu_cuda, _gpu_driver, _gpu_short, _hw
+from .persona import _boot_id, _gpu_count, _gpu_cuda, _gpu_driver, _gpu_short, _hw, _uptime_seconds
 from .shell_parse import _match_host_path
 
 _FALLBACK_HOST_ROOT: list[Any] = [
@@ -60,8 +63,73 @@ class _RestrictedUnpickler(pickle.Unpickler):
         raise pickle.UnpicklingError(module)
 
 
+_DB_OPEN_LOCK = threading.Lock()
+
+
+class _DBNode(list):  # type: ignore[type-arg]
+    """An fs.pickle-shaped node materialised on demand from ``persona.sqlite``.
+
+    Directories carry their direct children (one level only); ``nlink`` holds the real
+    link count, since grandchildren are never loaded.
+    """
+
+    nlink: int | None = None
+
+
+def _host_fs_db() -> SQLiteVFS | None:
+    """The compiled ``persona.sqlite`` (opened once, read-only), or ``None`` if unavailable."""
+    db = state._HOST_FS_DB
+    if db is not None:
+        return db  # type: ignore[no-any-return]
+    path = state._HOST_FS_SQLITE
+    if path is None:
+        return None
+    with _DB_OPEN_LOCK:
+        if state._HOST_FS_DB is None:
+            try:
+                state._HOST_FS_DB = SQLiteVFS(path)
+            except (OSError, ValueError, sqlite3.Error):
+                return None
+        return state._HOST_FS_DB  # type: ignore[no-any-return]
+
+
+def _db_row(n: VFSNode, children: list[Any] | None = None) -> _DBNode:
+    return _DBNode([n.name, n.type, n.uid, n.gid, n.size, n.mode, n.ctime, children or [], n.target])
+
+
+def _db_node(db: SQLiteVFS, path: str) -> _DBNode | None:
+    """Node at ``path`` (no symlink following, like the pickle walk) with its children."""
+    try:
+        node = db.get_node(path)
+        if node is None:
+            return None
+        if not node.is_dir:
+            return _db_row(node)
+        kids = db.listdir(node.path)
+        counts = db.subdir_counts([k.path for k in kids if k.is_dir])
+    except sqlite3.Error:
+        return None
+    children = []
+    for k in kids:
+        child = _db_row(k)
+        if k.is_dir:
+            child.nlink = 2 + counts.get(k.path, 0)
+        children.append(child)
+    out = _db_row(node, children)
+    out.nlink = 2 + sum(1 for k in kids if k.is_dir)
+    return out
+
+
 def _load_host_fs_root() -> list[Any]:
-    """Load the sensor's etc/fs.pickle read-only with a restricted unpickler, cached."""
+    """The host filesystem root: compiled persona.sqlite when configured, else fs.pickle.
+
+    fs.pickle is read with a restricted unpickler (no classes at all) and cached.
+    """
+    db = _host_fs_db()
+    if db is not None:
+        root = _db_node(db, "/")
+        if root is not None:
+            return root
     if state._HOST_FS_LOADED and state._HOST_FS_CACHE is not None:
         return state._HOST_FS_CACHE
     pickle_path = state._HOST_FS_PICKLE
@@ -85,6 +153,9 @@ def _resolve_fs_node(root: list[Any], rel_path: str) -> list[Any] | None:
     clean = rel_path.strip("/")
     if not clean:
         return root
+    if isinstance(root, _DBNode):
+        db = _host_fs_db()
+        return _db_node(db, "/" + clean) if db is not None else None
     cur = root
     for part in clean.split("/"):
         if not isinstance(cur, list) or len(cur) < 8 or not isinstance(cur[7], list):
@@ -110,6 +181,14 @@ def _read_honeyfs_file(rel_name: str, subdir: str = "") -> str | None:
     clean = rel_name.lstrip("/")
     if not clean or ".." in Path(clean).parts:
         return None
+    db = _host_fs_db()
+    if db is not None:
+        try:
+            data = db.read_file(posixpath.join("/", subdir, clean), state._HONEYFS_FILE_MAX_BYTES)
+        except sqlite3.Error:
+            data = None
+        if data is not None:
+            return data.decode("utf-8", errors="replace")
     try:
         base_dir = (state._HONEYFS_ROOT / subdir).resolve()
         target = (base_dir / clean).resolve()
@@ -245,6 +324,9 @@ def _node_mode_str(ftype: int, mode: int) -> str:
 
 
 def _node_nlink(node: list[Any]) -> int:
+    explicit = getattr(node, "nlink", None)
+    if explicit:
+        return int(explicit)
     ftype = int(node[1]) if len(node) > 1 else 2
     if ftype != 1:
         return 1
@@ -348,15 +430,17 @@ def _synth_read_known_file(path: str, ctx: dict[str, Any] | None = None) -> byte
     if low == "/proc/driver/nvidia/version":
         return f"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {_gpu_driver()}  Release Build\nGCC version:  gcc version 12.3.0 (Ubuntu 12.3.0-1ubuntu1~22.04)\n".encode()
     if low == "/proc/uptime":
-        up = 1248312.42 + (time.time() % 86400)
-        return f"{up:.2f} {up * 220:.2f}\n".encode()
+        # Monotonic since the compiled boot offset: never wraps (no "% 86400" day cycle).
+        up = _uptime_seconds()
+        idle = up * max(1, int(_hw("cpu_count"))) * 0.92
+        return f"{up:.2f} {idle:.2f}\n".encode()
     if low == "/proc/version":
         return (
             f"Linux version {_hw('kernel')} (buildd@lcy02-amd64-045) "
             f"(gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0) {_hw('kernel_build')}\n"
         ).encode()
     if low == "/proc/sys/kernel/random/boot_id":
-        return (hashlib.md5(state._PROFILE["hostname"].encode()).hexdigest()[:8] + "-4e2a-4c1b-9a8f-7d3e1c2b5a90\n").encode("utf-8")
+        return (_boot_id() + "\n").encode("utf-8")
     if low == "/proc/meminfo":
         meminfo = _read_honeyfs_file("proc/meminfo")
         if meminfo is not None:

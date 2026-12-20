@@ -251,7 +251,7 @@ class HoneypotPasswordChecker:
             )
             authname = auth.UserDB
 
-        theauth = authname()
+        theauth = auth.get_auth_instance(authname)
 
         if is_possible_username(theusername) and theauth.checklogin(
             theusername, thepassword, ip

@@ -1716,5 +1716,190 @@ class TestMediumFindingsBeacon(unittest.TestCase, _HTTPTestMixin):
             self.assertTrue(gpu_ai_beacon._vllm_api_key().startswith("sk-a100-"))
 
 
+
+class TestBeaconContextAndTelemetry(unittest.TestCase, _HTTPTestMixin):
+    """Process-wide admission control, header deadlines, keyed IDs, log handle and captures."""
+
+    @staticmethod
+    def _connect(port: int) -> socket.socket:
+        return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+    @staticmethod
+    def _closed_by_server(sock: socket.socket, wait: float = 1.0) -> bool:
+        sock.settimeout(wait)
+        try:
+            return sock.recv(1) == b""
+        except ConnectionError:
+            return True
+        except TimeoutError:
+            return False
+
+    def _listen(self, handler: type, ctx: Any) -> int:
+        srv = gpu_ai_beacon._BoundedThreadingHTTPServer(("127.0.0.1", 0), handler, context=ctx)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def _wait_active(self, ctx: Any, want: int) -> None:
+        deadline = time.monotonic() + 5.0
+        while ctx.active != want:
+            self.assertLess(time.monotonic(), deadline, f"active={ctx.active}, want {want}")
+            time.sleep(0.02)
+
+    def test_admission_cap_is_shared_across_listeners(self) -> None:
+        ctx = gpu_ai_beacon.BeaconContext(max_connections=3, max_per_ip=16)
+        ports = [self._listen(h, ctx) for h in (gpu_ai_beacon.DCGMHandler, gpu_ai_beacon.OllamaHandler,
+                                                 gpu_ai_beacon.VLLMHandler)]
+        held = [self._connect(p) for p in ports]  # one idle connection on each listener
+        self._wait_active(ctx, 3)
+        for port in ports:  # the budget is global: every listener now refuses
+            extra = self._connect(port)
+            self.assertTrue(self._closed_by_server(extra), f"listener {port} exceeded the shared cap")
+            extra.close()
+        held.pop(0).close()
+        self._wait_active(ctx, 2)
+        probe = self._connect(ports[1])
+        probe.sendall(b"GET /api/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        probe.settimeout(2)
+        self.assertTrue(probe.recv(12).startswith(b"HTTP/1.1 200"))
+        probe.close()
+        for sock in held:
+            sock.close()
+        self._wait_active(ctx, 0)
+
+    def test_listeners_share_the_default_context(self) -> None:
+        a = gpu_ai_beacon._BoundedThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.DCGMHandler)
+        b = gpu_ai_beacon._BoundedThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.RayHandler)
+        self.addCleanup(a.server_close)
+        self.addCleanup(b.server_close)
+        self.assertIs(a.context, b.context)
+        self.assertIs(a.context, gpu_ai_beacon.BeaconContext.default())
+        ctx = a.context
+        self.assertEqual((ctx.max_connections, ctx.max_per_ip, ctx.header_timeout, ctx.thread_stack_size),
+                         (128, 16, 10.0, 262144))
+        # Seven listeners can never exceed TasksMax=256: 128 handlers + listeners + main + watchdog.
+        self.assertLess(ctx.max_connections + len(gpu_ai_beacon.REGISTRY) + 2, 256)
+
+    def test_drip_fed_headers_hit_the_deadline(self) -> None:
+        ctx = gpu_ai_beacon.BeaconContext(max_connections=4, max_per_ip=4, header_timeout=0.6)
+        port = self._listen(gpu_ai_beacon.DCGMHandler, ctx)
+        sock = self._connect(port)
+        t0 = time.monotonic()
+        sock.sendall(b"GET /metrics HTTP/1.1\r\n")
+        closed = False
+        while time.monotonic() - t0 < 4.0:
+            try:
+                sock.sendall(b"X-Slow: 1\r\n")
+            except OSError:
+                closed = True
+                break
+            if self._closed_by_server(sock, 0.2):
+                closed = True
+                break
+        sock.close()
+        self.assertTrue(closed, "a slowloris head was never cut off")
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self._wait_active(ctx, 0)
+        # A prompt request on a fresh connection is unaffected.
+        ok = self._connect(port)
+        ok.sendall(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        ok.settimeout(2)
+        self.assertTrue(ok.recv(12).startswith(b"HTTP/1.1 200"))
+        ok.close()
+
+    def test_registry_is_static_and_matches_listeners(self) -> None:
+        reg = gpu_ai_beacon.REGISTRY
+        self.assertEqual(set(reg), set(gpu_ai_beacon._LISTENERS))
+        for name, svc in reg.items():
+            self.assertEqual((svc.default_port, svc.label), gpu_ai_beacon._LISTENERS[name])
+            self.assertIs(gpu_ai_beacon._HANDLERS[name], svc.handler)
+            self.assertTrue(svc.wire_profile and svc.surfaces)
+        with self.assertRaises(TypeError):
+            reg["evil"] = reg["mcp"]  # type: ignore[index]
+
+    def test_identifiers_are_keyed_by_seed_not_hostname(self) -> None:
+        from veneer.runtime import facts
+
+        engine_re = r"^[0-9A-F]{4}(?::[0-9A-F]{4}){11}$"
+        self.assertRegex(gpu_ai_beacon._docker_engine_id(), engine_re)  # legacy profile too
+        with mock.patch.dict(gpu_ai_beacon.state._PROFILE, {"seed": "seed-one"}):
+            one = (gpu_ai_beacon._docker_engine_id(), gpu_ai_beacon._synth_read_known_file("/proc/sys/kernel/random/boot_id"))
+            with mock.patch.dict(gpu_ai_beacon.state._PROFILE, {"hostname": "renamed-node-99"}):
+                renamed = (gpu_ai_beacon._docker_engine_id(),
+                           gpu_ai_beacon._synth_read_known_file("/proc/sys/kernel/random/boot_id"))
+        with mock.patch.dict(gpu_ai_beacon.state._PROFILE, {"seed": "seed-two"}):
+            two = gpu_ai_beacon._docker_engine_id()
+        self.assertEqual(one, renamed)  # the public hostname plays no part
+        self.assertEqual(one[0], facts.docker_engine_id("seed-one"))
+        self.assertEqual(one[1], (facts.boot_id("seed-one") + "\n").encode())
+        self.assertNotEqual(one[0], two)
+
+    def test_proc_uptime_is_monotonic_and_never_wraps(self) -> None:
+        from veneer.runtime import facts
+
+        def uptime() -> float:
+            return float(gpu_ai_beacon._synth_read_known_file("/proc/uptime").split()[0])
+
+        with mock.patch.dict(gpu_ai_beacon.state._PROFILE, {"boot_offset": 5_000_000}):
+            first = uptime()
+            self.assertGreaterEqual(first, 5_000_000)
+            self.assertGreaterEqual(uptime(), first)
+            # A day (or a week) later it has grown by exactly that much: no "% 86400" wrap.
+            later = facts._MONO_START + 8 * 86400
+            with mock.patch("veneer.runtime.facts.time.monotonic", return_value=later):
+                self.assertAlmostEqual(uptime(), 5_000_000 + 8 * 86400, places=1)
+
+    def test_log_handle_is_persistent_and_follows_path_changes(self) -> None:
+        from veneer.beacon import eventlog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a" / "beacon.jsonl", Path(tmp) / "b.jsonl"
+            with mock.patch.object(gpu_ai_beacon, "_LOG_PATH", a):
+                gpu_ai_beacon.log_event({"n": 1})
+                fd = eventlog._LOG_FD
+                gpu_ai_beacon.log_event({"n": 2, "bad": "\ud800"})
+                self.assertIsNotNone(fd)
+                self.assertEqual(eventlog._LOG_FD, fd)  # no reopen per event
+                eventlog._LOG_KEY = (eventlog._LOG_KEY[0], "1999-12-31")  # the UTC day rolled over
+                gpu_ai_beacon.log_event({"n": 3})
+                self.assertEqual(eventlog._LOG_KEY[1], time.strftime("%Y-%m-%d", time.gmtime()))
+                gpu_ai_beacon._LOG_PATH = b  # rebinding the path releases the old descriptor
+                self.assertIsNone(eventlog._LOG_FD)
+                gpu_ai_beacon.log_event({"n": 4})
+            self.assertIsNone(eventlog._LOG_FD)  # patch exit closed it: the tmpdir can be removed
+            self.assertEqual([json.loads(x)["n"] for x in a.read_text(encoding="utf-8").splitlines()], [1, 2, 3])
+            self.assertEqual(json.loads(b.read_text(encoding="utf-8"))["n"], 4)
+
+    def test_docker_load_streams_into_the_capture_dir_within_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cap = Path(tmp) / "beacon" / "downloads"
+            with mock.patch.multiple(gpu_ai_beacon, _LOG_PATH=Path(tmp) / "log" / "beacon.jsonl", _CAPTURE_DIR=cap):
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), gpu_ai_beacon.DockerAPIHandler)
+                srv.daemon_threads = True
+                threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+                self.addCleanup(srv.server_close)
+                self.addCleanup(srv.shutdown)
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                with gpu_ai_beacon._DOCKER_LOCK:
+                    gpu_ai_beacon._DOCKER_IMAGES.clear()
+                tar_bytes, _cfg, _ = _make_docker_save_tar(repo_tags=["capimg:1"], cmd=["/capture-1"])
+                sha = hashlib.sha256(tar_bytes).hexdigest()
+                self.assertEqual(self._request(base, "POST", "/images/load", body=tar_bytes)[0], 200)
+                ev = json.loads((Path(tmp) / "log" / "beacon.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual((ev["sha256"], ev["size"], ev["saved_path"]), (sha, len(tar_bytes), str(cap / sha)))
+                self.assertEqual(ev["repo_tags"], ["capimg:1"])
+                self.assertEqual((cap / sha).read_bytes(), tar_bytes)
+                # Same upload again: deduplicated by hash.
+                self.assertEqual(self._request(base, "POST", "/images/load", body=tar_bytes)[0], 200)
+                # Over the byte quota: still parsed and logged, but not kept.
+                with mock.patch.object(gpu_ai_beacon, "_CAPTURE_QUOTA_BYTES", len(tar_bytes) + 10):
+                    other, _cfg2, _ = _make_docker_save_tar(repo_tags=["capimg:2"], cmd=["/capture-2"])
+                    self.assertEqual(self._request(base, "POST", "/images/load", body=other)[0], 200)
+                ev = json.loads((Path(tmp) / "log" / "beacon.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual((ev["saved_path"], ev["repo_tags"]), ("", ["capimg:2"]))
+                self.assertEqual(sorted(p.name for p in cap.iterdir()), [sha])  # no temp leftovers
+
+
 if __name__ == "__main__":
     unittest.main()

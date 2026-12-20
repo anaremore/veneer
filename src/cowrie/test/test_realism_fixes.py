@@ -210,7 +210,7 @@ class SwapMeminfoTests(_SessionTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             backing = Path(tmp) / "meminfo"
             backing.write_bytes(original)
-            node = self.proto.fs.getfile("/proc/meminfo")
+            node = self.proto.fs._cow_path("/proc/meminfo")
             assert node is not None
             node[fs.A_REALFILE] = str(backing)
             self._add_swap_file()

@@ -673,9 +673,33 @@ def random_uuid() -> bytes:
 
 
 def boot_id(protocol: Any) -> bytes:
-    """/proc/sys/kernel/random/boot_id: a random UUID fixed for this boot."""
+    """/proc/sys/kernel/random/boot_id: a random UUID fixed for this boot.
+
+    When ``veneer_profile()`` carries a ``seed``, derives a deterministic
+    RFC 4122 v4 UUID matching ``veneer.runtime.facts.boot_id(seed)``
+    (``HMAC-SHA256(seed, "boot_id")``). Falls back gracefully to hostname +
+    boot time when no profile seed is configured.
+    """
     import hashlib
+    import hmac
     import uuid
+
+    try:
+        from cowrie.core.node_profile import veneer_profile
+
+        seed = veneer_profile().get("seed")
+    except Exception:
+        seed = None
+
+    if seed:
+        try:
+            from veneer.runtime.facts import boot_id as facts_boot_id
+
+            return f"{facts_boot_id(str(seed))}\n".encode()
+        except Exception:
+            key = seed if isinstance(seed, bytes) else str(seed).encode("utf-8")
+            digest = hmac.new(key, b"boot_id", hashlib.sha256).digest()
+            return f"{uuid.UUID(bytes=digest[:16], version=4)}\n".encode()
 
     boot = int(protocol.boot_time()) if hasattr(protocol, "boot_time") else 0
     server = getattr(getattr(protocol, "user", None), "server", None)

@@ -271,9 +271,87 @@ _KERNEL_TREES = (("/proc", 1), ("/sys", 1))
 _LATE_SYSFS = ("nvidia", "nvme", "mlx5", "ib_", "infiniband", "0000:")
 
 # Trees already dated, by id, with the boot time they were dated for. The
-# shared base tree is dated once per process; a session's private copy is
-# made from it, so it is already dated too.
+# shared base tree is dated once per process; immutable tuple subtrees share
+# a cached boot-stamped tuple so read-only sessions do zero deep copying.
 _dated: dict[int, int] = {}
+_stamped_tuples: dict[tuple[int, str, int], tuple[Any, ...]] = {}
+
+
+def _swap_top_child(fs: Any, top_path: str, replacement: Any) -> None:
+    """Replace a top-level directory (/dev, /proc, /sys) in fs.fs via shallow
+    root COW without touching any other top-level subtree."""
+    from cowrie.shell import fs as fsmod
+
+    name = top_path.strip("/")
+    root = fs._thaw_node(fs.fs)
+    fs.fs = root
+    children = root[fsmod.A_CONTENTS]
+    for idx, child in enumerate(children):
+        if child[fsmod.A_NAME] == name:
+            children[idx] = replacement
+            return
+
+
+def _stamp_dev_tuple(node: tuple[Any, ...], boot_int: int) -> tuple[Any, ...]:
+    from cowrie.shell import fs as fsmod
+
+    def walk(entry: Any, depth: int) -> tuple[Any, ...]:
+        name = str(entry[fsmod.A_NAME])
+        late = name.startswith(("nvidia", "infiniband", "nvme", "md"))
+        ctime = boot_int + (24 if late else 3) + depth
+        contents = entry[fsmod.A_CONTENTS]
+        if entry[fsmod.A_TYPE] == fsmod.T_DIR and isinstance(contents, (list, tuple)):
+            contents = tuple(walk(c, depth + 1) for c in contents)
+        out = list(entry)
+        out[fsmod.A_CTIME] = ctime
+        out[fsmod.A_CONTENTS] = contents
+        return tuple(out)
+
+    out = list(node)
+    out[fsmod.A_CTIME] = boot_int + 24
+    contents = node[fsmod.A_CONTENTS]
+    if isinstance(contents, (list, tuple)):
+        out[fsmod.A_CONTENTS] = tuple(walk(c, 0) for c in contents)
+    return tuple(out)
+
+
+def _stamp_kernel_tuple(
+    node: tuple[Any, ...], start: int, offset: int
+) -> tuple[Any, ...]:
+    from cowrie.shell import fs as fsmod
+
+    def walk(entry: Any, when: int, depth: int) -> tuple[Any, ...]:
+        name = str(entry[fsmod.A_NAME])
+        at = max(when, start + 21) if name.startswith(_LATE_SYSFS) else when
+        ctime = at + (1 if depth > 2 else 0)
+        contents = entry[fsmod.A_CONTENTS]
+        if entry[fsmod.A_TYPE] == fsmod.T_DIR and isinstance(contents, (list, tuple)):
+            contents = tuple(walk(c, at, depth + 1) for c in contents)
+        out = list(entry)
+        out[fsmod.A_CTIME] = ctime
+        out[fsmod.A_CONTENTS] = contents
+        return tuple(out)
+
+    out = list(node)
+    out[fsmod.A_CTIME] = start
+    contents = node[fsmod.A_CONTENTS]
+    if isinstance(contents, (list, tuple)):
+        out[fsmod.A_CONTENTS] = tuple(walk(c, start + offset, 0) for c in contents)
+    return tuple(out)
+
+
+def _cache_stamped(
+    orig: tuple[Any, ...], top: str, start: int, builder: Any
+) -> tuple[Any, ...]:
+    key = (id(orig), top, start)
+    cached = _stamped_tuples.get(key)
+    if cached is not None:
+        return cached
+    if len(_stamped_tuples) > 32:
+        _stamped_tuples.clear()
+    stamped = builder()
+    _stamped_tuples[key] = stamped
+    return stamped
 
 
 def hidden_paths() -> list[str]:
@@ -313,7 +391,14 @@ def prune_persona_tree(fs: Any) -> None:
         if parent is None or parent[fsmod.A_TYPE] != fsmod.T_DIR:
             return
         contents = parent[fsmod.A_CONTENTS]
-        contents[:] = [e for e in contents if e[fsmod.A_NAME] != name]
+        if not any(e[fsmod.A_NAME] == name for e in contents):
+            return
+        parent_mut = fs._cow_path(parent_path or "/", follow_symlinks=False)
+        if parent_mut is None or parent_mut[fsmod.A_TYPE] != fsmod.T_DIR:
+            return
+        parent_mut[fsmod.A_CONTENTS][:] = [
+            e for e in parent_mut[fsmod.A_CONTENTS] if e[fsmod.A_NAME] != name
+        ]
 
     def walk(dir_path: str) -> None:
         try:
@@ -322,17 +407,28 @@ def prune_persona_tree(fs: Any) -> None:
             return
         if node is None or node[fsmod.A_TYPE] != fsmod.T_DIR:
             return
+        changed = False
         keep = []
-        for entry in node[fsmod.A_CONTENTS]:
+        for entry in list(node[fsmod.A_CONTENTS]):
             child = f"{dir_path}/{entry[fsmod.A_NAME]}"
             if entry[fsmod.A_TYPE] == fsmod.T_DIR:
                 walk(child)
-                if child.startswith(("/dev/nvidia", "/dev/infiniband")) and not entry[fsmod.A_CONTENTS]:
+                refreshed = fs.getfile(child, follow_symlinks=False)
+                if refreshed is None:
+                    changed = True
                     continue
-                keep.append(entry)
+                if child.startswith(("/dev/nvidia", "/dev/infiniband")) and not refreshed[fsmod.A_CONTENTS]:
+                    changed = True
+                    continue
+                keep.append(refreshed)
             elif node_visible(child):
                 keep.append(entry)
-        node[fsmod.A_CONTENTS][:] = keep
+            else:
+                changed = True
+        if changed:
+            node_mut = fs._cow_path(dir_path, follow_symlinks=False)
+            if node_mut is not None and node_mut[fsmod.A_TYPE] == fsmod.T_DIR:
+                node_mut[fsmod.A_CONTENTS][:] = keep
 
     walk("/dev")
     for path in hidden_paths():
@@ -353,24 +449,38 @@ def stamp_boot_times(fs: Any, boot: float) -> None:
         # No real start time (a test harness): keep the stored dates.
         return
     stamp_kernel_trees(fs, boot)
-    try:
-        root = fs.get_path("/dev")
-    except Exception:
+    node = fs.getfile("/dev", follow_symlinks=False)
+    if node is None or node[fsmod.A_TYPE] != fsmod.T_DIR:
+        return
+    boot_int = int(boot)
+    if isinstance(node, tuple):
+        if int(node[fsmod.A_CTIME]) == boot_int + 24:
+            return
+        stamped = _cache_stamped(
+            node, "/dev", boot_int, lambda: _stamp_dev_tuple(node, boot_int)
+        )
+        _swap_top_child(fs, "/dev", stamped)
         return
 
-    def walk(entries: list[Any], depth: int) -> None:
-        for entry in entries:
+    def walk(entries: Any, depth: int) -> None:
+        for idx, entry in enumerate(entries):
+            if isinstance(entry, tuple):
+                entry = _stamp_dev_tuple(entry, boot_int)
+                entries[idx] = entry
+                continue
             name = str(entry[fsmod.A_NAME])
             # Firmware-backed nodes appear later than the console and ttys.
             late = name.startswith(("nvidia", "infiniband", "nvme", "md"))
-            entry[fsmod.A_CTIME] = int(boot) + (24 if late else 3) + depth
+            entry[fsmod.A_CTIME] = boot_int + (24 if late else 3) + depth
             if entry[fsmod.A_TYPE] == fsmod.T_DIR:
+                if isinstance(entry[fsmod.A_CONTENTS], tuple):
+                    entry[fsmod.A_CONTENTS] = list(entry[fsmod.A_CONTENTS])
                 walk(entry[fsmod.A_CONTENTS], depth + 1)
 
-    walk(root, 0)
-    node = fs.getfile("/dev")
-    if node is not None:
-        node[fsmod.A_CTIME] = int(boot) + 24
+    if isinstance(node[fsmod.A_CONTENTS], tuple):
+        node[fsmod.A_CONTENTS] = list(node[fsmod.A_CONTENTS])
+    walk(node[fsmod.A_CONTENTS], 0)
+    node[fsmod.A_CTIME] = boot_int + 24
 
 
 def stamp_kernel_trees(fs: Any, boot: float) -> None:
@@ -387,8 +497,10 @@ def stamp_kernel_trees(fs: Any, boot: float) -> None:
     if _dated.get(id(tree)) == start:
         return
 
-    def walk(entries: list[Any], when: int, depth: int) -> None:
+    def walk(entries: Any, when: int, depth: int) -> None:
         for entry in entries:
+            if isinstance(entry, tuple):
+                continue
             name = str(entry[fsmod.A_NAME])
             at = when
             if name.startswith(_LATE_SYSFS):
@@ -401,6 +513,17 @@ def stamp_kernel_trees(fs: Any, boot: float) -> None:
         node = fs.getfile(path, follow_symlinks=False)
         if node is None or node[fsmod.A_TYPE] != fsmod.T_DIR:
             continue
+        if isinstance(node, tuple):
+            if int(node[fsmod.A_CTIME]) == start:
+                continue
+            stamped = _cache_stamped(
+                node,
+                path,
+                start,
+                lambda n=node, off=offset: _stamp_kernel_tuple(n, start, off),
+            )
+            _swap_top_child(fs, path, stamped)
+            continue
         node[fsmod.A_CTIME] = start
         walk(node[fsmod.A_CONTENTS], start + offset, 0)
-    _dated[id(tree)] = start
+    _dated[id(fs.fs)] = start

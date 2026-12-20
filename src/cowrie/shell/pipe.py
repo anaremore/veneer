@@ -293,8 +293,7 @@ class PipeProtocol:
                     existing_bytes = b""
                 with open(safeoutfile, "wb") as f:
                     f.write(existing_bytes)
-                self.protocol.fs._ensure_private_fs()
-                p = self.protocol.fs.getfile(outfile)
+                p = self.protocol.fs._cow_path(outfile)
                 if p is not None:
                     p[fs.A_REALFILE] = safeoutfile
                 self.protocol.fs.backing_files[safeoutfile] = outfile

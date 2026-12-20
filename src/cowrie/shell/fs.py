@@ -44,10 +44,11 @@ if TYPE_CHECKING:
 ) = list(range(0, 10))
 T_LINK, T_DIR, T_FILE, T_BLK, T_CHR, T_SOCK, T_FIFO = list(range(0, 7))
 
-# A filesystem entry: the positional 10-field list indexed by the A_* constants
-# above — [name, type, uid, gid, size, mode, ctime, contents, target, realfile].
-# contents is a list of child Nodes for a directory, or bytes for a file.
-Node: TypeAlias = list[Any]
+# A filesystem entry: the positional 10-field sequence indexed by the A_*
+# constants above — [name, type, uid, gid, size, mode, ctime, contents, target, realfile].
+# Shared base nodes are immutable tuples; mutated spine nodes are mutable lists.
+Node: TypeAlias = list[Any] | tuple[Any, ...]
+_SEQ = (list, tuple)
 
 
 SPECIAL_PATHS: list[str] = ["/sys", "/proc", "/dev/pts"]
@@ -185,18 +186,21 @@ LSATTR_ORDER = "suSDiadAcEjItTeCxFNPVm"
 def _clone_node(
     node: Node,
     _ac: int = A_CONTENTS,
-    _list: type[list[Any]] = list,
-    _type: type[type] = type,
-) -> Node:
-    """Fast structural clone of a filesystem Node tree.
+    _at: int = A_TYPE,
+    _td: int = T_DIR,
+    _seq: tuple[type, ...] = _SEQ,
+) -> list[Any]:
+    """Fast structural clone of a filesystem Node tree into mutable lists.
 
-    Nodes are positional lists whose scalar fields (str, int, float, bytes,
-    None) are immutable; only A_CONTENTS may be a mutable list of child Nodes.
+    Nodes are positional sequences whose scalar fields (str, int, float, bytes,
+    None) are immutable; only A_CONTENTS on directories holds child Nodes.
     """
-    cloned = node.copy()
+    cloned = list(node)
     contents = cloned[_ac]
-    if _type(contents) is _list:
+    if cloned[_at] == _td and isinstance(contents, _seq):
         cloned[_ac] = [_clone_node(c) for c in contents]
+    elif isinstance(contents, _seq):
+        cloned[_ac] = list(contents)
     return cloned
 
 
@@ -204,14 +208,16 @@ def _clone_node_rekey(
     node: Node,
     old_attrs: dict[int, tuple[Node, set[str]]],
     new_attrs: dict[int, tuple[Node, set[str]]],
-) -> Node:
+) -> list[Any]:
     """Structural clone that also preserves file_attrs keyed by id(node)."""
-    cloned = node.copy()
+    cloned = list(node)
     contents = cloned[A_CONTENTS]
-    if isinstance(contents, list):
+    if cloned[A_TYPE] == T_DIR and isinstance(contents, _SEQ):
         cloned[A_CONTENTS] = [
             _clone_node_rekey(c, old_attrs, new_attrs) for c in contents
         ]
+    elif isinstance(contents, _SEQ):
+        cloned[A_CONTENTS] = list(contents)
     entry = old_attrs.get(id(node))
     if entry is not None:
         new_attrs[id(cloned)] = (cloned, set(entry[1]))
@@ -227,13 +233,15 @@ class HoneyPotFilesystem:
 
     def __init__(self, arch: str, home: str) -> None:
         try:
-            # Shared with every other session until this session first mutates
-            # the tree, at which point _ensure_private_fs() copies it.
+            # Shared immutable tuple base tree across all sessions. Mutating
+            # operations copy only the ancestor spine (_cow_path), so read-only
+            # sessions perform zero copying and writes copy <1 KiB.
             self.fs: Node = honeyfs.get_tree()
         except Exception:
             self._log.failure("ERROR: Failed to load filesystem")
             sys.exit(2)
         self._private_fs: bool = False
+        self._full_private_fs: bool = False
         # (SwapTotal, SwapFree) in kB once swapon/swapoff changed this
         # session's /proc/swaps; the generated /proc/meminfo reports it.
         self.swap_kb: tuple[int, int] | None = None
@@ -273,14 +281,105 @@ class HoneyPotFilesystem:
             except Exception as e:
                 self._log.info("Failed to load honeyfs {error!r}", error=e)
 
-    def _ensure_private_fs(self) -> None:
-        """Copy the shared base tree the first time this session mutates it.
+    def _thaw_node(self, node: Node) -> list[Any]:
+        """Shallowly copy a single immutable tuple node into a mutable list.
 
-        Every mutating method calls this before fetching the node it will
-        change, so writes land on a private copy and the base tree stays
-        pristine for other sessions. Read-only sessions never copy.
+        For directories, A_CONTENTS becomes a shallow list whose child entries
+        remain shared immutable tuples until individually mutated. Any
+        file_attrs entry keyed by id(node) is rekeyed to the new mutable list.
         """
-        if not self._private_fs:
+        if isinstance(node, list):
+            if node[A_TYPE] == T_DIR and isinstance(node[A_CONTENTS], tuple):
+                node[A_CONTENTS] = list(node[A_CONTENTS])
+            return node
+        mutable = list(node)
+        if mutable[A_TYPE] == T_DIR and isinstance(mutable[A_CONTENTS], _SEQ):
+            mutable[A_CONTENTS] = list(mutable[A_CONTENTS])
+        entry = self.file_attrs.pop(id(node), None)
+        if entry is not None:
+            self.file_attrs[id(mutable)] = (mutable, set(entry[1]))
+        self._private_fs = True
+        return mutable
+
+    def _cow_path(
+        self, path: str, follow_symlinks: bool = True, _depth: int = 0
+    ) -> list[Any] | None:
+        """Ancestor-spine copy-on-write for ``path``.
+
+        Thaws only the nodes along the path from ``/`` to ``path`` (following
+        symlinks the same way ``getfile`` does), returning the mutable list
+        node at ``path`` or ``None`` if ``path`` does not exist. All sibling
+        subtrees remain untouched shared immutable tuples.
+        """
+        if _depth > 40:
+            return None
+        # First verify the path exists without mutating anything on miss.
+        if _depth == 0 and self.getfile(path, follow_symlinks=follow_symlinks) is None:
+            return None
+        root = self._thaw_node(self.fs)
+        self.fs = root
+        if path in ("", "/"):
+            return root
+        pieces = [piece for piece in path.strip("/").split("/") if piece]
+        if not pieces:
+            return root
+        curr: list[Any] = root
+        for idx, piece in enumerate(pieces):
+            if curr[A_TYPE] != T_DIR or not isinstance(curr[A_CONTENTS], list):
+                return None
+            children = curr[A_CONTENTS]
+            pos = -1
+            child: Node | None = None
+            for i, cand in enumerate(children):
+                if cand[A_NAME] == piece:
+                    pos = i
+                    child = cand
+                    break
+            if child is None:
+                return None
+            is_last = idx == len(pieces) - 1
+            if child[A_TYPE] == T_LINK and (not is_last or follow_symlinks):
+                target = child[A_TARGET]
+                if not target:
+                    return None
+                resolved = target if target.startswith("/") else "/" + target
+                if not is_last:
+                    resolved = resolved.rstrip("/") + "/" + "/".join(pieces[idx + 1 :])
+                return self._cow_path(
+                    resolved, follow_symlinks=follow_symlinks, _depth=_depth + 1
+                )
+            mutable_child = self._thaw_node(child)
+            if mutable_child is not child:
+                children[pos] = mutable_child
+            curr = mutable_child
+        return curr
+
+    def _cow_dir_children(
+        self, path: str, follow_symlinks: bool = True
+    ) -> list[Node]:
+        """Return the mutable children list of the directory at ``path`` via
+        ancestor-spine COW, raising FileNotFound or NotADirectoryError."""
+        node = self._cow_path(path, follow_symlinks=follow_symlinks)
+        if node is None:
+            raise FileNotFound
+        if node[A_TYPE] != T_DIR:
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+        if isinstance(node[A_CONTENTS], tuple):
+            node[A_CONTENTS] = list(node[A_CONTENTS])
+        return node[A_CONTENTS]  # type: ignore[no-any-return]
+
+    def _ensure_private_fs(self, path: str | None = None) -> None:
+        """Ensure the filesystem (or a specific path spine) is privately mutable.
+
+        When ``path`` is given, performs O(depth) ancestor-spine COW only.
+        When ``path`` is omitted (legacy callers/tests that subsequently mutate
+        arbitrary nodes returned by ``getfile()``), performs a full structural
+        clone once per session.
+        """
+        if path is not None:
+            self._cow_path(path)
+            return
+        if not self._full_private_fs:
             if self.file_attrs:
                 new_attrs: dict[int, tuple[Node, set[str]]] = {}
                 self.fs = _clone_node_rekey(self.fs, self.file_attrs, new_attrs)
@@ -288,21 +387,23 @@ class HoneyPotFilesystem:
             else:
                 self.fs = _clone_node(self.fs)
             self._private_fs = True
+            self._full_private_fs = True
 
     def init_honeyfs(self, honeyfs_path: str) -> None:
         """
         Explore the honeyfs at 'honeyfs_path' and set all A_REALFILE attributes on
         the virtual filesystem.
         """
-        self._ensure_private_fs()
         for path, _directories, filenames in os.walk(honeyfs_path):
             for filename in filenames:
                 realfile_path: str = os.path.join(path, filename)
                 virtual_path: str = "/" + os.path.relpath(realfile_path, honeyfs_path)
 
-                f: Node | None = self.getfile(virtual_path, follow_symlinks=False)
-                if f and f[A_TYPE] == T_FILE:
-                    self.update_realfile(f, realfile_path)
+                probe: Node | None = self.getfile(virtual_path, follow_symlinks=False)
+                if probe and probe[A_TYPE] == T_FILE:
+                    f = self._cow_path(virtual_path, follow_symlinks=False)
+                    if f is not None:
+                        self.update_realfile(f, realfile_path)
 
     def resolve_path(self, pathspec: str, cwd: str) -> str:
         """
@@ -414,7 +515,7 @@ class HoneyPotFilesystem:
         cwd: str = ""
         p: Node | None = self.fs
         for idx, piece in enumerate(pieces):
-            if not isinstance(p, list) or not isinstance(p[A_CONTENTS], list):
+            if not isinstance(p, _SEQ) or not isinstance(p[A_CONTENTS], _SEQ):
                 # missing, or an attempt to descend into a non-directory
                 return None
             if piece not in [x[A_NAME] for x in p[A_CONTENTS]]:
@@ -500,8 +601,7 @@ class HoneyPotFilesystem:
         The caller owns entry: it must not still be linked elsewhere in the
         tree (move callers unlink_entry it from its old parent first).
         """
-        self._ensure_private_fs()
-        directory = self.get_path(dirpath)
+        directory = self._cow_dir_children(dirpath)
         name = entry[A_NAME]
         for existing in [x for x in directory if x[A_NAME] == name]:
             if existing is not entry:
@@ -511,8 +611,16 @@ class HoneyPotFilesystem:
 
     def unlink_entry(self, entry: Node, dirpath: str) -> None:
         """Remove entry from the directory at dirpath."""
-        self._ensure_private_fs()
-        self.get_path(dirpath).remove(entry)
+        directory = self._cow_dir_children(dirpath)
+        try:
+            directory.remove(entry)
+        except ValueError:
+            # If entry was thawed/replaced, remove by name match.
+            for idx, existing in enumerate(directory):
+                if existing is entry or existing[A_NAME] == entry[A_NAME]:
+                    directory.pop(idx)
+                    return
+            raise
 
     def mkfile(
         self,
@@ -539,8 +647,7 @@ class HoneyPotFilesystem:
         if check_attrs:
             self.check_write(clean, append=False)
 
-        self._ensure_private_fs()
-        _dir = self.get_path(_path)
+        _dir = self._cow_dir_children(_path)
         outfile: str = posixpath.basename(clean)
         if outfile in [x[A_NAME] for x in _dir]:
             existing = next(x for x in _dir if x[A_NAME] == outfile)
@@ -570,9 +677,8 @@ class HoneyPotFilesystem:
         parent = posixpath.dirname(path.rstrip("/")) or "/"
         if self.is_immutable(parent, follow_symlinks=True):
             raise OSError(errno.EPERM, "Operation not permitted", path)
-        self._ensure_private_fs()
         try:
-            directory = self.get_path(posixpath.dirname(path.strip("/")))
+            directory = self._cow_dir_children(posixpath.dirname(path.strip("/")))
         except (IndexError, FileNotFound):
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), path) from None
         directory.append(
@@ -627,8 +733,7 @@ class HoneyPotFilesystem:
         exact: set[str] | None = None,
     ) -> None:
         """Update ext2/3/4 attribute flags on ``path``."""
-        self._ensure_private_fs()
-        node = self.getfile(path, follow_symlinks=True)
+        node = self._cow_path(path, follow_symlinks=True)
         if node is None:
             raise FileNotFound
         if exact is not None:
@@ -646,7 +751,7 @@ class HoneyPotFilesystem:
     def drop_attrs(self, node: Node) -> None:
         """Drop stored attributes for ``node`` (and its children if a directory)."""
         self.file_attrs.pop(id(node), None)
-        if node[A_TYPE] == T_DIR and isinstance(node[A_CONTENTS], list):
+        if node[A_TYPE] == T_DIR and isinstance(node[A_CONTENTS], _SEQ):
             for child in node[A_CONTENTS]:
                 self.drop_attrs(child)
 
@@ -865,7 +970,7 @@ class HoneyPotFilesystem:
             os.remove(self.tempfiles[fd])
         else:
             os.rename(self.tempfiles[fd], shasumfile)
-        fnode = self.getfile(self.filenames[fd])
+        fnode = self._cow_path(self.filenames[fd], follow_symlinks=True)
         if fnode is not None and fnode[A_REALFILE] == self.tempfiles[fd]:
             fnode[A_REALFILE] = None
         self.update_realfile(fnode, shasumfile)
@@ -905,8 +1010,7 @@ class HoneyPotFilesystem:
         if len(self.get_path(p)) > 0:
             raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), p)
         self.check_unlink(p)
-        self._ensure_private_fs()
-        pdir = self.get_path(parent, follow_symlinks=True)
+        pdir = self._cow_dir_children(parent, follow_symlinks=True)
         for i in pdir[:]:
             if i[A_NAME] == name:
                 self.drop_attrs(i)
@@ -916,24 +1020,21 @@ class HoneyPotFilesystem:
 
     def utime(self, path: str, _atime: float, mtime: float) -> None:
         self.check_modify_meta(path)
-        self._ensure_private_fs()
-        p: Node | None = self.getfile(path)
+        p: list[Any] | None = self._cow_path(path, follow_symlinks=True)
         if not p:
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
         p[A_CTIME] = mtime
 
     def chmod(self, path: str, perm: int) -> None:
         self.check_modify_meta(path)
-        self._ensure_private_fs()
-        p: Node | None = self.getfile(path)
+        p: list[Any] | None = self._cow_path(path, follow_symlinks=True)
         if not p:
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
         p[A_MODE] = stat.S_IFMT(p[A_MODE]) | perm
 
     def chown(self, path: str, uid: int, gid: int) -> None:
         self.check_modify_meta(path)
-        self._ensure_private_fs()
-        p: Node | None = self.getfile(path)
+        p: list[Any] | None = self._cow_path(path, follow_symlinks=True)
         if not p:
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
         if uid != -1:
@@ -943,7 +1044,6 @@ class HoneyPotFilesystem:
 
     def remove(self, path: str) -> None:
         self.check_unlink(path)
-        self._ensure_private_fs()
         p: Node | None = self.getfile(path, follow_symlinks=False)
         if not p:
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
@@ -1037,8 +1137,7 @@ class HoneyPotFilesystem:
         the rename(2) semantics real mv(1) and the SFTP client rely on.
         """
         self.check_rename(oldpath, newpath)
-        self._ensure_private_fs()
-        old: Node | None = self.getfile(oldpath, follow_symlinks=False)
+        old: list[Any] | None = self._cow_path(oldpath, follow_symlinks=False)
         if not old:
             raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
         self.unlink_entry(old, posixpath.dirname(oldpath))
@@ -1080,10 +1179,10 @@ class HoneyPotFilesystem:
         return path
 
     def update_size(self, filename: str, size: int) -> None:
-        self._ensure_private_fs()
-        f: Node | None = self.getfile(filename)
-        if not f:
+        probe: Node | None = self.getfile(filename)
+        if not probe or probe[A_TYPE] != T_FILE:
             return
-        if f[A_TYPE] != T_FILE:
+        f: list[Any] | None = self._cow_path(filename, follow_symlinks=True)
+        if not f:
             return
         f[A_SIZE] = size

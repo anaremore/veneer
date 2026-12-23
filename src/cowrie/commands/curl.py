@@ -31,6 +31,7 @@ from cowrie.core.download import (
     collect_body,
     fetch,
     outbound_allowed,
+    probe_status_cache,
     outbound_rate_limiter,
     report_download_failure,
 )
@@ -551,6 +552,45 @@ class Command_curl(HoneyPotCommand):
         self.errorWrite(f"curl: ({code}) {message}\n")
         self.exit(code)
 
+    def _status_key(self) -> str:
+        method = "HEAD" if self.head_request else "GET"
+        url = getattr(self, "url", b"")
+        return f"{method} {url.decode(errors='replace')}" if url else ""
+
+    def _replay_status(self, cached: dict[str, Any]) -> None:
+        """Answer a body-discarded probe with the response this URL last gave
+        a real fetch (see :class:`cowrie.core.download.StatusCache`). Nothing
+        goes out; the status line, headers and timings look like a fetch."""
+        self._log.info(
+            "curl: replaying cached HTTP {code} for {url}",
+            code=cached["code"],
+            url=self.url.decode(errors="replace"),
+        )
+        self.remote_ip = cached.get("remote_ip") or self.remote_ip
+        self._min_total = random.uniform(0.04, 0.25)
+        self._t_dns = time.monotonic()
+        self._connected()
+        self._t_first = time.monotonic()
+        self.http_code = int(cached["code"])
+        self.reason = cached.get("reason")
+        headers = [
+            ("Date", formatdate(usegmt=True)) if key.lower() == "date" else (key, value)
+            for key, value in cached.get("headers", [])
+        ]
+        self._note_headers(self.http_code, headers)
+        for key, value in headers:
+            if key.lower() == "content-type":
+                self.content_type = value
+        if cached.get("effective_url"):
+            self.effective_url = cached["effective_url"]
+        if self.fail_on_error and self.http_code >= 400:
+            self._fail(22, f"The requested URL returned error: {self.http_code}")
+            return
+        if self.head_request or self.include_headers or self.dump_header_stdout:
+            self.write(self._header_block(self.http_code, headers))
+        self._meter_update(final=True)
+        self.exit()
+
     def _handle_local_service(self, urldata: Any) -> bool:
         if self.host == "169.254.169.254":
             self._meter_start()
@@ -890,10 +930,15 @@ class Command_curl(HoneyPotCommand):
         # probe budget they are not sent, which stops relays that probe status
         # codes or enumerate tokens through the sensor. Checked before the
         # per-host limiter so a refused request spends no allowance there.
-        if not outbound_allowed(
-            self, "curl", self.host, body_discarded=self.discard_body or self.head_request
-        ):
-            self._connect_fail("Connection timed out")
+        probe = self.discard_body or self.head_request
+        if not outbound_allowed(self, "curl", self.host, body_discarded=probe):
+            # A URL already fetched for real answers again as it did; any
+            # other URL (a token, a key, a fresh path) times out.
+            cached = probe_status_cache.get(self._status_key()) if probe else None
+            if cached is not None:
+                self._replay_status(cached)
+            else:
+                self._connect_fail("Connection timed out")
             return
 
         if not curl_rate_limiter.check(self.host):
@@ -1179,6 +1224,16 @@ class Command_curl(HoneyPotCommand):
         final_url = getattr(getattr(response, "request", None), "absoluteURI", None)
         if isinstance(final_url, bytes):
             self.effective_url = final_url.decode(errors="replace")
+        probe_status_cache.record(
+            self._status_key(),
+            {
+                "code": self.http_code,
+                "reason": self.reason,
+                "headers": headers[:40],
+                "remote_ip": self.remote_ip,
+                "effective_url": self.effective_url,
+            },
+        )
 
         if self.fail_on_error and self.http_code >= 400:
             abort_body(response)

@@ -157,6 +157,10 @@ class CurlCommandTests(ShellCase):
                 "cowrie.core.download.treq.get",
                 lambda url, agent=None, **kw: defer.succeed(response),
             ),
+            mock.patch(
+                "cowrie.core.download.treq.head",
+                lambda url, agent=None, **kw: defer.succeed(response),
+            ),
             mock.patch("cowrie.commands.curl.collect_body", fake_collect),
             mock.patch("cowrie.commands.curl.abort_body", lambda r: None),
             # Every test fetches from the same address.
@@ -169,15 +173,42 @@ class CurlCommandTests(ShellCase):
         # past the probe budget they are not sent at all, which stops relays
         # that probe status codes or enumerate tokens through the sensor.
         line = "curl -s -o /dev/null -w '%{http_code}\\n' http://8.8.8.8/x"
-        outs = [self.serve(line) for _ in range(3)]
+        outs = [self.serve(f"{line}{i}") for i in range(3)]
         self.assertEqual(outs, [b"200\n"] * 3)
         with mock.patch.object(curlmod, "resolve_allowed") as resolve:
-            out = self.serve(line)
+            out = self.serve(line + "-unseen")
         resolve.assert_not_called()
         self.assertEqual(out, b"000\n")
         # /dev/null stays a character device.
         node = self.proto.fs.getfile("/dev/null")
         self.assertEqual(node[fs.A_TYPE], fs.T_CHR)
+
+    def test_spent_probe_budget_replays_the_last_status_for_a_seen_url(self) -> None:
+        # A bot repeating its connectivity check keeps seeing what it saw;
+        # nothing goes out for the replay.
+        line = "curl -s -o /dev/null -w '%{http_code}\\n' http://8.8.8.8/check"
+        self.assertEqual(self.serve(line, code=301), b"301\n")
+        for i in range(2):
+            self.serve(f"curl -s -o /dev/null http://8.8.8.8/other{i}")
+        with mock.patch.object(curlmod, "resolve_allowed") as resolve:
+            out = self.serve(line)
+            head = self.serve("curl -sI http://8.8.8.8/check")
+        resolve.assert_not_called()
+        self.assertEqual(out, b"301\n")
+        # A HEAD of the same URL was never fetched for real: it times out.
+        self.assertEqual(head, b"")
+
+    def test_replayed_head_request_prints_the_cached_headers(self) -> None:
+        line = "curl -sI http://8.8.8.8/h"
+        first = self.serve(line)
+        self.assertIn(b"content-type: text/plain", first.lower())
+        for i in range(2):
+            self.serve(f"curl -sI http://8.8.8.8/h{i}")
+        with mock.patch.object(curlmod, "resolve_allowed") as resolve:
+            again = self.serve(line)
+        resolve.assert_not_called()
+        self.assertTrue(again.startswith(b"HTTP/1.1 200 OK\r\n"), again)
+        self.assertIn(b"content-type: text/plain", again.lower())
 
     def test_write_out_after_body(self) -> None:
         out = self.serve("curl -s -w '[%{http_code} %{size_download}]' http://8.8.8.8/x")
@@ -227,6 +258,56 @@ class CurlCommandTests(ShellCase):
             rb"^curl: \(7\) Failed to connect to localhost port 4444 after \d+ ms: "
             rb"Connection refused\n000 7\n$",
         )
+
+
+class TimeKeywordTests(ShellCase):
+    def test_time_reports_on_stderr_after_the_command(self) -> None:
+        out = self.run_line("time echo hi; echo rc=$?")
+        self.assertRegex(
+            out,
+            rb"^hi\n\nreal\t0m0\.\d{3}s\nuser\t0m0\.\d{3}s\nsys\t0m0\.\d{3}s\nrc=0\n$",
+        )
+
+    def test_time_keeps_the_command_status_and_redirects(self) -> None:
+        out = self.run_line("time false 2>/dev/null; echo rc=$?")
+        # The redirection is the command's: bash still reports on its own stderr.
+        self.assertRegex(out, rb"^\nreal\t0m0\.\d{3}s\nuser\t[^\n]+\nsys\t[^\n]+\nrc=1\n$")
+
+    def test_time_posix_format(self) -> None:
+        out = self.run_line("time -p true")
+        self.assertRegex(out, rb"^real \d+\.\d\d\nuser \d+\.\d\d\nsys \d+\.\d\d\n$")
+
+
+class CopiedBinaryTests(ShellCase):
+    def test_copied_binary_runs_as_the_original(self) -> None:
+        want = self.run_line("uname -a")
+        self.assertTrue(want.startswith(b"Linux "), want)
+        self.assertEqual(self.run_line("cp /bin/uname /tmp/q_123; /tmp/q_123 -a"), want)
+        self.assertEqual(self.run_line("cd /tmp; ./q_123 -a"), want)
+        self.assertEqual(self.run_line("mv /tmp/q_123 /tmp/r; /tmp/r -a"), want)
+
+    def test_hard_link_runs_as_the_original(self) -> None:
+        want = self.run_line("uname -s")
+        self.assertEqual(self.run_line("ln /usr/bin/uname /tmp/hl; /tmp/hl -s"), want)
+
+    def test_copy_stands_for_the_original_bytes(self) -> None:
+        # A file with no stored bytes reads as an image synthesized from a
+        # path; a copy synthesizes from the original's, so md5sum matches.
+        self.run_line("cp /bin/uname /tmp/u2")
+        node = self.proto.fs.getfile("/tmp/u2")
+        self.assertEqual(self.proto.fs.content_origin("/tmp/u2", node), "/bin/uname")
+        self.run_line("cp /tmp/u2 /tmp/u2b")
+        node = self.proto.fs.getfile("/tmp/u2b")
+        self.assertEqual(self.proto.fs.content_origin("/tmp/u2b", node), "/bin/uname")
+
+    def test_overwritten_copy_is_no_longer_the_original(self) -> None:
+        self.run_line("cp /bin/uname /tmp/u3")
+        node = self.proto.fs.getfile("/tmp/u3")
+        script = b"#!/bin/sh\necho mine\n"
+        node[fs.A_CONTENTS] = script
+        node[fs.A_SIZE] = len(script)
+        self.assertEqual(self.proto.fs.content_origin("/tmp/u3", node), "/tmp/u3")
+        self.assertEqual(self.run_line("/tmp/u3"), b"mine\n")
 
 
 class BackgroundJobTests(ShellCase):

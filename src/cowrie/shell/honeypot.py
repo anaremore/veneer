@@ -1203,6 +1203,38 @@ class HoneyPotShell:
         ):
             cleanup()
 
+    def _strip_time(self, tokens: list[str]) -> None:
+        """Consume a leading ``time`` keyword (and ``-p``) from ``tokens`` in
+        place, and queue the report bash prints on stderr once the command
+        finishes. The report is a continuation, so it runs after the command
+        however the command ends (not found, a function body, a paused
+        download) and leaves ``$?`` as the command set it. Without this the
+        keyword falls through as "time: command not found", which no bash
+        prints."""
+        tokens.pop(0)
+        posix = False
+        while tokens and tokens[0] in ("-p", "--"):
+            if tokens.pop(0) == "--":
+                break
+            posix = True
+        started = time.monotonic()
+
+        def report() -> None:
+            real = max(time.monotonic() - started, 0.001)
+            user = min(real, 0.001 + real / 50)
+            sys_ = min(real, 0.002 + real / 80)
+            if posix:
+                text = f"real {real:.2f}\nuser {user:.2f}\nsys {sys_:.2f}\n"
+            else:
+                text = "\n" + "".join(
+                    f"{label}\t{int(value // 60)}m{value % 60:.3f}s\n"
+                    for label, value in (("real", real), ("user", user), ("sys", sys_))
+                )
+            self._write_shell_error(text.encode())
+            self._advance()
+
+        self._prepend_pending([_Continuation(fn=report)])
+
     def _strip_exec(self, tokens: list[str]) -> tuple[bool, bool]:
         """Consume a leading ``exec`` and its options from ``tokens`` in place.
 
@@ -1550,6 +1582,9 @@ class HoneyPotShell:
                 continue
             cmd_tokens = [piece, *cmdAndArgs]
             break
+
+        if not assignments and cmd_tokens and cmd_tokens[0] == "time":
+            self._strip_time(cmd_tokens)
 
         exec_seen, exec_replace = self._strip_exec(cmd_tokens)
 

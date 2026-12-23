@@ -230,6 +230,7 @@ def generate_decoys(
     _accounts(c, skel)
     _os_files(c)
     _proc_files(c)
+    _proc_sys(c)
     _ssh_material(c)
     _secrets(c)
     _model_and_data(c)
@@ -673,6 +674,77 @@ def _proc_files(c: _Ctx) -> None:
         rows.append(f"{i:4d}: {hexaddr(lst.ip, lst.port)} 00000000:0000 0A 00000000:00000000 00:00000000 "
                     f"00000000 {c.uids[lst.user]:5d}        0 {r.randint(15000, 99000)} 1 {_hex(r, 16)} 100 0 0 10 0")
     c.put("proc/net/tcp", "\n".join(rows) + "\n")
+
+
+def _proc_sys(c: _Ctx) -> None:
+    """/proc/sys as a stock Ubuntu/Debian/RHEL kernel sets it. Probes read
+    kernel/yama/ptrace_scope before trying ptrace injection, fs/binfmt_misc
+    before registering an interpreter, and kernel/hostname to compare with
+    `hostname`; an empty /proc/sys is a tell no real host has. hostname,
+    osrelease, version and random/* are generated per read by the shell; the
+    values written here stand in for anything that reads the tree directly."""
+    r = c.rng("proc-sys")
+    mem_kib = mem_total_kb(c.p)
+    threads_max = mem_kib // 4 // 32
+    values: dict[str, str] = {
+        "kernel/hostname": c.host,
+        "kernel/domainname": "(none)",
+        "kernel/ostype": "Linux",
+        "kernel/osrelease": c.os["kernel_version"],
+        "kernel/version": c.os["kernel_build_string"],
+        "kernel/pid_max": "4194304",
+        "kernel/threads-max": str(threads_max),
+        "kernel/ngroups_max": "65536",
+        "kernel/randomize_va_space": "2",
+        "kernel/kptr_restrict": "1",
+        "kernel/dmesg_restrict": "1",
+        "kernel/perf_event_paranoid": "4" if c.fam == "ubuntu" else "2",
+        "kernel/unprivileged_bpf_disabled": "2",
+        "kernel/sysrq": "176" if c.fam == "ubuntu" else "16",
+        "kernel/panic": "0",
+        "kernel/printk": "4\t4\t1\t7",
+        # The NVIDIA driver taints the kernel: proprietary (P) and out of tree (O).
+        "kernel/tainted": "4097" if c.has_gpu else "0",
+        "kernel/core_pattern": (
+            "|/usr/share/apport/apport -p%p -s%s -c%c -d%d -P%P -u%u -g%g -- %E"
+            if c.fam == "ubuntu" else "core"
+        ),
+        "kernel/nmi_watchdog": "1",
+        "kernel/watchdog": "1",
+        "kernel/numa_balancing": "1",
+        "kernel/hung_task_timeout_secs": "120",
+        "kernel/yama/ptrace_scope": "1" if c.fam == "ubuntu" else "0",
+        "kernel/random/entropy_avail": "256",
+        "kernel/random/poolsize": "256",
+        "net/core/somaxconn": "4096",
+        "net/core/rmem_max": "212992",
+        "net/core/wmem_max": "212992",
+        "net/ipv4/ip_forward": "1" if c.docker else "0",
+        "net/ipv4/tcp_syncookies": "1",
+        "net/ipv4/ip_local_port_range": "32768\t60999",
+        "net/ipv4/tcp_congestion_control": "cubic",
+        "net/ipv4/conf/all/rp_filter": "2",
+        "net/ipv6/conf/all/disable_ipv6": "0",
+        "vm/swappiness": "60",
+        "vm/overcommit_memory": "0",
+        # Ubuntu raised the default in 23.10.
+        "vm/max_map_count": (
+            "1048576" if c.fam == "ubuntu" and c.os["version_id"] >= "23.10" else "65530"
+        ),
+        "vm/nr_hugepages": "0",
+        "fs/file-max": "9223372036854775807",
+        "fs/file-nr": f"{r.randint(9000, 26000)}\t0\t9223372036854775807",
+        "fs/nr_open": "1048576",
+        "fs/inotify/max_user_watches": str(min(1048576, mem_kib // 1024 * 8)),
+        "fs/inotify/max_user_instances": "128",
+        "fs/suid_dumpable": "2" if c.fam == "ubuntu" else "0",
+        # binfmt_misc is mounted at boot by systemd; "register" is write-only.
+        "fs/binfmt_misc/status": "enabled",
+        "fs/binfmt_misc/register": "",
+        "user/max_user_namespaces": str(threads_max // 2),
+    }
+    for rel, value in values.items():
+        c.put(f"proc/sys/{rel}", value + "\n" if value else "")
 
 
 # -------------------------------------------------------------- ssh files ---

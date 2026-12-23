@@ -167,10 +167,54 @@ probe_budget = OutboundBudget(
 )
 
 
+class StatusCache:
+    """The last real response seen for each URL, kept for ``ttl_seconds``.
+
+    Once the probe budget is spent, a repeated connectivity check (``curl -so
+    /dev/null -w '%{http_code}' https://github.com``) is answered from here
+    instead of timing out: a bot polling the same URL keeps seeing what it saw,
+    while a relay enumerating unique URLs (tokens, keys, paths) gets nothing,
+    because only URLs that were really fetched are ever in it. Bounded: the
+    oldest entry is dropped when full.
+    """
+
+    def __init__(self, ttl_seconds: int = 3600, max_entries: int = 2000) -> None:
+        self.ttl = ttl_seconds
+        self.max_entries = max_entries
+        self._entries: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def record(self, url: str, response: dict[str, Any]) -> None:
+        if not url or self.max_entries <= 0:
+            return
+        self._entries.pop(url, None)
+        while len(self._entries) >= self.max_entries:
+            self._entries.pop(next(iter(self._entries)))
+        self._entries[url] = (time.monotonic(), response)
+
+    def get(self, url: str) -> dict[str, Any] | None:
+        entry = self._entries.get(url)
+        if entry is None:
+            return None
+        stamp, response = entry
+        if time.monotonic() - stamp > self.ttl:
+            del self._entries[url]
+            return None
+        return response
+
+    def reset(self) -> None:
+        self._entries.clear()
+
+
+probe_status_cache = StatusCache(
+    ttl_seconds=CowrieConfig.getint("shell", "outbound_budget_window", fallback=3600)
+)
+
+
 def reset_outbound_budgets() -> None:
     """Forget every recorded fetch (tests share the module-level budgets)."""
     outbound_budget.reset()
     probe_budget.reset()
+    probe_status_cache.reset()
 
 
 def client_source(command: Any) -> str:

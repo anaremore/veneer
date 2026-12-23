@@ -402,9 +402,46 @@ mkdir -p "$INSTALL_DIR/runtime"
 if compgen -G "$INSTALL_DIR/runtime.prev/ssh_host_*" >/dev/null; then
   cp -p "$INSTALL_DIR"/runtime.prev/ssh_host_* "$INSTALL_DIR/runtime/"
 fi
+# `seed: auto` draws a new seed on every build, and the seed drives the whole
+# identity (hostname, users, keys, IPs): left as-is, each upgrade would turn the
+# sensor into a different machine in front of returning attackers. Pin the seed
+# the running sensor already has, and on a fresh install write the one this
+# build drew back into persona.yaml.
+pin_persona_seed() {
+  "$VENV/bin/python" - "$INSTALL_DIR/persona.yaml" "$1" <<'PY'
+import re, sys
+path, seed = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+pattern = re.compile(r"""^seed:[ \t]*(?:auto|"auto"|'auto')?[ \t]*(#.*)?$""", re.M)
+if not pattern.search(text):
+    sys.exit(1)
+text = pattern.sub(lambda m: f'seed: "{seed}"' + (f"  {m.group(1)}" if m.group(1) else ""), text, count=1)
+open(path, "w", encoding="utf-8").write(text)
+PY
+}
+profile_seed() {
+  "$VENV/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("seed") or "")' \
+    "$1" 2>/dev/null || true
+}
+persona_seed_is_auto() {
+  grep -Eq "^seed:[[:space:]]*(auto|\"auto\"|'auto')?[[:space:]]*(#.*)?\$" "$INSTALL_DIR/persona.yaml"
+}
+if persona_seed_is_auto && [[ -f "$INSTALL_DIR/runtime.prev/profile.json" ]]; then
+  PREV_SEED="$(profile_seed "$INSTALL_DIR/runtime.prev/profile.json")"
+  if [[ -n "$PREV_SEED" ]]; then
+    pin_persona_seed "$PREV_SEED" || die "could not pin the running sensor's seed into persona.yaml"
+    warn "persona.yaml had 'seed: auto'; pinned the running sensor's seed so its identity is kept."
+  fi
+fi
 (cd "$INSTALL_DIR" && "$VENV/bin/veneer" build -c "$INSTALL_DIR/persona.yaml" \
   -o "$INSTALL_DIR/runtime" --data "$DATA_DIR/ssh")
 "$VENV/bin/veneer" verify -r "$INSTALL_DIR/runtime"
+if persona_seed_is_auto; then
+  NEW_SEED="$(profile_seed "$INSTALL_DIR/runtime/profile.json")"
+  [[ -n "$NEW_SEED" ]] || die "build wrote no seed to runtime/profile.json"
+  pin_persona_seed "$NEW_SEED" || die "could not pin the drawn seed into persona.yaml"
+  log "Pinned the drawn seed into persona.yaml so later upgrades keep this identity."
+fi
 
 SSH_PORT="$("$VENV/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"]["ssh"]["listen_port"])' \
   "$INSTALL_DIR/runtime/profile.json" 2>/dev/null || echo 2222)"

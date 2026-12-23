@@ -652,6 +652,29 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
         return node is not None and node is self.fs.getfile(b)
 
     def _emulation(self, path: str) -> type[command.HoneyPotCommand] | None:
+        """The emulated command registered under any path to this file, or
+        under the original a copy or hard link of it was made from (cp
+        /bin/uname /tmp/x runs as uname until something is written over it)."""
+        emulation = self._registered_emulation(path)
+        if emulation is not None:
+            return emulation
+        node = self.fs.getfile(path)
+        if node is None:
+            return None
+        origin = self.fs.content_origin(path, node)
+        original = self.fs.getfile(origin) if origin != path else None
+        if (
+            original is not None
+            and original is not node
+            and original[fs.A_SIZE] == node[fs.A_SIZE]
+            and original[fs.A_REALFILE] == node[fs.A_REALFILE]
+        ):
+            return self._registered_emulation(origin)
+        return None
+
+    def _registered_emulation(
+        self, path: str
+    ) -> type[command.HoneyPotCommand] | None:
         """The emulated command registered under any path to this file."""
         if path in self.commands:
             return self.commands[path]

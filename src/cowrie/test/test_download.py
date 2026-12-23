@@ -351,3 +351,30 @@ class TestCollectBody(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStatusCache(unittest.TestCase):
+    def test_records_and_replays_within_the_ttl(self) -> None:
+        cache = download.StatusCache(ttl_seconds=60, max_entries=10)
+        cache.record("GET http://a/", {"code": 204})
+        self.assertEqual(cache.get("GET http://a/"), {"code": 204})
+        self.assertIsNone(cache.get("GET http://b/"))
+
+    def test_entries_expire(self) -> None:
+        cache = download.StatusCache(ttl_seconds=60)
+        with mock.patch("cowrie.core.download.time.monotonic", return_value=1000.0):
+            cache.record("GET http://a/", {"code": 200})
+        with mock.patch("cowrie.core.download.time.monotonic", return_value=1061.0):
+            self.assertIsNone(cache.get("GET http://a/"))
+
+    def test_bounded_drops_the_oldest(self) -> None:
+        cache = download.StatusCache(max_entries=2)
+        for i in range(3):
+            cache.record(f"GET http://{i}/", {"code": 200})
+        self.assertIsNone(cache.get("GET http://0/"))
+        self.assertIsNotNone(cache.get("GET http://2/"))
+
+    def test_reset_with_the_budgets(self) -> None:
+        download.probe_status_cache.record("GET http://a/", {"code": 200})
+        download.reset_outbound_budgets()
+        self.assertIsNone(download.probe_status_cache.get("GET http://a/"))

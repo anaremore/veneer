@@ -1248,3 +1248,19 @@ def test_fleet_digest_saves_offsets_in_state(tmp_path: Path) -> None:
     payload = json.loads(digest._remote_payload("x", [], [], {}, saved["offsets"]["n1"]))
     assert payload["use_offsets"] is True and payload["offsets"] == saved["offsets"]["n1"]
     assert json.loads(digest._remote_payload("x", [], [], {}))["use_offsets"] is False
+
+
+@pytest.mark.parametrize("os_profile", ["ubuntu-22.04", "ubuntu-24.04", "rocky-9"])
+def test_proc_sys_is_populated(os_profile: str) -> None:
+    # Probes read these before ptrace injection, binfmt registration, or a
+    # hostname cross-check; a missing /proc/sys is a tell no real host has.
+    profile = resolve_profile(_spec("dgx-h100-8x", os_profile=os_profile))
+    files = generate_decoys(profile, [], FIXED_NOW, {})
+    assert files["proc/sys/fs/binfmt_misc/status"] == b"enabled\n"
+    assert files["proc/sys/fs/binfmt_misc/register"] == b""
+    ptrace = b"1\n" if os_profile.startswith("ubuntu") else b"0\n"
+    assert files["proc/sys/kernel/yama/ptrace_scope"] == ptrace
+    assert files["proc/sys/kernel/hostname"].decode().strip() == profile["identity"]["hostname"]
+    assert files["proc/sys/kernel/osrelease"].decode().strip() == profile["os"]["kernel_version"]
+    max_map = b"1048576\n" if os_profile == "ubuntu-24.04" else b"65530\n"
+    assert files["proc/sys/vm/max_map_count"] == max_map

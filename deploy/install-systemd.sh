@@ -702,6 +702,13 @@ if (( EGRESS_ON )); then
   systemctl enable "$EGRESS_UNIT" >/dev/null
   systemctl restart "$EGRESS_UNIT"  # before the sensors: they never run unfiltered
 fi
+# The per-role users must be able to traverse data/ before their units start. On a
+# pre-split upgrade data/ is still owned by the legacy user (often 0750) until it is
+# locked to root:root 0711 at the very end; without o+x here veneer-ssh/veneer-beacon
+# start "active" but get EACCES on data/ssh and data/beacon and silently log nothing.
+# Owner and group are left alone so a rollback to the legacy units still works.
+chmod o+x "$DATA_DIR"
+HEALTH_SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 systemctl restart "${UNITS[@]}"
 
 # --------------------------------------------------------------------------- optional :22 redirect
@@ -767,6 +774,12 @@ if (( healthy_streak < 3 )); then
     systemctl is-active --quiet "$u" || warn "  $u: NOT active -> journalctl -u $u -n 50"
   done
   die "post-restart health check failed after ${HEALTH_TIMEOUT}s; rolling back"
+fi
+# "active" is not enough: Cowrie keeps running when it cannot open its log or data dirs.
+if journalctl --quiet --no-pager --since "$HEALTH_SINCE" -u veneer-ssh.service -u veneer-beacon.service \
+     2>/dev/null | grep -q 'PermissionError'; then
+  warn "  a sensor logged PermissionError since restart -> journalctl -u veneer-ssh -u veneer-beacon -n 80"
+  die "post-restart health check failed: sensors cannot write their data dirs; rolling back"
 fi
 for u in "${HEALTH_UNITS[@]}"; do
   log "  $u: active"

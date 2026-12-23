@@ -14,7 +14,7 @@
 # addressed to this host is redirected (routed/forwarded :22 traffic is untouched).
 #
 # While the redirect is up, direct connections to the honeypot port that were NOT
-# redirected from :22 (ct status != dnat, arriving on a non-loopback interface) are
+# redirected from :22 (ct status & dnat == 0, arriving on a non-loopback interface) are
 # rejected with a TCP reset. Otherwise the same host key answers on :22 and :2222,
 # which fingerprints the sensor. nftables backend only (see "iptables" below).
 #
@@ -145,7 +145,7 @@ table inet $NFT_TABLE {
   }
   chain input {
     type filter hook input priority -10; policy accept;
-    iifname != "lo" tcp dport $TO_PORT ct status != dnat reject with tcp reset comment "$COMMENT direct-drop"
+    iifname != "lo" tcp dport $TO_PORT ct status & dnat == 0 reject with tcp reset comment "$COMMENT direct-drop"
   }
 }
 EOF

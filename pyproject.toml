@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veneer"
-version = "0.2.1"
+version = "0.2.2"
 description = "Procedural, anti-fingerprinting multi-protocol SSH & AI infrastructure honeypot."
 readme = "README.md"
 license = "BSD-3-Clause"

@@ -1264,3 +1264,24 @@ def test_proc_sys_is_populated(os_profile: str) -> None:
     assert files["proc/sys/kernel/osrelease"].decode().strip() == profile["os"]["kernel_version"]
     max_map = b"1048576\n" if os_profile == "ubuntu-24.04" else b"65530\n"
     assert files["proc/sys/vm/max_map_count"] == max_map
+
+
+def test_fleet_digest_reads_the_split_log_layout(tmp_path: Path) -> None:
+    # Since 0.2.0 the logs live in data/ssh/log and data/beacon/log; a digest still
+    # configured with the old data/log must read them, not report an empty hour.
+    digest = _load_script("fleet_digest")
+    data = tmp_path / "data"
+    (data / "ssh" / "log").mkdir(parents=True)
+    (data / "beacon" / "log").mkdir(parents=True)
+    ts = "2026-12-01T00:00:00.000000Z"
+    (data / "ssh" / "log" / "cowrie.json").write_text("".join(
+        json.dumps({"timestamp": ts, "eventid": "cowrie.login.failed", "src_ip": "203.0.113.9"}) + "\n"
+        for _ in range(4)))
+    (data / "beacon" / "log" / "beacon.jsonl").write_text("".join(
+        json.dumps({"timestamp": ts, "src_ip": "198.51.100.7", "service": "ray_8265", "path": "/"}) + "\n"
+        for _ in range(2)))
+    for log_dir in (data / "log", data, data / "ssh" / "log"):
+        _name, res = digest._query_local(
+            "n1", "2020-01-01T00:00:00", ["127.0.0.1"], [], {"log_dir": log_dir.as_posix(), "services": []}, {})
+        assert "error" not in res, res
+        assert (res["ssh"]["failed"], res["beacon"]["total"]) == (4, 2), log_dir

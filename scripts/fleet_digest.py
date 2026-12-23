@@ -16,7 +16,8 @@ Setup:
        "ssh_key": "~/.ssh/your_key",
        "ssh_user": "root",
        "ssh_port": 22,
-       "log_dir": "/opt/veneer/data/log",
+       "log_dir": "/opt/veneer/data/ssh/log",
+       "beacon_log_dir": "/opt/veneer/data/beacon/log",
        "services": ["veneer-ssh", "veneer-beacon", "veneer-elf-emu"],
        "skip_ips": ["127.0.0.1", "YOUR_HOME_IP"],
        "noise_ips": [],
@@ -25,7 +26,9 @@ Setup:
          {"name": "SENSOR-1", "ssh_host": "192.0.2.10", "public_ips": ["192.0.2.10"]}
        ]
      }
-     Per-node "log_dir", "services", "ssh_user" and "ssh_port" override the globals.
+     Per-node "log_dir", "beacon_log_dir", "services", "ssh_user" and "ssh_port" override
+     the globals. A pre-0.2.0 "log_dir" (/opt/veneer/data/log) is mapped to the split
+     ssh/log + beacon/log layout automatically.
   2. Environment overrides (all optional):
      VENEER_FLEET_NODES       path to the nodes JSON   (default: var/fleet_nodes.json)
      VENEER_FLEET_STATE       path to the state JSON   (default: var/fleet_digest_state.json)
@@ -98,6 +101,21 @@ SINCE = cfg["since"]
 SKIP_IPS = set(cfg["skip_ips"])
 KNOWN_SHAS = set(cfg["known_shas"])
 LOG_DIR = cfg["log_dir"].rstrip("/")
+BEACON_LOG_DIR = (cfg.get("beacon_log_dir") or "").rstrip("/")
+# Veneer >= 0.2.0 splits logs per role: <data>/ssh/log/cowrie.json and
+# <data>/beacon/log/beacon.jsonl. Accept the old <data>/log, <data> itself, or a
+# role dir, so a digest configured before the split keeps reading live logs.
+_base = LOG_DIR
+for _suffix in ("/ssh/log", "/log"):
+    if _base.endswith(_suffix):
+        _base = _base[: -len(_suffix)]
+        break
+if os.path.isdir(_base + "/ssh/log") and (
+    LOG_DIR == _base + "/ssh/log" or not os.path.isfile(LOG_DIR + "/cowrie.json")
+):
+    LOG_DIR = _base + "/ssh/log"
+    BEACON_LOG_DIR = BEACON_LOG_DIR or _base + "/beacon/log"
+BEACON_LOG_DIR = BEACON_LOG_DIR or LOG_DIR
 SERVICES = list(cfg["services"])
 NOISE_IPS = set(cfg.get("noise_ips") or [])
 NOISE_CREDS = set(cfg.get("noise_creds") or [])
@@ -269,7 +287,7 @@ for ip, clist in cmds_by_ip.items():
         ssh_humans.append({"ip": ip, "count": len(clist), "first": clist[0][0], "last": clist[-1][0], "samples": [c for _, c in clist[:6]]})
 
 # AI/GPU Beacon
-blog = LOG_DIR + "/beacon.jsonl"
+blog = BEACON_LOG_DIR + "/beacon.jsonl"
 beacon_total = 0
 beacon_by_svc = collections.Counter()
 beacon_ips = set()
@@ -436,6 +454,7 @@ def _remote_payload(
             "skip_ips": skip_ips,
             "known_shas": known_shas,
             "log_dir": str(opts.get("log_dir") or DEFAULT_LOG_DIR),
+            "beacon_log_dir": str(opts.get("beacon_log_dir") or ""),
             "services": list(opts.get("services") or DEFAULT_SERVICES),
             "noise_ips": list(opts.get("noise_ips") or []),
             "noise_creds": list(opts.get("noise_creds") or []),
@@ -765,6 +784,12 @@ def main() -> None:
         help="Comma-separated IPs to skip and redact in --local mode",
     )
     parser.add_argument("--log-dir", default=DEFAULT_LOG_DIR, help="Sensor log directory for --local mode")
+    parser.add_argument(
+        "--beacon-log-dir",
+        default="",
+        help="Beacon log directory for --local mode (default: found from --log-dir; "
+        "the split <data>/ssh/log + <data>/beacon/log layout is detected automatically)",
+    )
     parser.add_argument("--since", default="last", help="Watermark ('last', '1h', '24h', 'all', or ISO timestamp)")
     parser.add_argument("--no-save", action="store_true", help="Do not advance watermark/state")
     parser.add_argument("--discord", action="store_true", help="Post digest to Discord webhook")
@@ -808,7 +833,12 @@ def main() -> None:
         redact_ips = set(skip_ips)
         since = _parse_since(args.since, watermarks.get(node_name))
         since_map[node_name] = since
-        local_opts = {"log_dir": args.log_dir, "services": DEFAULT_SERVICES, "noise_creds": ["contec/contec"]}
+        local_opts = {
+            "log_dir": args.log_dir,
+            "beacon_log_dir": args.beacon_log_dir,
+            "services": DEFAULT_SERVICES,
+            "noise_creds": ["contec/contec"],
+        }
         _, res = _query_local(node_name, since, skip_ips, sorted(known_shas), local_opts,
                               node_offsets(node_name))
         ordered[node_name] = res
@@ -820,7 +850,11 @@ def main() -> None:
         ssh_key = cfg["ssh_key"]
         ssh_user = str(cfg.get("ssh_user", "root"))
         ssh_port = int(cfg.get("ssh_port", 22))
-        global_opts = {k: cfg[k] for k in ("log_dir", "services", "noise_ips", "noise_creds") if k in cfg}
+        global_opts = {
+            k: cfg[k]
+            for k in ("log_dir", "beacon_log_dir", "services", "noise_ips", "noise_creds")
+            if k in cfg
+        }
         skip_ips = list(cfg.get("skip_ips", ["127.0.0.1"]))
         redact_ips = set(skip_ips)
         for n in cfg["nodes"]:
@@ -835,7 +869,7 @@ def main() -> None:
             for node in cfg["nodes"]:
                 since = _parse_since(args.since, watermarks.get(node["name"]))
                 since_map[node["name"]] = since
-                node_opts = {**global_opts, **{k: node[k] for k in global_opts.keys() | {"log_dir", "services"} if k in node}}
+                node_opts = {**global_opts, **{k: node[k] for k in global_opts.keys() | {"log_dir", "beacon_log_dir", "services"} if k in node}}
                 futs.append(
                     ex.submit(
                         _query_node,

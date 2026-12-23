@@ -677,7 +677,9 @@ ExecStart=$VENV/bin/python -u $INSTALL_DIR/scripts/run_cowrie.py
 Restart=always
 RestartSec=3
 $HARDENING
-MemoryDenyWriteExecute=true
+# No MemoryDenyWriteExecute: pyOpenSSL's TLS callbacks (ALPN select, verify)
+# are cffi closures that need W+X pages, so with it every HTTPS fetch from the
+# shell (curl/wget https://...) died with MemoryError and looked like a timeout.
 $BIND_NET
 $BIND_CODE_SVC
 BindReadOnlyPaths=$INSTALL_DIR/runtime

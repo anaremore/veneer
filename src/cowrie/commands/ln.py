@@ -230,6 +230,7 @@ class Command_ln(HoneyPotCommand):
             return
         new_node = fs._clone_node(src_node)
         new_node[fs.A_NAME] = link_name
+        self.fs.mark_copy_origin(new_node, src_path)
         self.fs.link_entry(new_node, parent_dir)
         self.fs.newcount += 1
         if verbose:

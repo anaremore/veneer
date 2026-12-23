@@ -240,6 +240,7 @@ class Command_cp(HoneyPotCommand):
                 self.exit_code = 1
                 continue
             s[fs.A_NAME] = outfile
+            self.fs.mark_copy_origin(s, src_path)
             self.fs.link_entry(s, destdir)
             self.fs.newcount += copied
 

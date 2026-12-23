@@ -253,9 +253,24 @@ def _file_mode(rel: str, name: str, rhel: bool) -> tuple[int, tuple[int, int] | 
         return stat.S_IFREG | 0o600, None
     if name == "auth.log":
         return stat.S_IFREG | 0o640, None
+    if rel == "/proc/sys/fs/binfmt_misc/register":
+        return stat.S_IFREG | 0o200, None
+    if rel.startswith("/proc/sys/") and not rel.startswith(_PROC_SYS_READ_ONLY):
+        # sysctls are root-writable; a few are fixed at build or boot.
+        return stat.S_IFREG | 0o644, None
     if rel.startswith("/proc/"):
         return stat.S_IFREG | 0o444, None
     return stat.S_IFREG | 0o644, None
+
+
+_PROC_SYS_READ_ONLY = (
+    "/proc/sys/kernel/ostype",
+    "/proc/sys/kernel/osrelease",
+    "/proc/sys/kernel/version",
+    "/proc/sys/kernel/ngroups_max",
+    "/proc/sys/kernel/random/",
+    "/proc/sys/fs/file-nr",
+)
 
 
 def gpu_information(dev: dict[str, Any]) -> str:

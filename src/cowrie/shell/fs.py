@@ -586,12 +586,44 @@ class HoneyPotFilesystem:
         ):
             # A binary listed without contents reads as an image of its
             # listed size, the same bytes on every read.
-            image = elfsynth.synthesize(path, f[A_SIZE], self.arch)
+            image = elfsynth.synthesize(
+                self.content_origin(path, f), f[A_SIZE], self.arch
+            )
             if image is not None:
                 return image
         if f[A_TYPE] == T_FILE and f[A_MODE] & stat.S_IXUSR:
             return read_data_bytes("arch", self.arch)
         return b""
+
+    @staticmethod
+    def mark_copy_origin(clone: list[Any], src_path: str) -> None:
+        """Record on a cp or hard-link clone of a regular file the path it was
+        copied from, in the A_TARGET slot regular files leave unused. A file
+        with no stored bytes reads as an image synthesized from its path, so
+        without this a copy of /bin/uname would hash differently from the
+        original and run as an unknown binary. A clone of a clone keeps the
+        first origin."""
+        if (
+            clone[A_TYPE] == T_FILE
+            and not isinstance(clone[A_CONTENTS], bytes)
+            and not clone[A_TARGET]
+            and src_path.startswith("/")
+        ):
+            clone[A_TARGET] = src_path
+
+    @staticmethod
+    def content_origin(path: str, node: Node) -> str:
+        """The path whose contents a regular file stands for: the original it
+        was copied or hard-linked from (see :meth:`mark_copy_origin`), or its
+        own path. Once bytes are written to it, it stands for itself."""
+        origin = node[A_TARGET] if node[A_TYPE] == T_FILE else None
+        if (
+            isinstance(origin, str)
+            and origin.startswith("/")
+            and not isinstance(node[A_CONTENTS], bytes)
+        ):
+            return origin
+        return path
 
     def link_entry(self, entry: Node, dirpath: str) -> None:
         """Insert entry into the directory at dirpath, replacing any existing

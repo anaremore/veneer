@@ -364,8 +364,8 @@ class Command_tftp(HoneyPotCommand):
         self.hostname, self.port = parsed
 
         # Check rate limit before any outbound traffic
-        if not tftp_rate_limiter.check(self.hostname) or not outbound_allowed(
-            self, "tftp", self.hostname
+        if not outbound_allowed(self, "tftp", self.hostname) or not tftp_rate_limiter.check(
+            self.hostname
         ):
             self._log.info(
                 "tftp: rate limit exceeded for host: {host}. Simulating transfer timeout",

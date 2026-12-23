@@ -191,8 +191,8 @@ Download a file via FTP
             self.local_file = self.remote_file
 
         # Rate-limit outbound FTP connections per host (matching wget/curl).
-        if not ftpget_rate_limiter.check(self.host) or not outbound_allowed(
-            self, "ftpget", self.host
+        if not outbound_allowed(self, "ftpget", self.host) or not ftpget_rate_limiter.check(
+            self.host
         ):
             self._log.info(
                 "ftpget: rate limit exceeded for host: {host}. "

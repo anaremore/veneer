@@ -136,9 +136,12 @@ class Command_cp(HoneyPotCommand):
             self.exit_code = 1
             return
         recursive = False
+        preserve = False
         for opt in optlist:
             if opt[0] in ("-r", "-a", "-R"):
                 recursive = True
+            if opt[0] in ("-a", "-p"):
+                preserve = True
 
         def resolv(pname: str) -> str:
             rsv: str = self.fs.resolve_path(pname, self.cwd)
@@ -240,9 +243,26 @@ class Command_cp(HoneyPotCommand):
                 self.exit_code = 1
                 continue
             s[fs.A_NAME] = outfile
+            if not preserve:
+                # A copy is a new file: it gets the copier's ownership and
+                # the current time, unless -p / -a keep the source's.
+                _restamp(s, time.time(), self.user["uid"], self.user["gid"])
             self.fs.mark_copy_origin(s, src_path)
             self.fs.link_entry(s, destdir)
             self.fs.newcount += copied
+
+
+def _restamp(node: list[Any], now: float, uid: int, gid: int) -> None:
+    """Give a copied node (and, for a directory, everything in it) a fresh
+    mtime and the copying user's ownership, as cp without -p does."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        current[fs.A_CTIME] = now
+        current[fs.A_UID] = uid
+        current[fs.A_GID] = gid
+        if current[fs.A_TYPE] == fs.T_DIR and isinstance(current[fs.A_CONTENTS], list):
+            stack.extend(child for child in current[fs.A_CONTENTS] if isinstance(child, list))
 
 
 commands["/bin/cp"] = Command_cp

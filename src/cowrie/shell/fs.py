@@ -586,9 +586,11 @@ class HoneyPotFilesystem:
         ):
             # A binary listed without contents reads as an image of its
             # listed size, the same bytes on every read.
-            image = elfsynth.synthesize(
-                self.content_origin(path, f), f[A_SIZE], self.arch
-            )
+            # Keyed by the canonical path, so /bin/uname and /usr/bin/uname
+            # (one file through the merged-/usr symlink) hash the same.
+            origin = self.content_origin(path, f)
+            canonical = self.canonical_path(origin, "/", "e") or origin
+            image = elfsynth.synthesize(canonical, f[A_SIZE], self.arch)
             if image is not None:
                 return image
         if f[A_TYPE] == T_FILE and f[A_MODE] & stat.S_IXUSR:

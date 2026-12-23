@@ -325,7 +325,7 @@ class WgetStdoutOutputTests(unittest.TestCase):
     BODY = b"fetched-body-bytes\n"
 
     def setUp(self) -> None:
-        download.outbound_budget.reset()
+        download.reset_outbound_budgets()
         self.proto = HoneyPotInteractiveProtocol(FakeAvatar(FakeServer()))
         self.tr = FakeTransport("", "31337")
         self.proto.makeConnection(self.tr)

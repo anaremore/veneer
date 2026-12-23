@@ -279,17 +279,11 @@ class Command_wget(HoneyPotCommand):
             self.exit(1)
             return
 
-        # -O /dev/null captures nothing and only makes the sensor send traffic
-        # for the attacker; a malware drop always keeps the body.
+        # -O /dev/null captures nothing: only a small probe budget of these is sent.
         discarded = self.outfile not in (None, "-") and self.fs.resolve_path(
             self.outfile, self.cwd
         ) in ("/dev/null", "/dev/zero")
-        if discarded:
-            self._log.info(
-                "wget: body-less request to {host} not sent. Simulating connection timeout",
-                host=self.host,
-            )
-        if discarded or not outbound_allowed(self, "wget", self.host):
+        if not outbound_allowed(self, "wget", self.host, body_discarded=discarded):
             self.errorWrite(f"Connecting to {self.host}:{self.port}... ")
             self.errorWrite("failed: Connection timed out.\n")
             self.errorWrite("Retrying.\n\n")

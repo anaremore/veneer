@@ -896,18 +896,13 @@ class Command_curl(HoneyPotCommand):
             self._connect_fail("Connection timed out")
             return
 
-        # A body sent to /dev/null, or a HEAD request, captures nothing: it only
-        # makes the sensor send traffic for the attacker (status-code probing,
-        # token enumeration, view inflation). Malware drops always keep the body.
-        if self.discard_body or self.head_request:
-            self._log.info(
-                "curl: body-less request to {host} not sent. Simulating connection timeout",
-                host=self.host,
-            )
-            self._connect_fail("Connection timed out")
-            return
-
-        if not outbound_allowed(self, "curl", self.host):
+        # A body sent to /dev/null, or a HEAD request, captures nothing. A few
+        # pass (bots check connectivity this way before a drop); past the small
+        # probe budget they are not sent, which stops relays that probe status
+        # codes or enumerate tokens through the sensor.
+        if not outbound_allowed(
+            self, "curl", self.host, body_discarded=self.discard_body or self.head_request
+        ):
             self._connect_fail("Connection timed out")
             return
 

@@ -111,6 +111,22 @@ class TestOutboundBudget(unittest.TestCase):
             self.assertFalse(download.outbound_allowed(command, "curl", "b.example"))
         command._log.info.assert_called_once()
 
+    def test_body_discarded_fetches_use_the_small_probe_budget(self) -> None:
+        command = MagicMock()
+        command.protocol.realClientIP = "198.51.100.7"
+        with (
+            mock.patch.object(download, "outbound_budget", download.OutboundBudget(per_source=10)),
+            mock.patch.object(download, "probe_budget", download.OutboundBudget(per_source=2)),
+        ):
+            probes = [
+                download.outbound_allowed(command, "curl", f"h{i}.example", body_discarded=True)
+                for i in range(4)
+            ]
+            self.assertEqual(probes, [True, True, False, False])
+            # Real downloads still have their own, larger allowance left.
+            self.assertTrue(download.outbound_allowed(command, "curl", "drop.example"))
+            self.assertEqual(len(download.outbound_budget.sources.request_tracker["198.51.100.7"]), 3)
+
 
 class TestPinnedAgent(unittest.TestCase):
     """HTTP requests must go to the validated address, not re-resolve the name."""

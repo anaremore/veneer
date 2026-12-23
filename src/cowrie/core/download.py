@@ -119,6 +119,14 @@ class OutboundBudget:
         self.destinations.check(destination)
         return True
 
+    def _exhausted_for(self, source: str, destination: str) -> bool:
+        """Whether a fetch from ``source`` to ``destination`` would be refused (records nothing)."""
+        if not self.enabled:
+            return False
+        return bool(source and self._exhausted(self.sources, source)) or self._exhausted(
+            self.destinations, destination
+        )
+
     @staticmethod
     def _exhausted(limiter: RateLimiter, key: str) -> bool:
         now = time.time()
@@ -144,6 +152,26 @@ def _build_outbound_budget() -> OutboundBudget:
 
 outbound_budget = _build_outbound_budget()
 
+# Requests whose body is thrown away (curl -o /dev/null, curl -I, wget -O
+# /dev/null) capture nothing. Bots use a few of them as a connectivity check
+# before dropping a payload, so a small allowance still goes out; relays use
+# thousands of them to probe status codes or enumerate tokens, so the
+# allowance is kept far below the download budget.
+probe_budget = OutboundBudget(
+    enabled=CowrieConfig.getboolean("shell", "outbound_budget_enabled", fallback=True),
+    per_source=CowrieConfig.getint("shell", "outbound_probe_budget_per_source", fallback=3),
+    per_destination=CowrieConfig.getint(
+        "shell", "outbound_probe_budget_per_destination", fallback=10
+    ),
+    window_seconds=CowrieConfig.getint("shell", "outbound_budget_window", fallback=3600),
+)
+
+
+def reset_outbound_budgets() -> None:
+    """Forget every recorded fetch (tests share the module-level budgets)."""
+    outbound_budget.reset()
+    probe_budget.reset()
+
 
 def client_source(command: Any) -> str:
     """The attacker's address for a running command ('' when unknown)."""
@@ -153,17 +181,29 @@ def client_source(command: Any) -> str:
     )
 
 
-def outbound_allowed(command: Any, name: str, destination: str) -> bool:
-    """Charge one real fetch to the shared budget; log and refuse when it is spent."""
+def outbound_allowed(
+    command: Any, name: str, destination: str, body_discarded: bool = False
+) -> bool:
+    """Charge one real fetch to the shared budget; log and refuse when it is spent.
+
+    ``body_discarded`` requests must also fit the much smaller probe budget.
+    """
     source = client_source(command)
-    if outbound_budget.allow(source, destination):
+    if body_discarded and probe_budget._exhausted_for(source, destination):
+        allowed = False
+    else:
+        allowed = outbound_budget.allow(source, destination)
+        if allowed and body_discarded:
+            probe_budget.allow(source, destination)
+    if allowed:
         return True
     log = getattr(command, "_log", None)
     if log is not None:
         log.info(
-            "{name}: outbound budget exhausted (source {source}, host {host}). "
+            "{name}: outbound {kind} budget exhausted (source {source}, host {host}). "
             "Simulating connection timeout",
             name=name,
+            kind="probe" if body_discarded else "download",
             source=source,
             host=destination,
         )

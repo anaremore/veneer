@@ -19,6 +19,7 @@ from twisted.internet.task import Clock
 from twisted.web.http_headers import Headers
 
 from cowrie.commands import curl as curlmod
+from cowrie.core import download
 from cowrie.core.artifact import Artifact
 from cowrie.shell import devices, elfsynth, fs, jobs
 from cowrie.shell.protocol import HoneyPotInteractiveProtocol
@@ -131,6 +132,8 @@ class CurlCommandTests(ShellCase):
         self.tmpdir = tempfile.mkdtemp()
         self._orig_artifact_dir = Artifact.artifactDir
         Artifact.artifactDir = self.tmpdir
+        # Every test fetches from the same address and source.
+        download.outbound_budget.reset()
 
     def tearDown(self) -> None:
         Artifact.artifactDir = self._orig_artifact_dir
@@ -161,9 +164,13 @@ class CurlCommandTests(ShellCase):
         ):
             return self.run_line(line)
 
-    def test_write_out_http_code_with_body_discarded(self) -> None:
-        out = self.serve("curl -s -o /dev/null -w '%{http_code}\\n' http://8.8.8.8/x")
-        self.assertEqual(out, b"200\n")
+    def test_body_discarded_request_is_never_sent(self) -> None:
+        # -o /dev/null captures nothing, so the sensor must not send it: it is
+        # how relays probe status codes or enumerate tokens through the sensor.
+        with mock.patch.object(curlmod, "resolve_allowed") as resolve:
+            out = self.serve("curl -s -o /dev/null -w '%{http_code}\\n' http://8.8.8.8/x")
+        resolve.assert_not_called()
+        self.assertEqual(out, b"000\n")
         # /dev/null stays a character device.
         node = self.proto.fs.getfile("/dev/null")
         self.assertEqual(node[fs.A_TYPE], fs.T_CHR)

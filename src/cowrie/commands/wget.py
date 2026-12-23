@@ -27,6 +27,7 @@ from cowrie.core.download import (
     capture_download,
     collect_body,
     fetch,
+    outbound_allowed,
     outbound_rate_limiter,
     report_download_failure,
 )
@@ -275,6 +276,23 @@ class Command_wget(HoneyPotCommand):
             self.errorWrite("failed: Connection timed out.\n")
             self.errorWrite("Retrying.\n\n")
 
+            self.exit(1)
+            return
+
+        # -O /dev/null captures nothing and only makes the sensor send traffic
+        # for the attacker; a malware drop always keeps the body.
+        discarded = self.outfile not in (None, "-") and self.fs.resolve_path(
+            self.outfile, self.cwd
+        ) in ("/dev/null", "/dev/zero")
+        if discarded:
+            self._log.info(
+                "wget: body-less request to {host} not sent. Simulating connection timeout",
+                host=self.host,
+            )
+        if discarded or not outbound_allowed(self, "wget", self.host):
+            self.errorWrite(f"Connecting to {self.host}:{self.port}... ")
+            self.errorWrite("failed: Connection timed out.\n")
+            self.errorWrite("Retrying.\n\n")
             self.exit(1)
             return
 

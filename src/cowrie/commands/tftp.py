@@ -15,7 +15,7 @@ from twisted.logger import Logger
 
 from cowrie.core.artifact import Artifact
 from cowrie.core.config import CowrieConfig
-from cowrie.core.download import outbound_rate_limiter
+from cowrie.core.download import outbound_allowed, outbound_rate_limiter
 from cowrie.core.network import (
     DownloadLimitExceeded,
     communication_allowed,
@@ -364,7 +364,9 @@ class Command_tftp(HoneyPotCommand):
         self.hostname, self.port = parsed
 
         # Check rate limit before any outbound traffic
-        if not tftp_rate_limiter.check(self.hostname):
+        if not tftp_rate_limiter.check(self.hostname) or not outbound_allowed(
+            self, "tftp", self.hostname
+        ):
             self._log.info(
                 "tftp: rate limit exceeded for host: {host}. Simulating transfer timeout",
                 host=self.hostname,

@@ -30,6 +30,7 @@ from cowrie.core.download import (
     capture_download,
     collect_body,
     fetch,
+    outbound_allowed,
     outbound_rate_limiter,
     report_download_failure,
 )
@@ -892,6 +893,21 @@ class Command_curl(HoneyPotCommand):
             )
 
             # Simulate connection timeout
+            self._connect_fail("Connection timed out")
+            return
+
+        # A body sent to /dev/null, or a HEAD request, captures nothing: it only
+        # makes the sensor send traffic for the attacker (status-code probing,
+        # token enumeration, view inflation). Malware drops always keep the body.
+        if self.discard_body or self.head_request:
+            self._log.info(
+                "curl: body-less request to {host} not sent. Simulating connection timeout",
+                host=self.host,
+            )
+            self._connect_fail("Connection timed out")
+            return
+
+        if not outbound_allowed(self, "curl", self.host):
             self._connect_fail("Connection timed out")
             return
 

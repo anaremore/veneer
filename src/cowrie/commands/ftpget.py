@@ -19,7 +19,7 @@ from twisted.protocols.ftp import CommandFailed, FTPClient
 
 from cowrie.core.artifact import Artifact
 from cowrie.core.config import CowrieConfig
-from cowrie.core.download import outbound_rate_limiter
+from cowrie.core.download import outbound_allowed, outbound_rate_limiter
 from cowrie.core.network import outbound_bind_address, resolve_allowed
 from cowrie.shell.command import HoneyPotCommand
 from cowrie.shell.fs import OperationNotPermitted
@@ -191,7 +191,9 @@ Download a file via FTP
             self.local_file = self.remote_file
 
         # Rate-limit outbound FTP connections per host (matching wget/curl).
-        if not ftpget_rate_limiter.check(self.host):
+        if not ftpget_rate_limiter.check(self.host) or not outbound_allowed(
+            self, "ftpget", self.host
+        ):
             self._log.info(
                 "ftpget: rate limit exceeded for host: {host}. "
                 "Simulating connection timeout",

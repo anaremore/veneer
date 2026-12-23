@@ -366,6 +366,13 @@ if [[ -d "$DATA_DIR/log" && ! -e "$DATA_DIR/.layout-split" ]]; then
   for sub in log downloads tty; do
     if [[ -d "$DATA_DIR/$sub" ]]; then cp -a --no-clobber "$DATA_DIR/$sub/." "$DATA_DIR/ssh/$sub/"; fi
   done
+  # Cowrie state kept at the top of data/: the sensor UUID and the random-auth
+  # memory of which passwords were already accepted. Losing it changes the
+  # sensor ID and makes credentials that worked before start failing, which
+  # attackers notice.
+  for f in auth_random.json uuid; do
+    if [[ -f "$DATA_DIR/$f" ]]; then cp -a --no-clobber "$DATA_DIR/$f" "$DATA_DIR/ssh/$f"; fi
+  done
   for f in "$DATA_DIR"/ssh/log/beacon.jsonl*; do
     if [[ -e "$f" ]]; then mv "$f" "$DATA_DIR/beacon/log/"; fi
   done

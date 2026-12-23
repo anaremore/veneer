@@ -10,6 +10,7 @@ import copy
 import enum
 import fnmatch
 import posixpath
+import random as _random
 import re
 import time
 from dataclasses import dataclass, replace
@@ -98,6 +99,31 @@ class _Continuation:
     is_func_cont: bool = False
     op: str | None = None
     on_discard: Callable[[], None] | None = None
+
+
+def _seconds(shell: HoneyPotShell) -> str:
+    started = getattr(shell.protocol, "logintime", None) or time.time()
+    return str(max(0, int(time.time() - started)))
+
+
+# Variables bash computes on every read unless the script assigned them.
+# Probes test that `$RANDOM` is not empty and changes, or name temp files
+# with it; an empty one is a tell (and gives every such file the same name).
+_DYNAMIC_VARIABLES: dict[str, Callable[[HoneyPotShell], str]] = {
+    "RANDOM": lambda shell: str(_random.randrange(32768)),
+    "SRANDOM": lambda shell: str(_random.getrandbits(32)),
+    "SECONDS": _seconds,
+    "EPOCHSECONDS": lambda shell: str(int(time.time())),
+    "EPOCHREALTIME": lambda shell: f"{time.time():.6f}",
+    "BASH_VERSION": lambda shell: "5.1.16(1)-release",
+    "BASH": lambda shell: "/usr/bin/bash",
+    "BASHPID": lambda shell: str(getattr(shell, "pid", None) or shell.shell_ppid),
+    "HOSTTYPE": lambda shell: "x86_64",
+    "MACHTYPE": lambda shell: "x86_64-pc-linux-gnu",
+    "OSTYPE": lambda shell: "linux-gnu",
+}
+
+_ALWAYS_DYNAMIC = frozenset({"RANDOM", "SRANDOM", "EPOCHSECONDS", "EPOCHREALTIME", "BASHPID"})
 
 
 class HoneyPotShell:
@@ -287,12 +313,22 @@ class HoneyPotShell:
     def get_variable(self, name: str) -> str | None:
         """Look up a shell variable for the Lark word evaluator. $0 is the
         name the shell was invoked by, unless `bash -c CMD NAME` set one."""
+        if name in _ALWAYS_DYNAMIC and not self._is_dash():
+            # Assigning these seeds or resets them in bash; reads stay live.
+            return _DYNAMIC_VARIABLES[name](self)
         value = self.environ.get(name)
         if value is None and name == "0":
             return self.name
         if value is None and name == "PPID":
             return str(self.shell_ppid)
+        if value is None and name in _DYNAMIC_VARIABLES and not self._is_dash():
+            return _DYNAMIC_VARIABLES[name](self)
         return value
+
+    def _is_dash(self) -> bool:
+        """Whether this shell runs as /bin/sh, which is dash on Ubuntu and
+        Debian: none of bash's dynamic variables exist there."""
+        return posixpath.basename(self.name.lstrip("-")) in ("sh", "dash")
 
     @property
     def is_login_shell(self) -> bool:

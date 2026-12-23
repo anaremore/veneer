@@ -670,7 +670,54 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
             and original[fs.A_REALFILE] == node[fs.A_REALFILE]
         ):
             return self._registered_emulation(origin)
+        return self._emulation_by_contents(path, node)
+
+    def _emulation_by_contents(
+        self, path: str, node: Any
+    ) -> type[command.HoneyPotCommand] | None:
+        """The emulated command whose binary this file is a byte-for-byte
+        copy of (`cat /bin/uname > x`, a full dd, a copy written by a
+        script). Only same-size stock binaries are compared, so an unrelated
+        file costs one dict lookup."""
+        size = node[fs.A_SIZE]
+        if node[fs.A_TYPE] != fs.T_FILE or not size:
+            return None
+        if not (isinstance(node[fs.A_CONTENTS], bytes) or node[fs.A_REALFILE]):
+            return None
+        candidates = self._emulations_by_size().get(size)
+        if not candidates:
+            return None
+        try:
+            data = self.fs.file_contents(path)
+        except Exception:
+            return None
+        for key in candidates:
+            try:
+                if self.fs.file_contents(key) == data:
+                    return self.commands[key]
+            except Exception:
+                continue
         return None
+
+    def _emulations_by_size(self) -> dict[int, list[str]]:
+        """Registered absolute command paths grouped by their file's size,
+        built once per session (one path per distinct file)."""
+        index = getattr(self, "_emulation_size_index", None)
+        if index is None:
+            index = {}
+            seen: set[int] = set()
+            for key in self.commands:
+                if not key.startswith("/"):
+                    continue
+                node = self.fs.getfile(key)
+                if node is None or node[fs.A_TYPE] != fs.T_FILE or not node[fs.A_SIZE]:
+                    continue
+                if id(node) in seen:
+                    continue
+                seen.add(id(node))
+                index.setdefault(node[fs.A_SIZE], []).append(key)
+            self._emulation_size_index = index
+        return index
 
     def _registered_emulation(
         self, path: str

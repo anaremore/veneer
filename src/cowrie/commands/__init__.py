@@ -15,6 +15,7 @@ command_modules = [
     "cat",
     "chmod",
     "chpasswd",
+    "cmp",
     "command",
     "crontab",
     "curl",

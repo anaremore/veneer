@@ -54,6 +54,80 @@ class TestOutboundRateLimiter(unittest.TestCase):
         self.assertEqual(limiter.max_keys, 1000)
 
 
+class TestOutboundBudget(unittest.TestCase):
+    """Real fetches are capped per attacker source and per destination host."""
+
+    def test_caps_one_source_across_many_hosts(self) -> None:
+        budget = download.OutboundBudget(per_source=3, per_destination=100)
+        allowed = [budget.allow("198.51.100.7", f"h{i}.example") for i in range(5)]
+        self.assertEqual(allowed, [True, True, True, False, False])
+        # Another source still has its own allowance.
+        self.assertTrue(budget.allow("198.51.100.8", "h9.example"))
+
+    def test_caps_one_destination_across_many_sources(self) -> None:
+        budget = download.OutboundBudget(per_source=100, per_destination=2)
+        allowed = [budget.allow(f"198.51.100.{i}", "victim.example") for i in range(4)]
+        self.assertEqual(allowed, [True, True, False, False])
+        self.assertTrue(budget.allow("198.51.100.1", "other.example"))
+
+    def test_refusal_does_not_spend_the_other_budget(self) -> None:
+        budget = download.OutboundBudget(per_source=5, per_destination=1)
+        self.assertTrue(budget.allow("198.51.100.7", "a.example"))
+        for _ in range(10):
+            self.assertFalse(budget.allow("198.51.100.7", "a.example"))
+        # The refused fetches to a.example must not have used up the source.
+        for i in range(4):
+            self.assertTrue(budget.allow("198.51.100.7", f"b{i}.example"))
+
+    def test_host_case_variants_share_a_budget(self) -> None:
+        budget = download.OutboundBudget(per_source=100, per_destination=1)
+        self.assertTrue(budget.allow("198.51.100.7", "Victim.Example"))
+        self.assertFalse(budget.allow("198.51.100.8", "victim.example"))
+
+    def test_disabled_allows_everything(self) -> None:
+        budget = download.OutboundBudget(enabled=False, per_source=1, per_destination=1)
+        self.assertTrue(all(budget.allow("198.51.100.7", "a.example") for _ in range(5)))
+
+    def test_reads_settings(self) -> None:
+        CowrieConfig.read_string(
+            "[shell]\n"
+            "outbound_budget_per_source = 4\n"
+            "outbound_budget_per_destination = 6\n"
+            "outbound_budget_window = 120\n"
+        )
+        self.addCleanup(CowrieConfig.remove_section, "shell")
+        budget = download._build_outbound_budget()
+        self.assertEqual(budget.sources.max_requests, 4)
+        self.assertEqual(budget.destinations.max_requests, 6)
+        self.assertEqual(budget.sources.window_seconds, 120)
+
+    def test_outbound_allowed_charges_the_command_source(self) -> None:
+        command = MagicMock()
+        command.protocol.realClientIP = "198.51.100.7"
+        with mock.patch.object(
+            download, "outbound_budget", download.OutboundBudget(per_source=1)
+        ):
+            self.assertTrue(download.outbound_allowed(command, "curl", "a.example"))
+            self.assertFalse(download.outbound_allowed(command, "curl", "b.example"))
+        command._log.info.assert_called_once()
+
+    def test_body_discarded_fetches_use_the_small_probe_budget(self) -> None:
+        command = MagicMock()
+        command.protocol.realClientIP = "198.51.100.7"
+        with (
+            mock.patch.object(download, "outbound_budget", download.OutboundBudget(per_source=10)),
+            mock.patch.object(download, "probe_budget", download.OutboundBudget(per_source=2)),
+        ):
+            probes = [
+                download.outbound_allowed(command, "curl", f"h{i}.example", body_discarded=True)
+                for i in range(4)
+            ]
+            self.assertEqual(probes, [True, True, False, False])
+            # Real downloads still have their own, larger allowance left.
+            self.assertTrue(download.outbound_allowed(command, "curl", "drop.example"))
+            self.assertEqual(len(download.outbound_budget.sources.request_tracker["198.51.100.7"]), 3)
+
+
 class TestPinnedAgent(unittest.TestCase):
     """HTTP requests must go to the validated address, not re-resolve the name."""
 

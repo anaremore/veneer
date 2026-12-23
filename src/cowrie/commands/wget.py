@@ -27,6 +27,7 @@ from cowrie.core.download import (
     capture_download,
     collect_body,
     fetch,
+    outbound_allowed,
     outbound_rate_limiter,
     report_download_failure,
 )
@@ -263,7 +264,19 @@ class Command_wget(HoneyPotCommand):
         else:
             self.port = 80
 
-        # Check rate limit before proceeding
+        # -O /dev/null captures nothing: only a small probe budget of these is sent.
+        # Checked before the per-host limiter so a refused request spends no
+        # allowance there.
+        discarded = self.outfile not in (None, "-") and self.fs.resolve_path(
+            self.outfile, self.cwd
+        ) in ("/dev/null", "/dev/zero")
+        if not outbound_allowed(self, "wget", self.host, body_discarded=discarded):
+            self.errorWrite(f"Connecting to {self.host}:{self.port}... ")
+            self.errorWrite("failed: Connection timed out.\n")
+            self.errorWrite("Retrying.\n\n")
+            self.exit(1)
+            return
+
         if not wget_rate_limiter.check(self.host):
             self._log.info(
                 "wget: rate limit exceeded for host: {host}. Simulating connection timeout",

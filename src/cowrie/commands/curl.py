@@ -30,6 +30,7 @@ from cowrie.core.download import (
     capture_download,
     collect_body,
     fetch,
+    outbound_allowed,
     outbound_rate_limiter,
     report_download_failure,
 )
@@ -884,7 +885,17 @@ class Command_curl(HoneyPotCommand):
 
         self._meter_start()
 
-        # Check rate limit before proceeding
+        # A body sent to /dev/null, or a HEAD request, captures nothing. A few
+        # pass (bots check connectivity this way before a drop); past the small
+        # probe budget they are not sent, which stops relays that probe status
+        # codes or enumerate tokens through the sensor. Checked before the
+        # per-host limiter so a refused request spends no allowance there.
+        if not outbound_allowed(
+            self, "curl", self.host, body_discarded=self.discard_body or self.head_request
+        ):
+            self._connect_fail("Connection timed out")
+            return
+
         if not curl_rate_limiter.check(self.host):
             self._log.info(
                 "curl: rate limit exceeded for host: {host}. Simulating connection timeout",

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ipaddress
+import time
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin, urlparse
 
@@ -76,6 +77,137 @@ def outbound_rate_limiter(command: str) -> RateLimiter:
             "shell", f"{command}_rate_limit_max_hosts", fallback=1000
         ),
     )
+
+
+class OutboundBudget:
+    """Long-window cap on real fetches, shared by every fetching command.
+
+    The per-command limiters above only count requests per destination over a
+    short window, which a patient actor stays under indefinitely: one source
+    drove tens of thousands of ``curl https://<host>/<token>`` requests through
+    a sensor in a few days without tripping them. Malware collection needs a
+    handful of fetches per attacker, so this budget counts real fetches per
+    attacker source IP and per destination host over a long window, across
+    curl, wget, ftpget and tftp together. Past it the command simulates a
+    timeout, exactly like the per-command limiters.
+    """
+
+    def __init__(
+        self,
+        enabled: bool = True,
+        per_source: int = 10,
+        per_destination: int = 20,
+        window_seconds: int = 3600,
+        max_keys: int = 5000,
+    ) -> None:
+        self.enabled = enabled
+        self.sources = RateLimiter(True, per_source, window_seconds, max_keys)
+        self.destinations = RateLimiter(True, per_destination, window_seconds, max_keys)
+
+    def allow(self, source: str, destination: str) -> bool:
+        """Record one real fetch from ``source`` to ``destination`` if both have budget."""
+        if not self.enabled:
+            return True
+        # Peek before recording, so a fetch refused for one key does not use up
+        # the other key's budget.
+        if source and self._exhausted(self.sources, source):
+            return False
+        if self._exhausted(self.destinations, destination):
+            return False
+        if source:
+            self.sources.check(source)
+        self.destinations.check(destination)
+        return True
+
+    def _exhausted_for(self, source: str, destination: str) -> bool:
+        """Whether a fetch from ``source`` to ``destination`` would be refused (records nothing)."""
+        if not self.enabled:
+            return False
+        return bool(source and self._exhausted(self.sources, source)) or self._exhausted(
+            self.destinations, destination
+        )
+
+    @staticmethod
+    def _exhausted(limiter: RateLimiter, key: str) -> bool:
+        now = time.time()
+        key = key.lower()
+        recent = [t for t in limiter.request_tracker.get(key, []) if now - t < limiter.window_seconds]
+        return len(recent) >= limiter.max_requests
+
+    def reset(self) -> None:
+        self.sources.reset()
+        self.destinations.reset()
+
+
+def _build_outbound_budget() -> OutboundBudget:
+    return OutboundBudget(
+        enabled=CowrieConfig.getboolean("shell", "outbound_budget_enabled", fallback=True),
+        per_source=CowrieConfig.getint("shell", "outbound_budget_per_source", fallback=10),
+        per_destination=CowrieConfig.getint(
+            "shell", "outbound_budget_per_destination", fallback=20
+        ),
+        window_seconds=CowrieConfig.getint("shell", "outbound_budget_window", fallback=3600),
+    )
+
+
+outbound_budget = _build_outbound_budget()
+
+# Requests whose body is thrown away (curl -o /dev/null, curl -I, wget -O
+# /dev/null) capture nothing. Bots use a few of them as a connectivity check
+# before dropping a payload, so a small allowance still goes out; relays use
+# thousands of them to probe status codes or enumerate tokens, so the
+# allowance is kept far below the download budget.
+probe_budget = OutboundBudget(
+    enabled=CowrieConfig.getboolean("shell", "outbound_budget_enabled", fallback=True),
+    per_source=CowrieConfig.getint("shell", "outbound_probe_budget_per_source", fallback=3),
+    per_destination=CowrieConfig.getint(
+        "shell", "outbound_probe_budget_per_destination", fallback=10
+    ),
+    window_seconds=CowrieConfig.getint("shell", "outbound_budget_window", fallback=3600),
+)
+
+
+def reset_outbound_budgets() -> None:
+    """Forget every recorded fetch (tests share the module-level budgets)."""
+    outbound_budget.reset()
+    probe_budget.reset()
+
+
+def client_source(command: Any) -> str:
+    """The attacker's address for a running command ('' when unknown)."""
+    protocol = getattr(command, "protocol", None)
+    return str(
+        getattr(protocol, "realClientIP", "") or getattr(protocol, "clientIP", "") or ""
+    )
+
+
+def outbound_allowed(
+    command: Any, name: str, destination: str, body_discarded: bool = False
+) -> bool:
+    """Charge one real fetch to the shared budget; log and refuse when it is spent.
+
+    ``body_discarded`` requests must also fit the much smaller probe budget.
+    """
+    source = client_source(command)
+    if body_discarded and probe_budget._exhausted_for(source, destination):
+        allowed = False
+    else:
+        allowed = outbound_budget.allow(source, destination)
+        if allowed and body_discarded:
+            probe_budget.allow(source, destination)
+    if allowed:
+        return True
+    log = getattr(command, "_log", None)
+    if log is not None:
+        log.info(
+            "{name}: outbound {kind} budget exhausted (source {source}, host {host}). "
+            "Simulating connection timeout",
+            name=name,
+            kind="probe" if body_discarded else "download",
+            source=source,
+            host=destination,
+        )
+    return False
 
 
 class _PinnedEndpointFactory:

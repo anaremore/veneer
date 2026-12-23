@@ -21,6 +21,7 @@ from twisted.web.client import URI
 from twisted.web.http_headers import Headers
 
 from cowrie.commands.wget import Command_wget
+from cowrie.core import download
 from cowrie.core.artifact import Artifact
 from cowrie.core.config import CowrieConfig
 from cowrie.shell.command import HoneyPotCommand
@@ -324,6 +325,7 @@ class WgetStdoutOutputTests(unittest.TestCase):
     BODY = b"fetched-body-bytes\n"
 
     def setUp(self) -> None:
+        download.reset_outbound_budgets()
         self.proto = HoneyPotInteractiveProtocol(FakeAvatar(FakeServer()))
         self.tr = FakeTransport("", "31337")
         self.proto.makeConnection(self.tr)

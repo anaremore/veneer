@@ -3,6 +3,7 @@ from __future__ import annotations
 import posixpath
 import re
 import time
+import zlib
 from typing import TYPE_CHECKING, Any
 
 from cowrie.shell import jobs as jobmod
@@ -50,6 +51,33 @@ def _parse_time(text: str) -> int:
     return days * 86400 + seconds
 
 
+_MONTHS = {m: i for i, m in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
+
+
+def _start_epoch(start: str, pid: int, boot: float, now: float) -> float:
+    """When a listed process started, from its START column (HH:MM today,
+    or MonDD) and the host's boot time. Processes that share a START came up
+    together, in PID order: on the boot day just after boot, on another day
+    at one time of that day (a service and the workers it spawned)."""
+    offset = (pid % 4099) * 0.004
+    after_boot = boot + offset
+    lt = time.localtime(now)
+    if re.fullmatch(r"\d\d:\d\d", start):
+        hh, mm = (int(x) for x in start.split(":"))
+        t = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1)) + 7 + offset
+        return min(max(t, after_boot), now)
+    m = re.fullmatch(r"([A-Z][a-z]{2})(\d\d)", start)
+    if not m or m.group(1) not in _MONTHS:
+        return after_boot
+    mon, day = _MONTHS[m.group(1)], int(m.group(2))
+    year = lt.tm_year if (mon, day) <= (lt.tm_mon, lt.tm_mday) else lt.tm_year - 1
+    midnight = time.mktime((year, mon, day, 0, 0, 0, 0, 0, -1))
+    if midnight <= boot < midnight + 86400:
+        return after_boot
+    return min(max(midnight + 3600 + zlib.crc32(start.encode()) % 72000 + offset, after_boot), now)
+
+
 def _mem_total_kb(command: HoneyPotCommand) -> int:
     try:
         for line in command.fs.file_contents("/proc/meminfo").splitlines():
@@ -83,7 +111,9 @@ def _visible_kernel_threads() -> list[str]:
     return names
 
 
-def _kernel_threads(nproc: int, taken: set[int], start: str = "Nov02") -> list[dict[str, Any]]:
+def _kernel_threads(
+    nproc: int, taken: set[int], start: str = "Nov02", boot: float | None = None
+) -> list[dict[str, Any]]:
     """The kernel threads of an nproc-CPU host: a few per CPU, created at
     boot with low PIDs, plus the global ones. They share init's START."""
     names: list[str] = []
@@ -111,6 +141,7 @@ def _kernel_threads(nproc: int, taken: set[int], start: str = "Nov02") -> list[d
                 "tty": "?",
                 "stat": "I<" if name.endswith("_highpri") or name.endswith("-kblockd") else ("S" if busy or "/" in name else "I<"),
                 "start": start,
+                "started": (boot if boot is not None else time.time()) + 0.3 + pid * 0.002,
                 "seconds": (pid * 7) % 90 if busy else 0,
                 "comm": name[:15],
                 "args": f"[{name}]",
@@ -136,7 +167,9 @@ def _comm_for(args: str) -> str:
         return "systemd"
     if _INTERPRETERS.match(words[0]) and len(words) > 1 and words[1].startswith("/"):
         return posixpath.basename(words[1])[:15]
-    return posixpath.basename(words[0])[:15]
+    # sshd retitles itself ("sshd: /usr/sbin/sshd -D [listener] ...",
+    # "sshd: root@pts/0"); its comm stays "sshd".
+    return posixpath.basename(words[0]).rstrip(":")[:15]
 
 
 def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
@@ -150,6 +183,10 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
     tty = "pts/0" if has_pty else "?"
     user = str(command.user["username"])
     uid = int(command.user.get("uid", 0))
+    try:
+        boot = float(protocol.boot_time())
+    except Exception:
+        boot = now - 86400 * 7
 
     rows: list[dict[str, Any]] = []
     # Parent links the flat process list implies: a containerd shim parents the
@@ -188,6 +225,7 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
                 "tty": str(p["TTY"]),
                 "stat": str(p["STAT"]),
                 "start": str(p["START"]),
+                "started": _start_epoch(str(p["START"]), pid, boot, now),
                 "seconds": seconds,
                 "comm": _comm_for(args),
                 "args": args,
@@ -196,7 +234,10 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
     init_start = next((r["start"] for r in rows if r["pid"] == 1), None)
     if init_start is None and rows:
         init_start = min(rows, key=lambda r: r["pid"])["start"]
-    rows.extend(_kernel_threads(nproc, {r["pid"] for r in rows}, init_start or "Nov02"))
+    # Kernel threads start with init: anchor them to its start, not to the
+    # boot clock, so ps never shows a kernel thread older than PID 1.
+    init_started = next((r["started"] for r in rows if r["pid"] == 1), boot)
+    rows.extend(_kernel_threads(nproc, {r["pid"] for r in rows}, init_start or "Nov02", init_started))
     killed = getattr(server, "killed_pids", None) or set()
     if killed:
         rows = [r for r in rows if r["pid"] not in killed]
@@ -223,6 +264,7 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
                 "tty": job_tty,
                 "stat": st["stat"],
                 "start": jobmod.start_time(float(job["started"]), now),
+                "started": float(job["started"]),
                 "seconds": st["cpu_seconds"],
                 "comm": str(job.get("comm") or posixpath.basename(str(job["cmd"]).split()[0]))[:15],
                 "args": str(job["cmd"]),
@@ -233,7 +275,8 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
     # This session: sshd's privileged monitor and the user's sshd, the shell
     # (bash -c for an exec request, a login shell otherwise) and ps itself.
     login_pid = int(getattr(protocol, "login_pid", command.shell.pid - 2))
-    start = time.strftime("%H:%M", time.localtime(getattr(protocol, "logintime", now)))
+    logintime = float(getattr(protocol, "logintime", now))
+    start = time.strftime("%H:%M", time.localtime(logintime))
     execcmd = getattr(protocol, "execcmd", None)
     session = [
         ("root", 0, login_pid, 1, 15480, 9820, "?", "Ss", f"sshd: {user} [priv]"),
@@ -251,6 +294,7 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
     me = " ".join([getattr(command.pp, "argv0", None) or "ps", *command.args])
     session.append((user, uid, command.pid, parent, 11420, 3480, tty, "R+" if has_pty else "R", me))
     for s_user, s_uid, pid, ppid, vsz, rss, s_tty, stat, args in session:
+        started = now if pid == command.pid else logintime
         rows.append(
             {
                 "user": s_user,
@@ -264,6 +308,7 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
                 "tty": s_tty,
                 "stat": stat,
                 "start": start,
+                "started": min(started, now),
                 "seconds": 0,
                 "comm": posixpath.basename(args.split()[0].lstrip("-")) if not args.startswith("sshd") else "sshd",
                 "args": args,
@@ -271,6 +316,25 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
         )
     rows.sort(key=lambda r: r["pid"])
     return rows
+
+
+def _etime(seconds: float) -> str:
+    """ps's ELAPSED: [[DD-]hh:]mm:ss."""
+    total = max(0, int(seconds))
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    text = f"{rest // 60:02d}:{rest % 60:02d}"
+    if days:
+        return f"{days}-{hours:02d}:{text}"
+    return f"{hours:02d}:{text}" if hours else text
+
+
+def _start_column(row: dict[str, Any]) -> str:
+    """-o start: HH:MM:SS within a day, else Mon DD."""
+    started = float(row.get("started", time.time()))
+    if time.time() - started < 86400:
+        return time.strftime("%H:%M:%S", time.localtime(started))
+    return time.strftime("%b %d", time.localtime(started))
 
 
 def _hms(seconds: float) -> str:
@@ -296,7 +360,41 @@ _FIELDS: dict[str, tuple[str, int, bool, Callable[[dict[str, Any]], str]]] = {
     "stat": ("STAT", 4, False, lambda r: r["stat"]),
     "time": ("TIME", 8, True, lambda r: _hms(r["seconds"])),
     "nlwp": ("NLWP", 4, True, lambda r: str(r.get("job", {}).get("threads", 1))),
+    "etime": ("ELAPSED", 11, True, lambda r: _etime(time.time() - float(r.get("started", time.time())))),
+    "etimes": ("ELAPSED", 7, True, lambda r: str(max(0, int(time.time() - float(r.get("started", time.time())))))),
+    "lstart": ("STARTED", 24, False, lambda r: time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(float(r.get("started", time.time()))))),
+    "start": ("STARTED", 8, True, _start_column),
+    "stime": ("STIME", 5, False, lambda r: r["start"]),
+    "start_time": ("START", 5, False, lambda r: r["start"]),
+    "ni": ("NI", 3, True, lambda r: "-20" if r["stat"].startswith("I<") else "0"),
+    "pri": ("PRI", 3, True, lambda r: "39" if r["stat"].startswith("I<") else "19"),
+    "gid": ("GID", 5, True, lambda r: str(r["uid"])),
+    "group": ("GROUP", 8, False, lambda r: r["user"] if len(r["user"]) <= 8 else r["user"][:7] + "+"),
+    "f": ("F", 1, True, lambda r: "1" if r["args"].startswith("[") else ("4" if r["uid"] == 0 else "0")),
+    "wchan": ("WCHAN", 6, False, lambda r: "-"),
 }
+# Real procps format specifiers this ps does not compute: they print a
+# column of "-" under their own header, never an error.
+_DASH_FIELDS = {
+    "addr": "ADDR", "blocked": "BLOCKED", "bsdstart": "START", "bsdtime": "TIME",
+    "c": "C", "caught": "CAUGHT", "cgname": "CGNAME", "cgroup": "CGROUP", "class": "CLS",
+    "cls": "CLS", "cp": "CP", "drs": "DRS", "egid": "EGID", "egroup": "EGROUP",
+    "eip": "EIP", "esp": "ESP", "fgid": "FGID", "fgroup": "FGROUP", "flag": "F",
+    "flags": "F", "fuid": "FUID", "fuser": "FUSER", "ignored": "IGNORED", "ipcns": "IPCNS",
+    "label": "LABEL", "lsession": "SESSION", "luid": "LUID", "lwp": "LWP", "maj_flt": "MAJFL",
+    "min_flt": "MINFL", "mntns": "MNTNS", "netns": "NETNS", "nice": "NI", "nwchan": "WCHAN",
+    "ouid": "OWNER", "pending": "PENDING", "pgid": "PGID", "pgrp": "PGRP", "pidns": "PIDNS",
+    "policy": "POL", "psr": "PSR", "rgid": "RGID", "rgroup": "RGROUP", "rtprio": "RTPRIO",
+    "ruid": "RUID", "ruser": "RUSER", "sched": "SCH", "seat": "SEAT", "sess": "SESS",
+    "sgi_p": "P", "sgid": "SGID", "sgroup": "SGROUP", "sid": "SID", "sig": "PENDING",
+    "sigcatch": "CAUGHT", "sigignore": "IGNORED", "sigmask": "BLOCKED", "size": "SIZE",
+    "slice": "SLICE", "spid": "SPID", "stackp": "STACKP", "suid": "SUID", "supgid": "SUPGID",
+    "supgrp": "SUPGRP", "suser": "SUSER", "svgid": "SVGID", "svuid": "SVUID", "sz": "SZ",
+    "tid": "TID", "tpgid": "TPGID", "trs": "TRS", "tty": "TT", "unit": "UNIT", "userns": "USERNS",
+    "utsns": "UTSNS", "uunit": "UUNIT", "vsize": "VSZ", "wchan": "WCHAN",
+}
+for _name, _title in _DASH_FIELDS.items():
+    _FIELDS.setdefault(_name, (_title, max(len(_title), 1), True, lambda r: "-"))
 _ALIASES = {
     "cmd": "args", "command": "args", "%cpu": "pcpu", "%mem": "pmem",
     "ucmd": "comm", "fname": "comm", "euid": "uid", "euser": "user", "uname": "user",
@@ -417,9 +515,17 @@ class Command_ps(HoneyPotCommand):
         if sort_key:
             key = sort_key.lstrip("+-")
             key = _ALIASES.get(key, key)
-            field = {"pcpu": "cpu", "pmem": "mem"}.get(key, key)
-            if selected and field in selected[0]:
-                selected.sort(key=lambda r: r[field], reverse=sort_key.startswith("-"))
+            field = {
+                "pcpu": "cpu", "pmem": "mem", "time": "seconds",
+                "start": "started", "start_time": "started", "lstart": "started",
+                "etime": "started", "etimes": "started",
+            }.get(key, key)
+            descending = sort_key.startswith("-")
+            if key in ("etime", "etimes"):
+                # Longest elapsed first is earliest started first.
+                descending = not descending
+            if selected and all(field in r for r in selected):
+                selected.sort(key=lambda r: r[field], reverse=descending)
 
         if out_fields:
             self._custom(selected, out_fields, headers)
@@ -452,8 +558,9 @@ class Command_ps(HoneyPotCommand):
 
     def _custom(self, rows: list[dict[str, Any]], fields: list[tuple[str, str | None]], headers: bool) -> None:
         known = [(f, h) for f, h in fields if f in _FIELDS]
-        if not known:
-            self.errorWrite("error: unknown user-defined format specifier\n\nUsage:\n ps [options]\n\n Try 'ps --help <simple|list|output|threads|misc|all>'\n  or 'ps --help <s|l|o|t|m|a>'\n for additional help text.\n\nFor more details see ps(1).\n")
+        unknown = next((f for f, _ in fields if f not in _FIELDS), None)
+        if unknown is not None or not known:
+            self.errorWrite(f"error: unknown user-defined format specifier \"{unknown or ''}\"\n\nUsage:\n ps [options]\n\n Try 'ps --help <simple|list|output|threads|misc|all>'\n  or 'ps --help <s|l|o|t|m|a>'\n for additional help text.\n\nFor more details see ps(1).\n")
             self.exit_code = 1
             return
         show_header = headers and any(h != "" for _, h in known)

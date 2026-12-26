@@ -414,7 +414,7 @@ def build_fs_pickle(
                 continue
             rel = "/" + cmd.relative_to(txtcmds).as_posix()
             size = 24576 + (zlib.crc32(f"{b.seed}:{rel}".encode()) % 180000)
-            b.put(rel, T_FILE, stat.S_IFREG | 0o755, b"", size=size, uid=0, gid=0)
+            b.put(rel, T_FILE, stat.S_IFREG | 0o755, [], size=size, uid=0, gid=0)
             cmds += 1
 
     # GPU topology lives only in the VFS (colon-safe on every host OS)
@@ -426,8 +426,9 @@ def build_fs_pickle(
         b.put("/dev/nvidia-uvm", T_CHR, stat.S_IFCHR | 0o666, b"", size=0, uid=0, gid=0)
         b.put("/dev/nvidia-uvm-tools", T_CHR, stat.S_IFCHR | 0o666, b"", size=0, uid=0, gid=0)
         b.put("/dev/nvidia-modeset", T_CHR, stat.S_IFCHR | 0o666, b"", size=0, uid=0, gid=0)
-        b.put("/usr/bin/nvidia-smi", T_FILE, stat.S_IFREG | 0o755, b"", size=914832, uid=0, gid=0)
-        b.put("/usr/bin/nvidia-persistenced", T_FILE, stat.S_IFREG | 0o755, b"", size=51408,
+        # No stored bytes ([]): fs synthesizes an ELF of the listed size on read.
+        b.put("/usr/bin/nvidia-smi", T_FILE, stat.S_IFREG | 0o755, [], size=914832, uid=0, gid=0)
+        b.put("/usr/bin/nvidia-persistenced", T_FILE, stat.S_IFREG | 0o755, [], size=51408,
               uid=0, gid=0)
         for d in gpu["devices"]:
             bus = d["pci_bus"]

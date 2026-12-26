@@ -182,6 +182,36 @@ def _cc(gpu: dict[str, Any]) -> str:
     return str(hwprofile.gpu_pci_info(gpu["name"])["compute_cap"])
 
 
+def _gpu_processes(
+    selected_ids: set[int], sim_jobs: list[dict[str, Any]] | None = None
+) -> list[tuple[int, int, str, str, int]]:
+    """(gpu index, pid, type, process name, MiB) of every compute process on
+    the selected GPUs: the host's own workload, then jobs the session
+    started. The table's Processes section and --query-compute-apps both
+    read this, so they always agree."""
+    procs = [p for p in GPU_PROCESSES if p[0] in selected_ids]
+    for job in sim_jobs or []:
+        for gidx in job.get("gpus") or ():
+            if gidx in selected_ids:
+                procs.append((gidx, int(job["pid"]), "C", str(job["path"]), 62480))
+    return procs
+
+
+# --query-compute-apps fields: header text, and (gpu, process) -> value.
+_APP_FIELDS: dict[str, tuple[str, Any]] = {
+    "timestamp": ("timestamp", lambda g, p, nu: datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S.%f")[:-3]),
+    "gpu_name": ("gpu_name", lambda g, p, nu: g["name"]),
+    "gpu_bus_id": ("gpu_bus_id", lambda g, p, nu: g["bus_id"]),
+    "gpu_serial": ("gpu_serial", lambda g, p, nu: g["serial"]),
+    "gpu_uuid": ("gpu_uuid", lambda g, p, nu: g["uuid"]),
+    "pid": ("pid", lambda g, p, nu: str(p[1])),
+    "process_name": ("process_name", lambda g, p, nu: p[3]),
+    "name": ("process_name", lambda g, p, nu: p[3]),
+    "used_gpu_memory": ("used_gpu_memory [MiB]", lambda g, p, nu: str(p[4]) if nu else f"{p[4]} MiB"),
+    "used_memory": ("used_gpu_memory [MiB]", lambda g, p, nu: str(p[4]) if nu else f"{p[4]} MiB"),
+}
+
+
 def _render_table(
     selected: list[dict[str, Any]], sim_jobs: list[dict[str, Any]] | None = None
 ) -> str:
@@ -230,15 +260,11 @@ def _render_table(
         "|        ID   ID                                                               Usage      |"
     )
     lines.append("|" + "=" * 89 + "|")
-    procs = [p for p in GPU_PROCESSES if p[0] in selected_ids]
-    for job in sim_jobs or []:
-        for gidx in job.get("gpus") or ():
-            if gidx in selected_ids:
-                procs.append((gidx, int(job["pid"]), "C", str(job["path"])[:38], 62480))
+    procs = _gpu_processes(selected_ids, sim_jobs)
     if procs:
         for gpu_idx, pid, ptype, pname, pmem in procs:
             lines.append(
-                f"|  {gpu_idx:>3}   N/A  N/A     {pid:>5}    {ptype:<3}   {pname:<38}      {pmem:>5}MiB |"
+                f"|  {gpu_idx:>3}   N/A  N/A     {pid:>5}    {ptype:<3}   {pname[:38]:<38}      {pmem:>5}MiB |"
             )
     else:
         lines.append(
@@ -503,12 +529,17 @@ class Command_nvidia_smi(HoneyPotCommand):
             return
 
         query_gpu: str | None = None
+        query_apps: str | None = None
         fmt_opts: set[str] = set()
         for idx, a in enumerate(args):
             if a.startswith("--query-gpu="):
                 query_gpu = a.split("=", 1)[1]
             elif a == "--query-gpu" and idx + 1 < len(args):
                 query_gpu = args[idx + 1]
+            elif a.startswith("--query-compute-apps="):
+                query_apps = a.split("=", 1)[1]
+            elif a == "--query-compute-apps" and idx + 1 < len(args):
+                query_apps = args[idx + 1]
             elif a.startswith("--format="):
                 fmt_opts = {
                     x.strip().lower() for x in a.split("=", 1)[1].split(",")
@@ -525,6 +556,26 @@ class Command_nvidia_smi(HoneyPotCommand):
             for g in selected:
                 vals = [_query_field(g, f, nounits) for f in fields]
                 self.write(", ".join(vals) + "\n")
+            return
+
+        if query_apps is not None:
+            fields = [f.strip() for f in query_apps.split(",") if f.strip()]
+            bad = next((f for f in fields if f.lower() not in _APP_FIELDS), None)
+            if bad is not None or not fields:
+                self.write(f'Field "{bad or query_apps}" is not a valid field to query.\n\n')
+                self.exit_code = 2
+                return
+            if "csv" not in fmt_opts:
+                self.write('"--format=" switch is missing. Please try again.\n\n')
+                self.exit_code = 2
+                return
+            nounits = "nounits" in fmt_opts
+            if "noheader" not in fmt_opts:
+                self.write(", ".join(_APP_FIELDS[f.lower()][0] for f in fields) + "\n")
+            by_index = {g["index"]: g for g in selected}
+            for proc in _gpu_processes(set(by_index), sim_jobs):
+                g = by_index[proc[0]]
+                self.write(", ".join(_APP_FIELDS[f.lower()][1](g, proc, nounits) for f in fields) + "\n")
             return
 
         if any(a in ("-q", "--query") for a in args):

@@ -90,6 +90,10 @@ class CpuAllowance:
         return self.available <= 0
 
 
+# Seconds after a connection ends before the machine's state is saved.
+SAVE_DELAY = 5.0
+
+
 class CowrieServer:
     """
     The emulated machine of one connection. Every channel and SFTP
@@ -104,6 +108,10 @@ class CowrieServer:
         self.simulated_gpu_jobs: list[dict[str, Any]] = []
         self.cpu = CpuAllowance()
         self.process = None
+        # The client key this machine is shared under (share_instance_by_ip),
+        # by which its state is saved; empty for a per-connection machine.
+        self.instance_key: str = ""
+        self._save_call: Any = None
         # The machine's PID counter, shared by every session on it: set on
         # first use above the PIDs of the process list, then advanced by each
         # new process and by the host's own background activity.
@@ -166,6 +174,22 @@ class CowrieServer:
                     destfile=destfile,
                 )
         self.fs.backing_files.clear()
+        self._schedule_save()
+
+    def _schedule_save(self) -> None:
+        """Save this machine's state shortly, coalescing a burst of
+        connections into one write."""
+        from cowrie.shell import persist
+
+        if not self.instance_key or not persist.enabled():
+            return
+        if self._save_call is not None and self._save_call.active():
+            return
+        from twisted.internet import reactor
+
+        self._save_call = reactor.callLater(  # type: ignore[attr-defined]
+            SAVE_DELAY, persist.save, self, self.instance_key
+        )
 
     def next_pid(self) -> int:
         """Allocate the next PID on this machine.

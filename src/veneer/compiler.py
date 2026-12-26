@@ -219,6 +219,7 @@ authentication_timeout = 120
 download_limit_size = {int(ssh['download_limit_mb']) * 1024 * 1024}
 share_instance_by_ip = true
 share_instance_scope = {ssh['share_instance_scope']}
+persist_instances = true
 backend = shell
 logtype = rotating
 timezone = {ident['timezone']}

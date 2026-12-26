@@ -99,6 +99,14 @@ The installer automatically:
 5. Scopes permissions: `/opt/veneer/runtime/canaries.json` and `/opt/veneer/persona.yaml` are `root:root 0600`; SSH host keys, `ssh.cfg`, `userdb.txt`, and `runtime/ssh/` are `veneer-ssh 0600/0700`; `data/ssh/` is owned by `veneer-ssh`; `data/beacon/` is owned by `veneer-beacon`; `veneer-emu` has no access to `runtime/` or `data/`.
 6. Installs and starts `veneer-elf-emu.service` (`PrivateNetwork=true`, fork-per-job workers), `veneer-ssh.service`, `veneer-beacon.service` (skipped automatically when `VENEER_BEACON_ENABLED=0` in `runtime/ports.env`), `veneer-egress.service` (UID-scoped `nftables` egress policy), and—when requested or already active prior to an upgrade—`veneer-redirect.service` (local-only `:22` DNAT + direct non-DNAT `:2222` TCP reset).
 
+### Attacker State Across Restarts
+
+Each shared instance (one per client /24) keeps the attacker's view of the machine in memory. With `persist_instances = true` (set by the compiler), `veneer-ssh` saves each instance a few seconds after its last connection ends, again when an idle instance is evicted from memory, and for every instance at shutdown. The instance is restored the next time its clients connect, so files, planted `authorized_keys` entries (public-key logins work straight after a restart), installed units, `chmod`/`chattr` changes, password changes and running simulated jobs all survive an upgrade or reboot.
+
+- Snapshots are JSON diffs against the base filesystem in `data/ssh/instances/`. File bytes are never inlined: they are referenced by SHA-256 in `data/ssh/downloads/`, which now also receives in-memory contents such as tar members and `dd` output.
+- Snapshots expire after `persist_ttl_days` (default 30), and only the newest `persist_max_instances` (default 2048) are kept. An instance with more than 20,000 changes or a 16 MiB snapshot is not saved. A snapshot that fails validation is ignored and the instance starts fresh.
+- A process killed outright (`SIGKILL`, OOM) loses only changes made since its last save.
+
 ### Lockout-Safe Port-22 Redirect (`veneer-redirect.service`)
 
 When `VENEER_REDIRECT_PORT_22=1` is passed to `deploy/install-systemd.sh`, Veneer installs a persistent oneshot unit (`veneer-redirect.service`, ordered `Before=veneer-ssh.service`) backed by `deploy/veneer-redirect.sh`:

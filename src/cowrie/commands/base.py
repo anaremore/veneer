@@ -684,6 +684,9 @@ class Command_nop(HoneyPotCommand):
 commands["umask"] = Command_nop
 commands["alias"] = Command_nop
 commands["jobs"] = Command_nop
+# There is no job table to wait on: `wait` returns at once with status 0,
+# as bash does once every background job has ended.
+commands["wait"] = Command_nop
 commands["kill"] = Command_nop
 commands["/bin/kill"] = Command_nop
 commands["/bin/pkill"] = Command_nop

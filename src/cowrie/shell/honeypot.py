@@ -63,6 +63,11 @@ MAX_FOR_ITEMS = 10000
 MAX_SOURCE_DEPTH = 100
 MAX_FUNC_DEPTH = 64
 MAX_CMDPENDING = 4096
+# A whole text the grammar rejects is parsed again line by line (see
+# _parse_whole); the repeated parses may cover at most this many times the
+# text's length, so a construct left open for many lines cannot make the
+# re-parse quadratic.
+LINEWISE_REPARSE_FACTOR = 1
 MAX_VAR_VALUE_LEN = 65536
 MAX_ENVIRON_BYTES = 1024 * 1024
 
@@ -292,6 +297,10 @@ class HoneyPotShell:
         # Exit status of the most recent command in this shell, for $? and the
         # && / || short-circuit logic.
         self.last_exit_code: int = 0
+        # Per-stage statuses of the last pipeline this shell ran, for
+        # ${PIPESTATUS[@]}; None once a simple command ran after it, when
+        # PIPESTATUS is just that command's status (see get_array).
+        self._pipestatus: list[int] | None = None
         # Flow-control state: how many loops are currently running in the
         # current function call (so break / continue only act inside a loop)
         # and a pending loop signal consumed by the innermost loop
@@ -309,6 +318,17 @@ class HoneyPotShell:
         self._exec_replaced: bool = False
 
     # -- bashparse.ShellContext interface -----------------------------------
+
+    def get_array(self, name: str) -> list[str] | None:
+        """The elements of an indexed array for ``${name[i]}`` and
+        ``${#name[@]}``. Only bash's PIPESTATUS is a real array here; any
+        other set variable is a one-element array, as bash treats a scalar,
+        and an unset one is None."""
+        if name == "PIPESTATUS":
+            codes = self._pipestatus if self._pipestatus is not None else [self.last_exit_code]
+            return [str(c) for c in codes]
+        value = self.get_variable(name)
+        return None if value is None else [value]
 
     def get_variable(self, name: str) -> str | None:
         """Look up a shell variable for the Lark word evaluator. $0 is the
@@ -461,6 +481,13 @@ class HoneyPotShell:
         if substitution:
             # bash's xtrace marks each level of $(...) with another "+".
             shell.xtrace_level = self.xtrace_level + 1
+        else:
+            # A pipeline stage, "(...)" group or background job runs
+            # statements parsed with this shell's own line numbers; only a
+            # substitution, parsed afresh from line 1, counts from the line
+            # running it.
+            shell.line_base = self.line_base
+            shell.current_line = self.current_line
         shell.fds = fds
         shell._capture = capture_buf
         shell.stdin = stdin
@@ -544,10 +571,53 @@ class HoneyPotShell:
                     self._advance()
                 return
             text, first_line = line, 1
-            queued = self._resolve_eof(self.bashparser.parse(line), line, 1)
+            queued = self._parse_whole(line)
         self._queue_statements(queued, text, first_line)
         if run:
             self._advance()
+
+    def _parse_whole(self, text: str) -> list[Statement | _Continuation]:
+        """Parse a whole text (a script, `bash -c`, an exec command) with no
+        more input to come.
+
+        bash reads such input one complete command at a time, so the lines
+        before a syntax error run before the error is reported. The grammar
+        rejects the whole text at once instead; when that happens past the
+        first line, the text is parsed again line by line, keeping each
+        complete group of lines up to the one holding the error. Past the
+        re-parse budget the error is reported with nothing run, as before.
+        """
+        statements = self.bashparser.parse(text)
+        if not (statements and isinstance(statements[0], SyntaxError_)):
+            return self._resolve_eof(statements, text, 1)
+        lines = text.split("\n")
+        if text.endswith("\n"):
+            lines.pop()
+        if len(lines) < 2:
+            return self._resolve_eof(statements, text, 1)
+        budget = LINEWISE_REPARSE_FACTOR * len(text) + 256
+        out: list[Statement | _Continuation] = []
+        buf: list[str] = []
+        start = 1
+        for index, line in enumerate(lines):
+            buf.append(line)
+            chunk = "\n".join(buf) + "\n"
+            budget -= len(chunk)
+            if budget < 0:
+                return self._resolve_eof(statements, text, 1)
+            parsed = self.bashparser.parse(chunk, first_line=start)
+            if self._incomplete(parsed):
+                continue
+            out.extend(parsed)
+            if any(isinstance(s, SyntaxError_) for s in parsed):
+                return out
+            buf = []
+            start = index + 2
+        if buf:
+            chunk = "\n".join(buf) + "\n"
+            parsed = self.bashparser.parse(chunk, first_line=start)
+            out.extend(self._resolve_eof(parsed, chunk, start))
+        return out
 
     @staticmethod
     def _incomplete(statements: list[Statement]) -> SyntaxError_ | None:
@@ -1558,11 +1628,13 @@ class HoneyPotShell:
         """
         stages = node.stages
         output: bytes | None = None
+        codes: list[int] = []
 
         def stage_finished(child: HoneyPotShell) -> None:
             nonlocal output
             output = child.captured
             self.last_exit_code = child.last_exit_code
+            codes.append(child.last_exit_code)
 
         def continue_from(_child: None, index: int) -> None:
             run_from(index)
@@ -1591,6 +1663,8 @@ class HoneyPotShell:
                     # The stage paused on a Deferred; carry on when it ends.
                     finished.addCallback(continue_from, index)
                     return
+            # PIPESTATUS keeps the stages' own statuses, before any "!".
+            self._pipestatus = list(codes)
             if node.negate:
                 self.last_exit_code = 1 if self.last_exit_code == 0 else 0
             self._advance()
@@ -1602,6 +1676,9 @@ class HoneyPotShell:
         resolve it to a command class, wire its stdin and redirections, and
         start it."""
         pp = None
+        # Its words are already expanded: from here PIPESTATUS is this
+        # command's own status.
+        self._pipestatus = None
 
         # Probably no reason to be this comprehensive for just PATH...
         environ = copy.copy(self.environ)

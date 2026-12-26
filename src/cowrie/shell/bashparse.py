@@ -220,7 +220,7 @@ BRACE_NAME: /[_a-zA-Z0-9]+|[?@$#!*]/
 // "}". An operator always follows the name, which a dollar_brace never has,
 // so a "${...}" has one reading.
 param_op: PARAM_OP
-PARAM_OP: /\$\{(?:#[_a-zA-Z0-9]+|[_a-zA-Z0-9]+(?:##?|%%?|:?[-+])[^}$`'"\\]*|[_a-zA-Z0-9]+\/[\/#%]?(?:\\\/|[^}$`'"\\])*)\}/
+PARAM_OP: /\$\{(?:#?[_a-zA-Z][_a-zA-Z0-9]*\[(?:[@*]|(?:[^\]}$`'"\\\s]|\$[_a-zA-Z0-9]+)+)\]|#[_a-zA-Z0-9]+|[_a-zA-Z0-9]+(?:##?|%%?|:?[-+])[^}$`'"\\]*|[_a-zA-Z0-9]+\/[\/#%]?(?:\\\/|[^}$`'"\\])*)\}/
 
 dollar_var: DOLLAR_NAME | DOLLAR_SPECIAL
 DOLLAR_NAME: /\$[_a-zA-Z0-9]+/
@@ -639,6 +639,10 @@ _SPECIAL_PARAMS = frozenset("?@$#!*")
 _UNQUOTED_EXPANSIONS = frozenset(
     {"dollar_var", "dollar_brace", "param_op", "cmdsub", "backtick"}
 )
+# A subscripted PARAM_OP ("${a[1]}", "${PIPESTATUS[@]}", "${#a[@]}") apart
+# from its "${" and "}": an optional "#" (length), the name and the subscript.
+_SUBSCRIPT = re.compile(r"(#?)([_a-zA-Z][_a-zA-Z0-9]*)\[(.+)\]", re.DOTALL)
+_SUBSCRIPT_VAR = re.compile(r"\$([_a-zA-Z0-9]+)")
 # A PARAM_OP token apart from its "${" and "}": the name, the operator and
 # the operand (the length form "${#x}" is handled before this is used).
 _PARAM_OP = re.compile(r"([_a-zA-Z0-9]+)(##?|%%?|:?[-+]|/[\/#%]?)(.*)", re.DOTALL)
@@ -2104,6 +2108,33 @@ class BashParser:
             return ""
         return value
 
+    def _expand_subscript(self, length: str, name: str, index: str) -> str:
+        """Expand ``${name[index]}`` (or with ``#``, its length). ``@`` and
+        ``*`` select every element; any other index is arithmetic, negative
+        counting from the end. An element past the end is empty, as an unset
+        one is in bash. A context without arrays sees every set variable as
+        a one-element array."""
+        get_array = getattr(self.context, "get_array", None)
+        if get_array is not None:
+            elements = get_array(name)
+        else:
+            value = self.context.get_variable(name)
+            elements = None if value is None else [value]
+        elements = elements or []
+        if index in ("@", "*"):
+            return str(len(elements)) if length else " ".join(elements)
+        expression = _SUBSCRIPT_VAR.sub(
+            lambda m: self.context.get_variable(m.group(1)) or "0", index
+        )
+        try:
+            position = int(arithmetic.evaluate(expression, self.context.get_variable))
+        except Exception:
+            position = 0
+        if position < 0:
+            position += len(elements)
+        element = elements[position] if 0 <= position < len(elements) else ""
+        return str(len(element)) if length else element
+
     def _expand_param_op(self, node: Tree[Token]) -> str:
         """Expand a ``${...}`` that carries an operator (see PARAM_OP).
 
@@ -2114,6 +2145,9 @@ class BashParser:
         ``+`` for a set one; with a colon an empty value counts as unset.
         """
         body = self._leaf_value(node)[2:-1]
+        subscript = _SUBSCRIPT.fullmatch(body)
+        if subscript is not None:
+            return self._expand_subscript(*subscript.groups())
         if body.startswith("#"):
             return str(len(self.context.get_variable(body[1:]) or ""))
         match = _PARAM_OP.fullmatch(body)

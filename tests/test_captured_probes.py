@@ -13,10 +13,13 @@ tests/test_stealth.py).
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import re
 import subprocess
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +86,63 @@ EXTRA = [
 ]
 
 
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def _tgz(members: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), 0o755, 1_700_000_000
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+# A miner-benchmark script captured on 2026-12-24 (rotating paramiko
+# clients), with its curl download of the release tarball replaced by a
+# stand-in archive placed beforehand. The sensor answered it with a parse
+# error for ${PIPESTATUS[0]} and ran none of its lines.
+MINER = b"\x7fELF\x02\x01\x01" + b"\0" * 120
+BENCH_TGZ = _tgz({"wildrig-multi-0.40.8/wildrig-multi": MINER, "wildrig-multi-0.40.8/README": b"x\n"})
+BENCH_SH = b"""set -x
+W=/tmp/.wr
+mkdir -p $W
+tar -xzf /tmp/w.tgz -C $W
+B=$(find $W -type f -name wildrig-multi | head -1)
+chmod +x "$B"
+"$B" --benchmark --algo kawpow 2>&1 | tail -30
+echo BENCH_RC=${PIPESTATUS[0]}
+"""
+BENCH = (
+    f"echo {_b64(BENCH_TGZ)} | base64 -d > /tmp/w.tgz; "
+    f"echo {_b64(BENCH_SH)} | base64 -d > /tmp/bench.sh; bash /tmp/bench.sh; echo rc=$?"
+)
+
+
+def _script(path: str, body: bytes, tail: str = "; echo rc=$?") -> str:
+    """Write ``body`` to ``path`` through base64 (one input line) and run it."""
+    return f"echo {_b64(body)} | base64 -d > {path}; bash {path}{tail}"
+
+
+SCRIPTS = [
+    BENCH,
+    "sha256sum /tmp/.wr/wildrig-multi-0.40.8/wildrig-multi",
+    "mkdir -p /tmp/st && tar -xzf /tmp/w.tgz --directory=/tmp/st --strip-components=1 && ls /tmp/st",
+    "tar -xzf /tmp/w.tgz -C /tmp/no/such/dir; echo rc=$?",
+    _script("/tmp/se.sh", b"echo before\necho )\necho after\n"),
+    _script("/tmp/sq.sh", b'echo before\necho "open\necho after\n'),
+    _script("/tmp/s1.sh", b"echo one; echo )\n"),
+    _script("/tmp/ln.sh", b"true\ntrue\n/nope/a | cat\n( /nope/b )\necho $(/nope/c)\n", ""),
+    "false | true | (exit 3); echo ${PIPESTATUS[0]} ${PIPESTATUS[1]} ${PIPESTATUS[2]} ${#PIPESTATUS[@]}",
+    "false | true; echo ${PIPESTATUS[@]}; echo ${PIPESTATUS[@]}",
+    "! false | false; echo $? ${PIPESTATUS[*]}",
+    "x=hi; i=1; true | false; echo ${x[0]} ${#x[@]} [${x[1]}] ${PIPESTATUS[$i]} ${PIPESTATUS[-1]}",
+    "sleep 1 & wait; echo rc=$?",
+]
+
+
 def _cowrie_python() -> str | None:
     import importlib.util
     import sys
@@ -117,10 +177,12 @@ def probe(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, str], dic
             "COWRIE_SHELL_FILESYSTEM": str(rt / "fs.pickle"),
             "COWRIE_HONEYPOT_TXTCMDS_PATH": str(rt / "txtcmds"),
             "PYTHONIOENCODING": "utf-8",
+            "COWRIE_HONEYPOT_DOWNLOAD_PATH": str(base / "downloads"),
         }
     )
+    (base / "downloads").mkdir()
     proc = subprocess.run(
-        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA)],
+        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS)],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -220,3 +282,69 @@ def test_checklist_shows_no_known_tells(probe: tuple[dict[str, str], Any]) -> No
     text = "\n".join(out[c] for c in CHECKLIST)
     for tell in (EMPTY_SHA256, ": empty", "Debian 'dpkg' package management program", "command not found"):
         assert tell not in text, tell
+
+
+def test_captured_benchmark_script_runs_to_the_end(probe: tuple[dict[str, str], Any]) -> None:
+    out, _ = probe
+    trace = out[BENCH]
+    assert "syntax error" not in trace and "bad substitution" not in trace
+    assert "+ tar -xzf /tmp/w.tgz -C /tmp/.wr" in trace
+    assert "+ B=/tmp/.wr/wildrig-multi-0.40.8/wildrig-multi" in trace
+    # A truncated ELF fails as the kernel fails it; PIPESTATUS carries that.
+    assert "/tmp/bench.sh: line 7: /tmp/.wr/wildrig-multi-0.40.8/wildrig-multi" in trace
+    assert re.search(r"^BENCH_RC=126$", trace, re.M)
+    assert trace.rstrip().endswith("rc=0")
+
+
+def test_tar_extracts_member_bytes(probe: tuple[dict[str, str], Any]) -> None:
+    """Extracted files used to be size-only shells: they hashed as empty and
+    did not count as uploaded."""
+    import hashlib
+
+    out, _ = probe
+    assert _sha(out["sha256sum /tmp/.wr/wildrig-multi-0.40.8/wildrig-multi"]) == hashlib.sha256(MINER).hexdigest()
+    stripped = out["mkdir -p /tmp/st && tar -xzf /tmp/w.tgz --directory=/tmp/st --strip-components=1 && ls /tmp/st"]
+    assert stripped.split() == ["README", "wildrig-multi"]
+    missing = out["tar -xzf /tmp/w.tgz -C /tmp/no/such/dir; echo rc=$?"]
+    assert "tar: /tmp/no/such/dir: Cannot open: No such file or directory" in missing and "rc=2" in missing
+
+
+def test_script_runs_the_lines_before_a_syntax_error(probe: tuple[dict[str, str], Any]) -> None:
+    """bash reads a script one command at a time: the lines before a syntax
+    error run, then it reports the error and stops with status 2."""
+    out, _ = probe
+    paren = next(v for k, v in out.items() if "/tmp/se.sh" in k)
+    assert paren.splitlines() == [
+        "before",
+        "/tmp/se.sh: line 2: syntax error near unexpected token `)'",
+        "/tmp/se.sh: line 2: `echo )'",
+        "rc=2",
+    ]
+    quote = next(v for k, v in out.items() if "/tmp/sq.sh" in k)
+    assert quote.startswith("before\n") and "after" not in quote and "rc=2" in quote
+    # Within one line the whole line is parsed first: nothing on it runs.
+    same_line = next(v for k, v in out.items() if "/tmp/s1.sh" in k)
+    assert "one" not in same_line.split() and "rc=2" in same_line
+
+
+def test_errors_name_the_script_line(probe: tuple[dict[str, str], Any]) -> None:
+    out, _ = probe
+    text = next(v for k, v in out.items() if "/tmp/ln.sh" in k)
+    for line, name in ((3, "a"), (4, "b"), (5, "c")):
+        assert f"/tmp/ln.sh: line {line}: /nope/{name}: No such file or directory" in text
+
+
+def test_pipestatus_and_array_subscripts(probe: tuple[dict[str, str], Any]) -> None:
+    out, _ = probe
+
+    def answer(cmd_prefix: str) -> list[str]:
+        return next(v for k, v in out.items() if k.startswith(cmd_prefix)).splitlines()
+
+    assert answer("false | true | (exit 3)") == ["1 0 3 3"]
+    # Each pipeline resets it; the echo itself is a one-stage pipeline.
+    assert answer("false | true; echo ${PIPESTATUS[@]}") == ["1 0", "0"]
+    assert answer("! false | false") == ["0 1 1"]
+    # A scalar is a one-element array; out-of-range is empty; negative
+    # indices count from the end.
+    assert answer("x=hi; i=1") == ["hi 1 [] 1 1"]
+    assert answer("sleep 1 & wait") == ["rc=0"]

@@ -574,7 +574,7 @@ class HoneyPotFilesystem:
             return self.generated_files[path]()
         if f[A_TYPE] == T_FILE and f[A_REALFILE]:
             return Path(f[A_REALFILE]).read_bytes()
-        if f[A_TYPE] == T_FILE and isinstance(f[A_CONTENTS], bytes):
+        if f[A_TYPE] == T_FILE and self.has_stored_bytes(f):
             return bytes(f[A_CONTENTS])
         if f[A_TYPE] == T_FILE and f[A_SIZE] == 0:
             # Zero-byte file lacking A_REALFILE backing: probably empty.
@@ -607,7 +607,7 @@ class HoneyPotFilesystem:
         first origin."""
         if (
             clone[A_TYPE] == T_FILE
-            and not isinstance(clone[A_CONTENTS], bytes)
+            and not HoneyPotFilesystem.has_stored_bytes(clone)
             and not clone[A_TARGET]
             and src_path.startswith("/")
         ):
@@ -622,10 +622,20 @@ class HoneyPotFilesystem:
         if (
             isinstance(origin, str)
             and origin.startswith("/")
-            and not isinstance(node[A_CONTENTS], bytes)
+            and not HoneyPotFilesystem.has_stored_bytes(node)
         ):
             return origin
         return path
+
+    @staticmethod
+    def has_stored_bytes(node: Node) -> bool:
+        """Whether a regular file's A_CONTENTS holds its bytes. Empty bytes
+        on a file whose listed size is not zero are a placeholder, not
+        contents: such a file reads as an image synthesized from its path,
+        the same as one stored with no contents at all, so ``sha256sum``
+        and ``file`` agree with the size ``ls`` reports."""
+        contents = node[A_CONTENTS]
+        return isinstance(contents, bytes) and (len(contents) > 0 or not node[A_SIZE])
 
     def link_entry(self, entry: Node, dirpath: str) -> None:
         """Insert entry into the directory at dirpath, replacing any existing

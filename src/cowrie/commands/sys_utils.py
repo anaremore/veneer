@@ -647,22 +647,159 @@ class Command_dpkg(HoneyPotCommand):
 
     _PACKAGES: tuple[tuple[str, str, str, str], ...] = (
         ("bash", "5.1-6ubuntu1.1", "amd64", "GNU Bourne Again SHell"),
+        ("coreutils", "8.32-4.1ubuntu1.2", "amd64", "GNU core utilities"),
         ("cuda-toolkit-12-4", "12.4.1-1", "amd64", "CUDA Toolkit 12.4 meta-package"),
+        ("curl", "7.81.0-1ubuntu1.18", "amd64", "command line tool for transferring data with URL syntax"),
         ("datacenter-gpu-manager", "1:3.3.8", "amd64", "NVIDIA Data Center GPU Manager"),
         ("docker-ce", "5:27.3.1-1~ubuntu.22.04~jammy", "amd64", "Docker: the open-source application container engine"),
+        ("docker-ce-cli", "5:27.3.1-1~ubuntu.22.04~jammy", "amd64", "Docker CLI: the open-source application container engine"),
         ("gcc-11", "11.4.0-1ubuntu1~22.04", "amd64", "GNU C compiler"),
+        ("nvidia-compute-utils-550-server", "550.127.05-0ubuntu1", "amd64", "NVIDIA compute utilities"),
         ("nvidia-container-toolkit", "1.16.2-1", "amd64", "NVIDIA Container toolkit"),
         ("nvidia-driver-550-server", "550.127.05-0ubuntu1", "amd64", "NVIDIA Server Driver metapackage"),
         ("nvidia-fabricmanager-550", "550.127.05-1", "amd64", "Fabric Manager for NVSwitch based systems"),
-        ("openssh-server", "1:8.9p1-3ubuntu0.10", "amd64", "secure shell (SSH) server"),
+        ("nvidia-utils-550-server", "550.127.05-0ubuntu1", "amd64", "NVIDIA Server Driver support binaries"),
+        ("openssh-server", "1:8.9p1-3ubuntu0.10", "amd64", "secure shell (SSH) server, for secure access from remote machines"),
+        ("procps", "2:3.3.17-6ubuntu2.1", "amd64", "/proc file system utilities"),
         ("python3", "3.10.6-1~22.04.1", "amd64", "interactive high-level object-oriented language"),
+        ("tar", "1.34+dfsg-1ubuntu0.1.22.04.2", "amd64", "GNU version of the tar archiving utility"),
+        ("wget", "1.21.2-2ubuntu1.1", "amd64", "retrieves files from the web"),
     )
 
+    # The files dpkg records for each package, as its database lists them:
+    # Ubuntu 22.04 is merged-/usr, but packages still record /bin/... paths,
+    # so `dpkg -S /usr/bin/bash` finds nothing while `dpkg -S /bin/bash` does.
+    _FILES: dict[str, tuple[str, ...]] = {
+        "bash": ("/bin/bash", "/usr/bin/bashbug", "/etc/bash.bashrc", "/usr/share/man/man1/bash.1.gz"),
+        "coreutils": ("/bin/cat", "/bin/cp", "/bin/ls", "/bin/mkdir", "/bin/mv", "/bin/rm", "/usr/bin/sha256sum", "/usr/bin/md5sum", "/usr/bin/head", "/usr/bin/tail", "/usr/bin/nproc"),
+        "curl": ("/usr/bin/curl", "/usr/share/man/man1/curl.1.gz"),
+        "datacenter-gpu-manager": ("/usr/bin/dcgmi", "/usr/bin/nv-hostengine", "/lib/systemd/system/nvidia-dcgm.service"),
+        "docker-ce": ("/usr/bin/dockerd", "/lib/systemd/system/docker.service", "/lib/systemd/system/docker.socket"),
+        "docker-ce-cli": ("/usr/bin/docker", "/usr/share/man/man1/docker.1.gz"),
+        "nvidia-compute-utils-550-server": ("/usr/bin/nvidia-cuda-mps-control", "/usr/bin/nvidia-cuda-mps-server", "/usr/bin/nvidia-persistenced", "/usr/share/man/man1/nvidia-persistenced.1.gz"),
+        "nvidia-container-toolkit": ("/usr/bin/nvidia-ctk",),
+        "nvidia-fabricmanager-550": ("/usr/bin/nv-fabricmanager", "/usr/share/nvidia/nvswitch/fabricmanager.cfg", "/lib/systemd/system/nvidia-fabricmanager.service"),
+        "nvidia-utils-550-server": ("/usr/bin/nvidia-bug-report.sh", "/usr/bin/nvidia-debugdump", "/usr/bin/nvidia-smi", "/usr/share/man/man1/nvidia-smi.1.gz"),
+        "openssh-server": ("/usr/sbin/sshd", "/etc/ssh/moduli", "/lib/systemd/system/ssh.service"),
+        "procps": ("/bin/kill", "/bin/ps", "/usr/bin/free", "/usr/bin/pgrep", "/usr/bin/pkill", "/usr/bin/top", "/usr/bin/uptime", "/usr/bin/watch"),
+        "tar": ("/bin/tar", "/usr/share/man/man1/tar.1.gz"),
+        "wget": ("/usr/bin/wget", "/etc/wgetrc", "/usr/share/man/man1/wget.1.gz"),
+    }
+
+    def _installed(self) -> list[tuple[str, str, str, str, str]]:
+        """(name, version, arch, description, base name) of every package
+        on this host, with the GPU stack's names and versions following the
+        persona's driver and CUDA, and absent on a host without GPUs."""
+        out = []
+        prof = veneer_profile()
+        gpus = hwprofile.gpus() if prof else [{}]
+        drv = hwprofile.gpu_driver() if prof else "550.127.05"
+        major = drv.split(".")[0]
+        cuda = hwprofile.gpu_cuda() if prof else "12.4"
+        for base, ver, arch, desc in self._PACKAGES:
+            name = base
+            if base.startswith(("cuda-", "datacenter-gpu", "nvidia-")):
+                if not gpus:
+                    continue
+                if prof:
+                    if base == "nvidia-fabricmanager-550" and not hwprofile.has_nvswitch():
+                        continue
+                    if base == "datacenter-gpu-manager" and hwprofile.gpu_pci_info(gpus[0]["model"])["class_id"] == "0300":
+                        continue
+                name = base.replace("550", major).replace("12-4", cuda.replace(".", "-"))
+                ver = ver.replace("550.127.05", drv).replace("12.4.1", f"{cuda}.1")
+                desc = desc.replace("12.4", cuda)
+            if base.startswith("docker-ce") and prof and not hwprofile.gpus() and not prof.get("services", {}).get("docker", {}).get("enabled", False):
+                continue
+            out.append((name, ver, arch, desc, base))
+        return sorted(out)
+
+    def _search(self, patterns: list[str]) -> None:
+        import fnmatch
+
+        owners = [(name, path) for name, _v, _a, _d, base in self._installed() for path in self._FILES.get(base, ())]
+        status = 0
+        for pat in patterns:
+            glob = pat if any(c in pat for c in "*?[") else (pat if pat.startswith("/") else f"*{pat}*")
+            hits = [(n, p) for n, p in owners if fnmatch.fnmatchcase(p, glob)]
+            if not hits:
+                self.errorWrite(f"dpkg-query: no path found matching pattern {pat}\n")
+                status = 1
+            for name, path in hits:
+                self.write(f"{name}: {path}\n")
+        self.exit_code = status
+
+    def _not_installed(self, pkg: str) -> None:
+        self.errorWrite(
+            f"dpkg-query: package '{pkg}' is not installed and no information is available\n"
+            "Use dpkg --info (= dpkg-deb --info) to examine archive files.\n"
+        )
+        self.exit_code = 1
+
+    def _list_files(self, pkgs: list[str]) -> None:
+        by_name = {row[0]: row for row in self._installed()}
+        for pkg in pkgs:
+            row = by_name.get(pkg)
+            if row is None:
+                self.errorWrite(
+                    f"dpkg-query: package '{pkg}' is not installed\n"
+                    "Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.\n"
+                )
+                self.exit_code = 1
+                continue
+            paths = self._FILES.get(row[4], ())
+            dirs: set[str] = set()
+            for path in paths:
+                parent = posixpath.dirname(path)
+                while parent not in ("/", ""):
+                    dirs.add(parent)
+                    parent = posixpath.dirname(parent)
+            self.write("/.\n")
+            for entry in sorted(dirs | set(paths)):
+                self.write(entry + "\n")
+
+    def _status(self, pkgs: list[str]) -> None:
+        by_name = {row[0]: row for row in self._installed()}
+        for i, pkg in enumerate(pkgs):
+            row = by_name.get(pkg)
+            if row is None:
+                self._not_installed(pkg)
+                continue
+            name, ver, arch, desc, _base = row
+            if i:
+                self.write("\n")
+            section = "devel" if name.startswith(("cuda-", "gcc")) else ("admin" if name.startswith(("nvidia-", "datacenter", "docker", "procps")) else "utils")
+            self.write(
+                f"Package: {name}\nStatus: install ok installed\nPriority: optional\nSection: {section}\n"
+                f"Installed-Size: {1024 + zlib.crc32(name.encode()) % 40000}\n"
+                f"Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n"
+                f"Architecture: {arch}\nVersion: {ver}\nDescription: {desc}\n"
+            )
+
     def call(self) -> None:
-        if "--print-architecture" in self.args:
+        args = list(self.args)
+        if "--print-architecture" in args:
             self.write("amd64\n")
             return
-        if "-l" in self.args or "--list" in self.args or "-W" in self.args:
+        if "--version" in args:
+            self.write(
+                "Debian 'dpkg' package management program version 1.21.1 (amd64).\n"
+                "This is free software; see the GNU General Public License version 2 or\n"
+                "later for copying conditions. There is NO warranty.\n"
+            )
+            return
+        for flag, handler in (("-S", self._search), ("--search", self._search),
+                              ("-L", self._list_files), ("--listfiles", self._list_files),
+                              ("-s", self._status), ("--status", self._status)):
+            if flag in args:
+                operands = [a for a in args[args.index(flag) + 1:] if not a.startswith("-")]
+                if not operands:
+                    self.errorWrite(f"dpkg-query: error: {flag} needs at least one package name argument\n\nUse --help for help about querying packages.\n")
+                    self.exit_code = 2
+                    return
+                handler(operands)
+                return
+        if "-l" in args or "--list" in args or "-W" in args:
             self.write(
                 "Desired=Unknown/Install/Remove/Purge/Hold\n"
                 "| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
@@ -670,33 +807,19 @@ class Command_dpkg(HoneyPotCommand):
                 "||/ Name                       Version                        Architecture Description\n"
                 "+++-==========================-==============================-============-========================================\n"
             )
-            pkgs = self._PACKAGES
-            if veneer_profile():
-                gpus = hwprofile.gpus()
-                drv = hwprofile.gpu_driver()
-                major = drv.split(".")[0]
-                cuda = hwprofile.gpu_cuda()
-                cuda_dash = cuda.replace(".", "-")
-                out = []
-                for name, ver, arch, desc in pkgs:
-                    if name.startswith(("cuda-", "datacenter-gpu", "nvidia-")):
-                        if not gpus:
-                            continue
-                        if name == "nvidia-fabricmanager-550" and not hwprofile.has_nvswitch():
-                            continue
-                        if name == "datacenter-gpu-manager" and hwprofile.gpu_pci_info(gpus[0]["model"])["class_id"] == "0300":
-                            continue
-                        name = name.replace("550", major).replace("12-4", cuda_dash)
-                        ver = ver.replace("550.127.05", drv).replace("12.4.1", f"{cuda}.1")
-                        desc = desc.replace("12.4", cuda)
-                    if name == "docker-ce" and not gpus and not veneer_profile().get("services", {}).get("docker", {}).get("enabled", False):
-                        continue
-                    out.append((name, ver, arch, desc))
-                pkgs = tuple(sorted(out))
-            for name, ver, arch, desc in pkgs:
+            for name, ver, arch, desc, _base in self._installed():
                 self.write(f"ii  {name:<26} {ver:<30} {arch:<12} {desc}\n")
             return
-        self.write("Debian 'dpkg' package management program version 1.21.1 (amd64).\n")
+        self.errorWrite(
+            "dpkg: error: need an action option\n\n"
+            "Type dpkg --help for help about installing and deinstalling packages [*];\n"
+            "Use 'apt' or 'aptitude' for user-friendly package management;\n"
+            "Type dpkg -Dhelp for a list of dpkg debug flag values;\n"
+            "Type dpkg --force-help for a list of forcing options;\n"
+            "Type dpkg-deb --help for help about manipulating *.deb files;\n\n"
+            "Options marked [*] produce a lot of output - pipe it through 'less' or 'more' !\n"
+        )
+        self.exit_code = 2
 
 
 class Command_lsof(HoneyPotCommand):

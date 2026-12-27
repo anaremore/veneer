@@ -18,7 +18,7 @@ from .hostfs import (
     _synth_tmp_mkdir,
     _synth_tmp_put,
 )
-from .limits import _DEVNULL_RE, _OVERLAY_REDIR_RE
+from .limits import _ANY_REDIR_RE, _DEVNULL_RE, _OVERLAY_REDIR_RE, _unquoted_match
 from .persona import _canary_token, _gpu_count, _gpu_driver, _visible_devices, _vllm_api_key
 from .shell_commands import _synthesize_docker_stage
 from .shell_parse import (
@@ -77,7 +77,11 @@ def _synthesize_docker_segments(
         if prev_op == "||" and last_rc == 0:
             continue
         # Handle simple file redirect writes into the bounded in-memory overlay
-        redir_m = _OVERLAY_REDIR_RE.search(seg)
+        redir_m = _unquoted_match(_OVERLAY_REDIR_RE, seg)
+        if redir_m is None and not _DEVNULL_RE.search(seg) and _unquoted_match(_ANY_REDIR_RE, seg):
+            # Root can write anywhere; the bytes are discarded, but the redirect is never echoed.
+            last_rc = 0
+            continue
         if redir_m and not _DEVNULL_RE.search(seg):
             op_r, dst_raw = redir_m.group(1), redir_m.group(2)
             lhs = seg[: redir_m.start()].strip()

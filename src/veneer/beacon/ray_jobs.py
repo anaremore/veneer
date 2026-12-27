@@ -9,7 +9,7 @@ from typing import Any
 
 from . import state
 from .hostfs import _eval_test_cmd, _synth_tmp_get, _synth_tmp_mkdir, _synth_tmp_put
-from .limits import _DEVNULL_RE, _OVERLAY_REDIR_RE, _STDERR_REDIR_RE
+from .limits import _ANY_REDIR_RE, _DEVNULL_RE, _OVERLAY_REDIR_RE, _STDERR_REDIR_RE, _unquoted_match
 from .pysandbox import _extract_python_print_output
 from .shell_engine import _synthesize_shell_reply
 from .shell_parse import _parse_sleep_duration, _split_shell_segments_with_ops
@@ -41,11 +41,13 @@ def _ray_job_eval(entrypoint: str) -> tuple[str, int, float]:
         if prev_op == "||" and last_rc == 0:
             continue
 
-        # Capture simple `echo/printf ... > /tmp/...` (or /root/..., /var/tmp/..., /home/...) writes into the TTL-capped store
-        redir_m = _OVERLAY_REDIR_RE.search(seg)
+        # Stdout redirects: writes under the overlay prefixes are kept (TTL-capped); any other
+        # absolute target is accepted and discarded. Either way the redirect is never echoed.
+        redir_m = _unquoted_match(_OVERLAY_REDIR_RE, seg) or _unquoted_match(_ANY_REDIR_RE, seg)
         if redir_m and not _DEVNULL_RE.search(seg):
             op_r, dst_path = redir_m.group(1), redir_m.group(2)
-            lhs = seg[: redir_m.start()].strip()
+            lhs = (seg[: redir_m.start()] + " " + seg[redir_m.end() :]).strip()
+            lhs = _STDERR_REDIR_RE.sub("", lhs).strip()
             try:
                 lhs_toks = shlex.split(lhs)
             except ValueError:
@@ -56,9 +58,15 @@ def _ray_job_eval(entrypoint: str) -> tuple[str, int, float]:
                     payload_txt = payload_txt.replace("\\n", "\n")
                 else:
                     payload_txt += "\n"
-                _synth_tmp_put(dst_path, payload_txt.encode("utf-8"), append=(op_r == ">>"))
-                last_rc = 0
-                continue
+            elif lhs_toks:
+                payload_txt = _synthesize_shell_reply(lhs) or ""
+                if payload_txt and not payload_txt.endswith("\n"):
+                    payload_txt += "\n"
+            else:
+                payload_txt = ""
+            _synth_tmp_put(dst_path, payload_txt.encode("utf-8"), append=(op_r == ">>"))
+            last_rc = 0
+            continue
 
         if _DEVNULL_RE.search(seg):
             last_rc = 0

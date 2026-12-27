@@ -139,7 +139,42 @@ _KNOWN_HOST_BINS: frozenset[str] = frozenset(
 )
 _BIN_ONLY_CMDS: frozenset[str] = frozenset({"sh", "bash", "ls", "cat", "echo", "cp", "mv", "rm", "mkdir", "ps", "uname", "date", "df", "mount", "tar", "gzip", "sleep", "true", "false"})
 _NVIDIA_SMI_FAKE_SIZE = 741624
-_OVERLAY_REDIR_RE = re.compile(r"(?:^|\s)(>>?)\s*((?:/host)?/(?:tmp|var/tmp|root|home)/[A-Za-z0-9._/@-]+)")
+_OVERLAY_REDIR_RE = re.compile(
+    r"(?:^|\s)1?(>>?)\s*((?:/host)?/(?:tmp|var/tmp|root|home|dev/shm|opt|srv|data|workspace|mnt)/[A-Za-z0-9._/@-]+)"
+)
+# Any other stdout redirect to an absolute path: the write "succeeds" (we are root) but
+# nothing is kept, and the redirect must never be echoed back as text.
+_ANY_REDIR_RE = re.compile(r"(?:^|\s)1?(>>?)\s*(/(?!dev/(?:tcp|udp)/)[^\s;|&<>]+)")
+
+
+def _unquoted_match(pattern: re.Pattern[str], seg: str) -> re.Match[str] | None:
+    """First match of ``pattern`` in ``seg`` whose redirect operator is outside quotes."""
+    quoted: list[bool] = []
+    q = ""
+    esc = False
+    for ch in seg:
+        if esc:
+            esc = False
+            quoted.append(bool(q))
+            continue
+        if ch == "\\" and q != "'":
+            esc = True
+            quoted.append(bool(q))
+            continue
+        if q:
+            quoted.append(True)
+            if ch == q:
+                q = ""
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            quoted.append(True)
+            continue
+        quoted.append(False)
+    for m in pattern.finditer(seg):
+        if not quoted[m.start(1)]:
+            return m
+    return None
 _INT_STR_LIMIT_MSG = (
     "Exceeds the limit (4300 digits) for integer string conversion; "
     "use sys.set_int_max_str_digits() to increase the limit"
@@ -191,4 +226,8 @@ _SLEEP_MULT = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 # Only stdout redirects silence a command; `2>/dev/null` does not.
 _DEVNULL_RE = re.compile(r"(?:^|[\s;|&])(?:1|&)?>{1,2}\s*/dev/null\b")
 _STDERR_REDIR_RE = re.compile(r"(?<!\s)\s*\b2>>?\s*(?:/dev/null\b|&1)")
-_SYNTH_TMP_PREFIXES = ("/tmp/", "/var/tmp/", "/root/", "/home/")
+_SYNTH_TMP_PREFIXES = (
+    "/tmp/", "/var/tmp/", "/root/", "/home/", "/dev/shm/", "/opt/", "/srv/", "/data/", "/workspace/", "/mnt/",
+)
+# Writable tmpfs-style directories that exist even when the persona fs has no node for them.
+_VIRTUAL_DIRS: dict[str, int] = {"/dev/shm": 0o41777, "/run/shm": 0o41777, "/var/tmp": 0o41777, "/tmp": 0o41777}

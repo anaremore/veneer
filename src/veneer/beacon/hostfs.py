@@ -6,6 +6,7 @@ import datetime
 import io
 import pickle
 import posixpath
+import re
 import sqlite3
 import stat
 import threading
@@ -459,17 +460,35 @@ def _synth_read_known_file(path: str, ctx: dict[str, Any] | None = None) -> byte
     return None
 
 
-def _align_ls_long(lines: list[str]) -> list[str]:
-    """Right-align the nlink/size and left-align owner/group columns like GNU ``ls -l``."""
-    rows = [ln.split(None, 8) for ln in lines]
-    idx = [i for i, r in enumerate(rows) if len(r) == 9 and len(r[0]) == 10]
-    if len(idx) < 2:
-        return lines
-    w = [max(len(rows[i][c]) for i in idx) for c in range(1, 5)]
+def _align_ls_long(lines: list[str], first_new: int = 0) -> list[str]:
+    """Pad rows ``lines[first_new:]`` into the column layout of the rows before them.
+
+    Existing rows (GNU or BusyBox style) are never rewritten. With no earlier long row to
+    copy, the new rows are aligned among themselves like GNU ``ls -l``.
+    """
+    def _is_long(ln: str) -> bool:
+        parts = ln.split(None, 8)
+        return len(parts) == 9 and len(parts[0]) == 10
+
+    ref = next((ln for ln in lines[:first_new] if _is_long(ln)), None)
     out = list(lines)
-    for i in idx:
-        r = rows[i]
-        # date is three fields (mon, day, time|year); keep day right-aligned to width 2
+    new_idx = [i for i in range(first_new, len(lines)) if _is_long(lines[i])]
+    if ref is not None:
+        spans = [m.span() for m in re.finditer(r"\S+", ref)][:6]
+        for i in new_idx:
+            f = lines[i].split(None, 8)
+            row = f[0]
+            for k in (1, 2, 3, 4):
+                start, end = spans[k]
+                col = end - len(f[k]) if k in (1, 4) else start  # numbers right, names left
+                row += " " * max(1, col - len(row)) + f[k]
+            out[i] = row + " " + f"{f[5]} {f[6].rjust(2)} {f[7].rjust(5)} {f[8]}"
+        return out
+    if len(new_idx) < 2:
+        return out
+    rows = {i: lines[i].split(None, 8) for i in new_idx}
+    w = [max(len(r[c]) for r in rows.values()) for c in range(1, 5)]
+    for i, r in rows.items():
         out[i] = (
             f"{r[0]} {r[1].rjust(w[0])} {r[2].ljust(w[1])} {r[3].ljust(w[2])} {r[4].rjust(w[3])} "
             f"{r[5]} {r[6].rjust(2)} {r[7].rjust(5)} {r[8]}"
@@ -522,6 +541,7 @@ def _synth_ls_path(
             is_busybox=is_busybox,
             dotdot=dotdot,
         )
+        first_new = len(out)
         for name, is_dir, size in ov_children:
             if not show_all and name.startswith("."):
                 continue
@@ -531,7 +551,7 @@ def _synth_ls_path(
                 out.append(f"{mode} 1 root root {size} {when} {name}")
             else:
                 out.append(name)
-        return (_align_ls_long(out) if long_fmt else out), 0
+        return (_align_ls_long(out, first_new) if long_fmt else out), 0
     if node is not None:
         if long_fmt:
             sz = int(node[4]) if len(node) > 4 else 0

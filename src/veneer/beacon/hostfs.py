@@ -6,6 +6,7 @@ import datetime
 import io
 import pickle
 import posixpath
+import re
 import sqlite3
 import stat
 import threading
@@ -22,6 +23,7 @@ from .limits import (
     _MONTH_ABBR,
     _NVIDIA_SMI_FAKE_SIZE,
     _SYNTH_TMP_PREFIXES,
+    _VIRTUAL_DIRS,
 )
 from .persona import _boot_id, _gpu_count, _gpu_cuda, _gpu_driver, _gpu_short, _hw, _uptime_seconds
 from .shell_parse import _match_host_path
@@ -458,6 +460,42 @@ def _synth_read_known_file(path: str, ctx: dict[str, Any] | None = None) -> byte
     return None
 
 
+def _align_ls_long(lines: list[str], first_new: int = 0) -> list[str]:
+    """Pad rows ``lines[first_new:]`` into the column layout of the rows before them.
+
+    Existing rows (GNU or BusyBox style) are never rewritten. With no earlier long row to
+    copy, the new rows are aligned among themselves like GNU ``ls -l``.
+    """
+    def _is_long(ln: str) -> bool:
+        parts = ln.split(None, 8)
+        return len(parts) == 9 and len(parts[0]) == 10
+
+    ref = next((ln for ln in lines[:first_new] if _is_long(ln)), None)
+    out = list(lines)
+    new_idx = [i for i in range(first_new, len(lines)) if _is_long(lines[i])]
+    if ref is not None:
+        spans = [m.span() for m in re.finditer(r"\S+", ref)][:6]
+        for i in new_idx:
+            f = lines[i].split(None, 8)
+            row = f[0]
+            for k in (1, 2, 3, 4):
+                start, end = spans[k]
+                col = end - len(f[k]) if k in (1, 4) else start  # numbers right, names left
+                row += " " * max(1, col - len(row)) + f[k]
+            out[i] = row + " " + f"{f[5]} {f[6].rjust(2)} {f[7].rjust(5)} {f[8]}"
+        return out
+    if len(new_idx) < 2:
+        return out
+    rows = {i: lines[i].split(None, 8) for i in new_idx}
+    w = [max(len(r[c]) for r in rows.values()) for c in range(1, 5)]
+    for i, r in rows.items():
+        out[i] = (
+            f"{r[0]} {r[1].rjust(w[0])} {r[2].ljust(w[1])} {r[3].ljust(w[2])} {r[4].rjust(w[3])} "
+            f"{r[5]} {r[6].rjust(2)} {r[7].rjust(5)} {r[8]}"
+        )
+    return out
+
+
 def _synth_ls_path(
     target: str,
     *,
@@ -473,9 +511,11 @@ def _synth_ls_path(
         scope = _overlay_scope(target, ctx)
     # 1. Check overlay file directly
     ov_file = _synth_tmp_get(ov_path, scope=scope)
+    now = time.time()
     if ov_file is not None:
         if long_fmt:
-            return [f"-rw-r--r-- 1 root root {len(ov_file)} Dec 18 12:00 {target}"], 0
+            when = _format_ls_date(_synth_tmp_mtime(ov_path, scope=scope) or now, now)
+            return [f"-rw-r--r-- 1 root root {len(ov_file)} {when} {target}"], 0
         return [target], 0
     # 2. Check known synthetic files
     if ov_path == "/usr/bin/nvidia-smi":
@@ -501,31 +541,42 @@ def _synth_ls_path(
             is_busybox=is_busybox,
             dotdot=dotdot,
         )
+        first_new = len(out)
         for name, is_dir, size in ov_children:
             if not show_all and name.startswith("."):
                 continue
             if long_fmt:
                 mode = "drwxr-xr-x" if is_dir else "-rw-r--r--"
-                out.append(f"{mode} 1 root root {size} Dec 18 12:00 {name}")
+                when = _format_ls_date(_synth_tmp_mtime(posixpath.join(ov_path, name), scope=scope) or now, now)
+                out.append(f"{mode} 1 root root {size} {when} {name}")
             else:
                 out.append(name)
-        return out, 0
+        return (_align_ls_long(out, first_new) if long_fmt else out), 0
     if node is not None:
         if long_fmt:
             sz = int(node[4]) if len(node) > 4 else 0
             return [f"-rw-r--r-- 1 root root {sz} Oct 14 10:10 {target}"], 0
         return [target], 0
-    if ov_children or _synth_tmp_has_dir(ov_path, scope=scope):
+    virt_mode = _VIRTUAL_DIRS.get(posixpath.normpath(ov_path))
+    if ov_children or virt_mode is not None or _synth_tmp_has_dir(ov_path, scope=scope):
         out = []
+        if long_fmt:
+            out.append(f"total {4 * len(ov_children)}")
+            if show_all:
+                dmode = _node_mode_str(1, virt_mode or 0o40755)
+                boot = _format_ls_date(now - _uptime_seconds(), now)
+                out.append(f"{dmode} 2 root root {40 + 20 * len(ov_children)} {boot} .")
+                out.append(f"drwxr-xr-x 20 root root 4560 {boot} ..")
         for name, is_dir, size in ov_children:
             if not show_all and name.startswith("."):
                 continue
             if long_fmt:
                 mode = "drwxr-xr-x" if is_dir else "-rw-r--r--"
-                out.append(f"{mode} 1 root root {size} Dec 18 12:00 {name}")
+                when = _format_ls_date(_synth_tmp_mtime(posixpath.join(ov_path, name), scope=scope) or now, now)
+                out.append(f"{mode} 1 root root {size} {when} {name}")
             else:
                 out.append(name)
-        return out, 0
+        return (_align_ls_long(out) if long_fmt else out), 0
     return [f"ls: cannot access '{target}': No such file or directory"], 2
 
 
@@ -546,7 +597,11 @@ def _eval_test_cmd(args: list[str], ctx: dict[str, Any] | None = None) -> int:
                 return 0
             return 0 if _synth_tmp_get(ov_p, scope=scope) is not None else 1
         if flag == "-d":
-            if _synth_tmp_has_dir(ov_p, scope=scope) or ov_p in ("/", "/tmp", "/root", "/etc", "/usr", "/usr/bin", "/dev", "/proc", "/proc/driver/nvidia"):
+            if (
+                _synth_tmp_has_dir(ov_p, scope=scope)
+                or ov_p in _VIRTUAL_DIRS
+                or ov_p in ("/", "/tmp", "/root", "/etc", "/usr", "/usr/bin", "/dev", "/proc", "/proc/driver/nvidia")
+            ):
                 return 0
             root = _load_host_fs_root()
             node = _resolve_fs_node(root, ov_p) if root is not None else None
@@ -684,6 +739,16 @@ def _synth_tmp_put(path: str, data: bytes, *, append: bool = False, scope: str =
             state._SYNTH_TMP_DIRS[(scope, parent)] = now
         while len(state._SYNTH_TMP_FILES) > state._SYNTH_TMP_MAX:
             state._SYNTH_TMP_FILES.pop(next(iter(state._SYNTH_TMP_FILES)))
+
+
+def _synth_tmp_mtime(path: str, *, scope: str = HOST_SCOPE) -> float | None:
+    """When an overlay file or directory was last written, or ``None`` if it is not in the overlay."""
+    key = (scope, posixpath.normpath(path))
+    with state._SYNTH_TMP_LOCK:
+        rec = state._SYNTH_TMP_FILES.get(key)
+        if rec is not None:
+            return rec[0]
+        return state._SYNTH_TMP_DIRS.get(key)
 
 
 def _synth_tmp_get(path: str, *, scope: str = HOST_SCOPE) -> bytes | None:

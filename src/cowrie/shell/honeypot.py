@@ -168,6 +168,9 @@ class HoneyPotShell:
         # subshell stays a single unit here so its &&/|| gate covers the whole
         # group; runCommand splices its statements in only when it runs.
         self.cmdpending: list[Statement | _Continuation] = []
+        # `bash -n`: statements are parsed and syntax errors reported, but
+        # nothing is queued to run.
+        self.noexec: bool = False
         # A nested shell (e.g. a command substitution) inherits the live
         # environment, working directory and user identity of whichever shell
         # or command is currently running, as a forked shell process inherits
@@ -768,6 +771,8 @@ class HoneyPotShell:
                     error.source = lines[index]
                 self.cmdpending.append(error)
                 return False
+            if self.noexec:
+                continue
             self.cmdpending.append(statement)
         return True
 

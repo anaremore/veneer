@@ -140,6 +140,17 @@ SCRIPTS = [
     "! false | false; echo $? ${PIPESTATUS[*]}",
     "x=hi; i=1; true | false; echo ${x[0]} ${#x[@]} [${x[1]}] ${PIPESTATUS[$i]} ${PIPESTATUS[-1]}",
     "sleep 1 & wait; echo rc=$?",
+    # 2026-12-27 miner deploy: nested defaults, delete paths, bash -n, hostname.
+    "NVD_MASK=; MASK=${NVD_MASK:-${MASK_NAME:-nv-hostd}}; echo X=$MASK",
+    "MASK_NAME=mm; echo ${NVD_MASK:-${MASK_NAME:-nv-hostd}} ${UNSET_Q-$HOME} ${HOME:+set} ${NOPE:+x}end",
+    'U=krx; echo "${NVD_LOGIN:-$U.${WORKER:-$(hostname -s)}}"',
+    "echo x > /tmp/x1.sh; unlink /tmp/x1.sh; echo rc=$?; ls /tmp/x1.sh 2>&1; unlink /tmp/x1.sh; echo rc=$?",
+    "unlink /tmp; echo rc=$?; unlink a b; echo rc=$?",
+    "echo q > /tmp/x2.sh; python3 -c \"import os;print('EX',os.path.exists('/tmp/x2.sh'));os.remove('/tmp/x2.sh');print('EX',os.path.exists('/tmp/x2.sh'))\"",
+    "python3 -c \"import os;os.remove('/tmp/x2.sh')\"; echo rc=$?",
+    "mkdir -p /tmp/.pr1/a && echo z > /tmp/.pr1/a/f; python3 -c \"import shutil;shutil.rmtree('/tmp/.pr1',ignore_errors=True)\"; ls -d /tmp/.pr1 2>&1",
+    "printf 'touch /tmp/n1-ran\\n' > /tmp/n1.sh; bash -n /tmp/n1.sh; echo rc=$?; ls /tmp/n1-ran 2>&1",
+    "hostname -s; hostname -f; hostname -d; hostname -I; hostname -x; echo rc=$?",
 ]
 
 
@@ -348,3 +359,43 @@ def test_pipestatus_and_array_subscripts(probe: tuple[dict[str, str], Any]) -> N
     # indices count from the end.
     assert answer("x=hi; i=1") == ["hi 1 [] 1 1"]
     assert answer("sleep 1 & wait") == ["rc=0"]
+
+
+def test_miner_deploy_shell_tells(probe: tuple[dict[str, str], Any]) -> None:
+    out, prof = probe
+
+    def answer(cmd_prefix: str) -> list[str]:
+        return next(v for k, v in out.items() if k.startswith(cmd_prefix)).splitlines()
+
+    host = prof["identity"]["hostname"]
+    assert answer("NVD_MASK=; MASK=") == ["X=nv-hostd"]
+    assert answer("MASK_NAME=mm;") == ["mm /root set end"]
+    assert answer("U=krx;")[0].startswith("krx.") and "-s" not in answer("U=krx;")[0]
+    assert answer("echo x > /tmp/x1.sh; unlink") == [
+        "rc=0",
+        "ls: cannot access '/tmp/x1.sh': No such file or directory",
+        "unlink: cannot unlink '/tmp/x1.sh': No such file or directory",
+        "rc=1",
+    ]
+    assert answer("unlink /tmp;") == [
+        "unlink: cannot unlink '/tmp': Is a directory",
+        "rc=1",
+        "unlink: extra operand 'b'",
+        "Try 'unlink --help' for more information.",
+        "rc=1",
+    ]
+    assert answer("echo q > /tmp/x2.sh; python3") == ["EX True", "EX False"]
+    assert answer("python3 -c \"import os;os.remove")[-2:] == [
+        "FileNotFoundError: [Errno 2] No such file or directory: '/tmp/x2.sh'",
+        "rc=1",
+    ]
+    assert answer("mkdir -p /tmp/.pr1/a") == ["ls: cannot access '/tmp/.pr1': No such file or directory"]
+    assert answer("printf 'touch /tmp/n1-ran") == [
+        "rc=0",
+        "ls: cannot access '/tmp/n1-ran': No such file or directory",
+    ]
+    lines = answer("hostname -s;")
+    # The harness server keeps its own name; -f/-d come from /etc/hosts.
+    assert "-s" not in lines[0] and lines[-1] == "rc=1"
+    assert any(line.startswith("hostname: invalid option -- 'x'") for line in lines)
+    assert host  # profile compiled

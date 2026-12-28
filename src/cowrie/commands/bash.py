@@ -55,6 +55,9 @@ class Command_sh(HoneyPotCommand):
             for letter in letters:
                 if letter == "x":
                     self.xtrace_request = on
+                elif letter == "n":
+                    # noexec: read and syntax-check the commands, run none.
+                    self.noexec_request = on
                 elif letter == "c" and on:
                     command_mode = True
                 elif letter == "o" and args:
@@ -75,6 +78,7 @@ class Command_sh(HoneyPotCommand):
             return
 
         self.xtrace_request = False
+        self.noexec_request = False
         command_mode, rest = self._parse_options()
 
         if command_mode:
@@ -145,6 +149,7 @@ class Command_sh(HoneyPotCommand):
             comm=self.comm,
         )
         shell.name = name if name is not None else self.argv0
+        shell.noexec = bool(getattr(self, "noexec_request", False))
         if args is not None:
             shell.replace_positional_params(args)
         self.protocol.cmdstack.append(shell)

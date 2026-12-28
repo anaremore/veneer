@@ -140,6 +140,8 @@ def run_script_file(
         # Errors in a script name it as invoked, with the line: "./x.sh: line 3:".
         shell.name = name
         shell.syntax_label = None
+        # `bash -n FILE`: syntax-check the script without running it.
+        shell.noexec = bool(getattr(command, "noexec_request", False))
         # A script is a new process: it sees its own arguments, never the
         # positional parameters of a function that ran it.
         shell.replace_positional_params(args)

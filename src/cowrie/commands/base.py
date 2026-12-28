@@ -137,14 +137,85 @@ commands["reset"] = Command_clear
 
 
 class Command_hostname(HoneyPotCommand):
+    """net-tools hostname: print the name (-s short, -f/-A FQDN, -d domain,
+    -i/-I address) or, as root, set it. Options never become the new name."""
+
+    def _hosts_info(self, short: str) -> tuple[str, str, str]:
+        """(first address, first non-loopback address, FQDN) for ``short``
+        from the persona's /etc/hosts, read the way glibc resolves it."""
+        try:
+            raw = self.fs.file_contents("/etc/hosts").decode("utf-8", "replace")
+        except Exception:
+            return "", "", short
+        first = lan = ""
+        fqdn = short
+        for line in raw.splitlines():
+            fields = line.split("#", 1)[0].split()
+            if len(fields) < 2 or ":" in fields[0]:
+                continue
+            names = fields[1:]
+            if not any(n == short or n.startswith(short + ".") for n in names):
+                continue
+            first = first or fields[0]
+            if not lan and not fields[0].startswith("127."):
+                lan = fields[0]
+            if fqdn == short:
+                fqdn = next((n for n in names if n.startswith(short + ".")), short)
+        return first, lan, fqdn
+
     def call(self) -> None:
-        if self.args:
-            if self.user["uid"] == 0:
-                self.protocol.hostname = self.args[0]
+        mode = ""
+        names: list[str] = []
+        for arg in self.args:
+            if arg in ("-s", "--short"):
+                mode = "s"
+            elif arg in ("-f", "--fqdn", "--long"):
+                mode = "f"
+            elif arg in ("-A", "--all-fqdns"):
+                mode = "A"
+            elif arg in ("-d", "--domain"):
+                mode = "d"
+            elif arg in ("-i", "--ip-address"):
+                mode = "i"
+            elif arg in ("-I", "--all-ip-addresses"):
+                mode = "I"
+            elif arg in ("-V", "--version"):
+                self.write("hostname 3.23\n")
+                return
+            elif arg.startswith("-") and len(arg) > 1:
+                self.errorWrite(f"hostname: invalid option -- '{arg.lstrip('-')[:1]}'\n")
+                self.errorWrite(
+                    "Usage: hostname [-b] {hostname|-F file}         set host name (from file)\n"
+                    "       hostname [-a|-A|-d|-f|-i|-I|-s|-y]       display formatted name\n"
+                    "       hostname                                 display host name\n"
+                )
+                self.exit_code = 1
+                return
             else:
-                self.write("hostname: you must be root to change the host name\n")
+                names.append(arg)
+        if names and not mode:
+            if self.user["uid"] == 0:
+                self.protocol.hostname = names[0]
+            else:
+                self.errorWrite("hostname: you must be root to change the host name\n")
+                self.exit_code = 1
+            return
+        current = str(self.protocol.hostname)
+        short = current.split(".", 1)[0]
+        if mode in ("", "s"):
+            self.write(f"{current if mode == '' else short}\n")
+            return
+        ip, lan, fqdn = self._hosts_info(short)
+        if mode == "f":
+            self.write(f"{fqdn}\n")
+        elif mode == "A":
+            self.write(f"{fqdn} \n")
+        elif mode == "d":
+            self.write(f"{fqdn.split('.', 1)[1] if '.' in fqdn else ''}\n")
+        elif mode == "i":
+            self.write(f"{ip or '127.0.1.1'}\n")
         else:
-            self.write(f"{self.protocol.hostname}\n")
+            self.write(f"{lan + ' ' if lan else ''}\n")
 
 
 commands["/bin/hostname"] = Command_hostname

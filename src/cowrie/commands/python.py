@@ -16,6 +16,7 @@ from typing import Any
 
 from cowrie.commands import hwprofile
 from cowrie.shell.command import HoneyPotCommand
+from cowrie.shell.fs import A_CONTENTS, A_NAME, A_SIZE, A_TYPE, T_DIR, OperationNotPermitted
 
 commands = {}
 
@@ -45,6 +46,10 @@ def _bounded_pow(base: Any, exp: Any) -> Any:
         if base.bit_length() > _MAX_INT_BITS or base.bit_length() * exp > _MAX_INT_BITS:
             raise ValueError("integer too large")
     return operator.pow(base, exp)
+
+
+class _PyExit(Exception):
+    """An emulated uncaught exception ended the one-liner."""
 
 
 class Command_python(HoneyPotCommand):
@@ -127,23 +132,144 @@ class Command_python(HoneyPotCommand):
             return result
         raise ValueError("unsupported")
 
+    # Filesystem calls a one-liner may make; anything else stops evaluation silently.
+    _FS_IMPORTS = frozenset({"os", "os.path", "shutil", "sys"})
+
+    @staticmethod
+    def _dotted(node: ast.AST) -> str:
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+            return ".".join(reversed(parts))
+        return ""
+
+    def _path_arg(self, call: ast.Call) -> str:
+        if not call.args:
+            raise ValueError("unsupported")
+        val = self._eval_expr(call.args[0])
+        if not isinstance(val, str):
+            raise ValueError("unsupported")
+        return self.fs.resolve_path(val, self.cwd)
+
+    def _raise_oserror(self, exc: str, errno_: int, msg: str, shown: str) -> None:
+        self.errorWrite(
+            "Traceback (most recent call last):\n"
+            '  File "<string>", line 1, in <module>\n'
+            f"{exc}: [Errno {errno_}] {msg}: {shown!r}\n"
+        )
+        self.exit_code = 1
+        raise _PyExit
+
+    def _rmtree(self, path: str) -> None:
+        node = self.fs.getfile(path, follow_symlinks=False)
+        if node is None:
+            return
+        if node[A_TYPE] == T_DIR:
+            for child in list(node[A_CONTENTS]):
+                if child[A_NAME] not in (".", ".."):
+                    self._rmtree(path.rstrip("/") + "/" + child[A_NAME])
+            self.fs.rmdir(path)
+        else:
+            self.fs.remove(path)
+
+    def _call(self, call: ast.Call) -> Any:
+        name = self._dotted(call.func)
+        if name in ("os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.getsize", "os.listdir"):
+            path = self._path_arg(call)
+            node = self.fs.getfile(path, follow_symlinks=True)
+            if name == "os.path.exists":
+                return node is not None
+            if name == "os.path.isfile":
+                return node is not None and node[A_TYPE] != T_DIR
+            if name == "os.path.isdir":
+                return node is not None and node[A_TYPE] == T_DIR
+            shown = self._eval_expr(call.args[0])
+            if node is None:
+                self._raise_oserror("FileNotFoundError", 2, "No such file or directory", shown)
+            if name == "os.path.getsize":
+                return int(node[A_SIZE])
+            if node[A_TYPE] != T_DIR:
+                self._raise_oserror("NotADirectoryError", 20, "Not a directory", shown)
+            return [c[A_NAME] for c in node[A_CONTENTS] if c[A_NAME] not in (".", "..")]
+        if name in ("os.remove", "os.unlink"):
+            path = self._path_arg(call)
+            shown = self._eval_expr(call.args[0])
+            node = self.fs.getfile(path, follow_symlinks=False)
+            if node is None:
+                self._raise_oserror("FileNotFoundError", 2, "No such file or directory", shown)
+            if node[A_TYPE] == T_DIR:
+                self._raise_oserror("IsADirectoryError", 21, "Is a directory", shown)
+            try:
+                self.fs.remove(path)
+            except OperationNotPermitted:
+                self._raise_oserror("PermissionError", 1, "Operation not permitted", shown)
+            return None
+        if name == "shutil.rmtree":
+            path = self._path_arg(call)
+            shown = self._eval_expr(call.args[0])
+            ignore = any(
+                kw.arg == "ignore_errors" and bool(self._eval_expr(kw.value)) for kw in call.keywords
+            ) or (len(call.args) > 1 and bool(self._eval_expr(call.args[1])))
+            if self.fs.getfile(path, follow_symlinks=False) is None:
+                if ignore:
+                    return None
+                self._raise_oserror("FileNotFoundError", 2, "No such file or directory", shown)
+            try:
+                self._rmtree(path)
+            except (OperationNotPermitted, OSError):
+                if not ignore:
+                    self._raise_oserror("PermissionError", 1, "Operation not permitted", shown)
+            return None
+        raise ValueError("unsupported")
+
+    def _eval_expr(self, node: ast.AST) -> Any:
+        if isinstance(node, ast.Call):
+            return self._call(node)
+        if isinstance(node, ast.BoolOp):
+            val: Any = None
+            for v in node.values:
+                val = self._eval_expr(v)
+                if isinstance(node.op, ast.And) and not val:
+                    return val
+                if isinstance(node.op, ast.Or) and val:
+                    return val
+            return val
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not self._eval_expr(node.operand)
+        return self._safe_eval_node(node)
+
     def _eval_safe_prints(self, code: str) -> None:
         try:
             tree = ast.parse(code.strip(), mode="exec")
         except SyntaxError:
             return
-        for stmt in tree.body[:8]:
-            if (
-                isinstance(stmt, ast.Expr)
-                and isinstance(stmt.value, ast.Call)
-                and isinstance(stmt.value.func, ast.Name)
-                and stmt.value.func.id == "print"
-            ):
-                try:
-                    vals = [str(self._safe_eval_node(a)) for a in stmt.value.args]
-                    self.write(" ".join(vals)[:_MAX_OUTPUT] + "\n")
-                except Exception:
+        try:
+            for stmt in tree.body[:16]:
+                if isinstance(stmt, ast.Import) and all(a.name in self._FS_IMPORTS for a in stmt.names):
+                    continue
+                if not isinstance(stmt, ast.Expr):
                     return
+                value = stmt.value
+                if (
+                    isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Name)
+                    and value.func.id == "print"
+                ):
+                    try:
+                        vals = [str(self._eval_expr(a)) for a in value.args]
+                    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+                        return
+                    self.write(" ".join(vals)[:_MAX_OUTPUT] + "\n")
+                    continue
+                try:
+                    self._eval_expr(value)
+                except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+                    return
+        except _PyExit:
+            return
 
     def help(self) -> None:
         output = (

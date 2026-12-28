@@ -98,6 +98,7 @@ command_modules = [
     "ulimit",
     "uname",
     "uniq",
+    "unlink",
     "unzip",
     "uptime",
     "wc",

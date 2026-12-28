@@ -1654,7 +1654,7 @@ class BashParser:
             elif part.data == "dollar_var" or part.data == "dollar_brace":
                 piece = self._expand_embedded(part)
             elif part.data == "param_op":
-                piece = await self._expand_param_op(part)
+                piece = await self._expand_param_op_async(part)
             elif part.data == "arith":
                 piece = await self._eval_arith(part)
             elif part.data == "cmdsub":
@@ -1985,7 +1985,7 @@ class BashParser:
         if atom.data == "dollar_var" or atom.data == "dollar_brace":
             return self._expand_embedded(atom)
         if atom.data == "param_op":
-            return await self._expand_param_op(atom)
+            return await self._expand_param_op_async(atom)
         if atom.data == "arith":
             return await self._eval_arith(atom)
         if atom.data == "cmdsub":
@@ -2049,7 +2049,7 @@ class BashParser:
         if part.data == "dollar_var" or part.data == "dollar_brace":
             return self._expand_embedded(part)
         if part.data == "param_op":
-            return await self._expand_param_op(part)
+            return await self._expand_param_op_async(part)
         if part.data == "arith":
             return await self._eval_arith(part)
         if part.data == "cmdsub":
@@ -2137,7 +2137,22 @@ class BashParser:
         element = elements[position] if 0 <= position < len(elements) else ""
         return str(len(element)) if length else element
 
-    async def _expand_param_op(self, node: Tree[Token]) -> str:
+    async def _expand_param_op_async(self, node: Tree[Token]) -> str:
+        """``_expand_param_op``, plus the expansions a ``-`` / ``+`` operand
+        may hold ("${a:-${b:-c}}", "${a:-$HOME}", "${a:-$(cmd)}"), which bash
+        expands like a double-quoted word only when the operand is used."""
+        body = self._leaf_value(node)[2:-1]
+        match = None if body.startswith("#") or _SUBSCRIPT.fullmatch(body) else _PARAM_OP.fullmatch(body)
+        if match is not None:
+            name, operator, operand = match.groups()
+            if operator[-1] in "-+" and ("$" in operand or "`" in operand):
+                value = self.context.get_variable(name)
+                is_set = bool(value) if operator[0] == ":" else value is not None
+                if is_set == (operator[-1] == "+"):
+                    return await self._expand_heredoc(operand)
+        return self._expand_param_op(node)
+
+    def _expand_param_op(self, node: Tree[Token]) -> str:
         """Expand a ``${...}`` that carries an operator (see PARAM_OP).
 
         ``${#x}`` is the length of the value. ``#`` / ``##`` remove the
@@ -2161,8 +2176,6 @@ class BashParser:
             wanted = (not is_set) if operator[-1] == "-" else is_set
             if not wanted:
                 return (value or "") if operator[-1] == "-" else ""
-            if "$" in operand or "`" in operand:
-                return await self._expand_heredoc(operand)
             return operand
         value = value or ""
         if operator[0] == "/":

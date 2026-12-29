@@ -22,6 +22,7 @@ command_modules = [
     "cut",
     "dcgmi",
     "dd",
+    "declare",
     "dig",
     "dmesg",
     "docker",

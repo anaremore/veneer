@@ -151,6 +151,22 @@ SCRIPTS = [
     "mkdir -p /tmp/.pr1/a && echo z > /tmp/.pr1/a/f; python3 -c \"import shutil;shutil.rmtree('/tmp/.pr1',ignore_errors=True)\"; ls -d /tmp/.pr1 2>&1",
     "printf 'touch /tmp/n1-ran\\n' > /tmp/n1.sh; bash -n /tmp/n1.sh; echo rc=$?; ls /tmp/n1-ran 2>&1",
     "hostname -s; hostname -f; hostname -d; hostname -I; hostname -x; echo rc=$?",
+    # 2026-12-27 miner launcher: local, multi-line arrays, "${a[@]}", ${@:n}.
+    _script(
+        "/tmp/ml.sh",
+        b'start() {\n  local plan="$1" ids="" flags="" tok\n  for tok in $plan; do\n'
+        b'    ids="${ids:+$ids,}${tok%%:*}"; flags="$flags --pl${tok%%:*} ${tok##*:}"\n  done\n'
+        b'  local args=(\n    --algo "${ALGO:-pearl}"  # comment\n    --gpu-id "$ids"\n'
+        b"    $flags\n    --log \"a b\"\n  )\n"
+        b"  bash -c 'printf \"<%s>\" \"$1\" \"${@:3}\"; echo' _ X \"${args[@]}\"\n"
+        b'  echo n=${#args[@]} ids=$ids\n}\nstart "0:350 1:300"; echo plan=${plan-unset}\n',
+    ),
+    "x=outer; g(){ local x=inner y; echo in=$x y=${y-unset}; }; g; echo out=$x; local z=1; echo rc=$?",
+    "a=(); a[5]=five; a+=(six); echo ${!a[@]} \"${a[@]}\" ${#a[@]} ${a[-1]}; unset 'a[5]'; declare -p a",
+    "declare -A m=([k1]=v1 [k2]=\"v 2\"); k=k2; m[k3]=v3; echo \"${m[$k]}\" ${#m[@]}; declare -p m",
+    "s=ab; s+=cd; declare -i n=2+3; n+=1; echo $s $n; declare -p s n; declare -z q; echo rc=$?",
+    "readonly R=1; R=2; echo rc=$?; unset R; echo rc=$?; declare 1x=2; echo rc=$?",
+    "w=hello; e=(a b c); echo ${w:1:3} ${w: -2} ${w:1:-1}; set -- p q r s; echo ${@:2} \"${@:2:2}\"; echo \"${e[@]}\" | wc -w",
 ]
 
 
@@ -399,3 +415,53 @@ def test_miner_deploy_shell_tells(probe: tuple[dict[str, str], Any]) -> None:
     assert "-s" not in lines[0] and lines[-1] == "rc=1"
     assert any(line.startswith("hostname: invalid option -- 'x'") for line in lines)
     assert host  # profile compiled
+
+
+def test_miner_launcher_arrays_and_locals(probe: tuple[dict[str, str], Any]) -> None:
+    """The launcher a miner deploy runs: `local`, a multi-line array with a
+    word-split element, "${args[@]}" and bash -c's "${@:3}", then the
+    declaration builtins and array forms around it, as bash prints them."""
+    out, _ = probe
+
+    def answer(cmd_prefix: str) -> list[str]:
+        return next(v for k, v in out.items() if k.startswith(cmd_prefix)).splitlines()
+
+    launcher = next(v for k, v in out.items() if "/tmp/ml.sh" in k).splitlines()
+    assert launcher == [
+        # $0 is "_", $1 "X", $2 "--algo": "${@:3}" starts at the value.
+        "<X><pearl><--gpu-id><0,1><--pl0><350><--pl1><300><--log><a b>",
+        "n=10 ids=0,1",
+        "plan=unset",
+        "rc=0",
+    ]
+    assert answer("x=outer; g()") == [
+        "in=inner y=unset",
+        "out=outer",
+        "-bash: local: can only be used in a function",
+        "rc=1",
+    ]
+    assert answer("a=(); a[5]=five") == [
+        "5 6 five six 2 six",
+        'declare -a a=([6]="six")',
+    ]
+    assert answer("declare -A m=") == [
+        "v 2 3",
+        'declare -A m=([k1]="v1" [k2]="v 2" [k3]="v3" )',
+    ]
+    assert answer("s=ab; s+=cd") == [
+        "abcd 6",
+        'declare -- s="abcd"',
+        'declare -i n="6"',
+        "-bash: declare: -z: invalid option",
+        "declare: usage: declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]",
+        "rc=2",
+    ]
+    assert answer("readonly R=1") == [
+        "-bash: R: readonly variable",
+        "rc=1",
+        "-bash: unset: R: cannot unset: readonly variable",
+        "rc=1",
+        "-bash: declare: `1x=2': not a valid identifier",
+        "rc=1",
+    ]
+    assert answer("w=hello; e=(a b c)") == ["ell lo ell", "q r s q r", "3"]

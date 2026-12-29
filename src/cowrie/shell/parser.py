@@ -22,6 +22,31 @@ class Field(str):
     """
 
 
+class ArrayAssignment(Field):
+    """
+    An expanded compound array assignment, ``name=(a b c)`` or
+    ``name+=([3]=x y)``. Its text is the assignment as bash would echo it;
+    ``elements`` holds each element's explicit ``[key]`` (or None for the
+    next index) and its value, already expanded and split.
+    """
+
+    name: str
+    append: bool
+    elements: list[tuple[str | None, str]]
+
+    def __new__(
+        cls, name: str, append: bool, elements: list[tuple[str | None, str]]
+    ) -> Self:
+        shown = " ".join(
+            value if key is None else f"[{key}]={value}" for key, value in elements
+        )
+        text = super().__new__(cls, f"{name}{'+' if append else ''}=({shown})")
+        text.name = name
+        text.append = append
+        text.elements = elements
+        return text
+
+
 class HereDocBody(str):
     """
     The expanded body of a here-document (``<<EOF``) or here-string

@@ -28,7 +28,7 @@ from twisted.logger import Logger
 from twisted.python.compat import iterbytes
 
 from cowrie.core.config import CowrieConfig
-from cowrie.shell import fs, procfs
+from cowrie.shell import arithmetic, fs, procfs
 from cowrie.shell.arithmetic import ArithmeticExpansionError
 from cowrie.shell.bashparse import (
     REDIRECTABLE,
@@ -46,7 +46,7 @@ from cowrie.shell.bashparse import (
     WhileClause,
     max_input_size,
 )
-from cowrie.shell.parser import CommandParser
+from cowrie.shell.parser import ArrayAssignment, CommandParser
 from cowrie.shell.pipe import (
     FD_CAPTURE,
     TERMINAL_STDERR,
@@ -73,7 +73,14 @@ MAX_ENVIRON_BYTES = 1024 * 1024
 
 # A word is a variable assignment only when a valid shell identifier precedes
 # the =; bash treats words like "=", "=foo" or "1x=5" as command names.
-ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
+# NAME[subscript]+=value, split into its parts (see ASSIGNMENT_WORD).
+_ASSIGNMENT_PARTS = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?)=(.*)", re.DOTALL
+)
+# Bounds on shell arrays, like those on the environment.
+MAX_ARRAY_ELEMENTS = 4096
+MAX_ARRAY_BYTES = 1024 * 1024
 
 
 class LoopSignal(enum.Enum):
@@ -193,11 +200,25 @@ class HoneyPotShell:
             self.disabled_builtins: set[str] = set(
                 getattr(parent, "disabled_builtins", ())
             )
+            self.arrays: dict[str, dict[str, str]] = {
+                name: dict(elements)
+                for name, elements in getattr(parent, "arrays", {}).items()
+            }
+            self.assoc: set[str] = set(getattr(parent, "assoc", ()))
+            self.readonly: set[str] = set(getattr(parent, "readonly", ()))
+            self.attributes: dict[str, set[str]] = {
+                name: set(flags)
+                for name, flags in getattr(parent, "attributes", {}).items()
+            }
         else:
             self.environ = copy.copy(protocol.environ)
             self.exported = set(protocol.environ.keys())
             self.functions = {}
             self.disabled_builtins = set()
+            self.arrays = {}
+            self.assoc = set()
+            self.readonly = set()
+            self.attributes = {}
             self.user = {
                 "uid": protocol.user.uid,
                 "gid": protocol.user.gid,
@@ -312,6 +333,13 @@ class HoneyPotShell:
         self._loop_signal: LoopSignal | None = None
         self._func_return: bool = False
         self._func_depth: int = 0
+        # One frame per running function call: the variables `local` made
+        # local there, with what to restore when the call returns (see
+        # make_local).
+        self._local_frames: list[dict[str, tuple[Any, ...]]] = []
+        if protocol.cmdstack and getattr(protocol.cmdstack[-1], "_local_frames", None):
+            # A subshell or substitution inside a function is still in it.
+            self._local_frames.append({})
         self._source_depth: int = 0
         # Trampoline state for _advance (see its docstring).
         self._advancing: bool = False
@@ -323,15 +351,226 @@ class HoneyPotShell:
     # -- bashparse.ShellContext interface -----------------------------------
 
     def get_array(self, name: str) -> list[str] | None:
-        """The elements of an indexed array for ``${name[i]}`` and
-        ``${#name[@]}``. Only bash's PIPESTATUS is a real array here; any
-        other set variable is a one-element array, as bash treats a scalar,
-        and an unset one is None."""
+        """The elements of an array for ``${name[@]}`` and ``${#name[@]}``,
+        in index order. Any other set variable is a one-element array, as
+        bash treats a scalar, and an unset one is None."""
         if name == "PIPESTATUS":
             codes = self._pipestatus if self._pipestatus is not None else [self.last_exit_code]
             return [str(c) for c in codes]
+        elements = self.arrays.get(name)
+        if elements is not None:
+            return [elements[key] for key in self._array_keys(name)]
         value = self.get_variable(name)
         return None if value is None else [value]
+
+    def get_array_indices(self, name: str) -> list[str] | None:
+        """The set indices (keys) of an array, for ``${!name[@]}``."""
+        if name in self.arrays:
+            return self._array_keys(name)
+        return None
+
+    def get_array_element(self, name: str, key: str) -> str | None:
+        """One element, ``${name[key]}``; a scalar is element 0."""
+        elements = self.arrays.get(name)
+        if elements is None:
+            # A scalar, or PIPESTATUS: a plain list indexed from 0.
+            values = self.get_array(name) or []
+            index = int(key)
+            return values[index] if 0 <= index < len(values) else None
+        return elements.get(key)
+
+    def _array_keys(self, name: str) -> list[str]:
+        elements = self.arrays.get(name, {})
+        if name in self.assoc:
+            return list(elements)
+        return sorted(elements, key=int)
+
+    def _array_bytes(self) -> int:
+        return sum(
+            len(key) + len(value)
+            for elements in self.arrays.values()
+            for key, value in elements.items()
+        )
+
+    def array_key(self, name: str, subscript: str) -> str | None:
+        """The storage key a subscript names: an associative array's key
+        as written, else an arithmetic index (negative from the end). None
+        for a negative index past the start."""
+        if name in self.assoc:
+            return subscript
+        try:
+            index = int(arithmetic.evaluate(subscript or "0", self.get_variable))
+        except Exception:
+            index = 0
+        if index < 0:
+            if name in self.arrays:
+                keys = self._array_keys(name)
+                index += (int(keys[-1]) + 1) if keys else 0
+            else:
+                index += len(self.get_array(name) or [])
+            if index < 0:
+                return None
+        return str(index)
+
+    def readonly_error(self, name: str) -> bool:
+        """Report an assignment to a readonly variable; True if it was one."""
+        if name not in self.readonly:
+            return False
+        self._write_shell_error(
+            f"{self.error_prefix()}{name}: readonly variable\n".encode()
+        )
+        return True
+
+    def set_array_element(
+        self, name: str, key: str, value: str, *, append: bool = False
+    ) -> bool:
+        """Store ``name[key]=value`` (``+=`` appends to the element). A
+        scalar becomes element 0 of the new array. False when the array
+        limits are reached."""
+        elements = self.arrays.get(name)
+        if elements is None:
+            elements = {}
+            if name in self.environ and not self._is_positional(name):
+                elements["0"] = self.environ[name]
+        if append:
+            value = elements.get(key, "") + value
+        value = value[:MAX_VAR_VALUE_LEN]
+        if key not in elements and len(elements) >= MAX_ARRAY_ELEMENTS:
+            return False
+        old = len(key) + len(elements[key]) if key in elements else 0
+        if self._array_bytes() - old + len(key) + len(value) > MAX_ARRAY_BYTES:
+            return False
+        elements[key] = value
+        self.arrays[name] = elements
+        self._sync_scalar(name)
+        return True
+
+    def assign_array(self, name: str, append: bool, items: Sequence[tuple[str | None, str]]) -> bool:
+        """``name=(...)`` / ``name+=(...)``: replace (or extend) the array
+        with ``items``, each at its explicit key or the next index."""
+        if not append:
+            self.arrays[name] = {}
+            self.environ.pop(name, None)
+        elif name not in self.arrays:
+            self.arrays[name] = {}
+            if name in self.environ:
+                self.arrays[name]["0"] = self.environ[name]
+        elements = self.arrays[name]
+        is_assoc = name in self.assoc
+        next_index = (max(map(int, elements)) + 1) if elements and not is_assoc else 0
+        for key, value in items:
+            if key is None:
+                if is_assoc:
+                    continue  # bash wants [key]=value in an associative array
+                key = str(next_index)
+            else:
+                key = self.array_key(name, key)
+                if key is None:
+                    continue
+            if not self.set_array_element(name, key, value):
+                return False
+            if not is_assoc:
+                next_index = int(key) + 1
+        self._sync_scalar(name)
+        return True
+
+    def _sync_scalar(self, name: str) -> None:
+        """Keep ``$name`` -- element 0 of an indexed array -- readable as a
+        plain variable."""
+        value = self.arrays.get(name, {}).get("0")
+        if value is None:
+            self.environ.pop(name, None)
+        else:
+            self.environ[name] = value
+
+    @staticmethod
+    def _is_positional(name: str) -> bool:
+        return name.isdigit() or name in ("#", "@", "*")
+
+    def unset_variable(self, name: str) -> None:
+        """``unset name`` / ``unset 'name[key]'``."""
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[(.*)\]", name, re.DOTALL)
+        if match is not None:
+            base, subscript = match.groups()
+            if base in self.arrays:
+                if subscript in ("@", "*"):
+                    self.arrays[base].clear()
+                else:
+                    key = self.array_key(base, subscript)
+                    if key is not None:
+                        self.arrays[base].pop(key, None)
+                self._sync_scalar(base)
+            elif subscript in ("0", "@", "*"):
+                self.environ.pop(base, None)
+            return
+        self.environ.pop(name, None)
+        self.arrays.pop(name, None)
+        self.assoc.discard(name)
+        self.attributes.pop(name, None)
+        self.exported.discard(name)
+
+    def in_function(self) -> bool:
+        return bool(self._local_frames)
+
+    def make_local(self, name: str) -> None:
+        """Make ``name`` local to the running function: the first time, save
+        what the caller sees, restored when the call returns."""
+        frame = self._local_frames[-1]
+        if name in frame:
+            return
+        frame[name] = (
+            self.environ.get(name),
+            dict(self.arrays[name]) if name in self.arrays else None,
+            name in self.assoc,
+            name in self.exported,
+            name in self.readonly,
+            set(self.attributes.get(name, ())),
+        )
+
+    def _restore_locals(self, frame: dict[str, tuple[Any, ...]]) -> None:
+        for name, (value, elements, assoc, exported, readonly, flags) in frame.items():
+            if value is None:
+                self.environ.pop(name, None)
+            else:
+                self.environ[name] = value
+            if elements is None:
+                self.arrays.pop(name, None)
+            else:
+                self.arrays[name] = elements
+            for flag, store in ((assoc, self.assoc), (exported, self.exported), (readonly, self.readonly)):
+                if flag:
+                    store.add(name)
+                else:
+                    store.discard(name)
+            if flags:
+                self.attributes[name] = flags
+            else:
+                self.attributes.pop(name, None)
+
+    def assign_scalar(self, env: dict[str, str], name: str, value: str, *, append: bool = False) -> bool:
+        """``name=value`` / ``name+=value``, honouring an integer (-i) or
+        case (-l / -u) attribute and keeping an array's element 0."""
+        flags = self.attributes.get(name, ())
+        if "i" in flags:
+            try:
+                number = arithmetic.evaluate(value or "0", self.get_variable)
+            except Exception:
+                number = 0
+            if append:
+                try:
+                    number += int(env.get(name) or "0")
+                except ValueError:
+                    pass
+            value, append = str(number), False
+        elif "l" in flags:
+            value = value.lower()
+        elif "u" in flags:
+            value = value.upper()
+        if append:
+            value = (env.get(name) or "") + value
+        if name in self.arrays and env is self.environ:
+            return self.set_array_element(name, "0", value)
+        return self._assign_var(env, name, value)
 
     def get_variable(self, name: str) -> str | None:
         """Look up a shell variable for the Lark word evaluator. $0 is the
@@ -1211,6 +1450,32 @@ class HoneyPotShell:
             del self.environ[key]
         self.set_positional_params(args)
 
+    def _apply_assignments(
+        self, pending: Sequence[ArrayAssignment | tuple[str, str | None, bool, str]]
+    ) -> bool:
+        """Apply a statement's leading assignments to this shell, in order.
+        False if one failed (a bad subscript, or a full environment)."""
+        ok = True
+        for assignment in pending:
+            if isinstance(assignment, ArrayAssignment):
+                ok = self.assign_array(
+                    assignment.name, assignment.append, assignment.elements
+                ) and ok
+                continue
+            name, subscript, append, value = assignment
+            if subscript is None:
+                ok = self.assign_scalar(self.environ, name, value, append=append) and ok
+                continue
+            key = self.array_key(name, subscript)
+            if key is None:
+                self._write_shell_error(
+                    f"{self.error_prefix()}{name}[{subscript}]: bad array subscript\n".encode()
+                )
+                ok = False
+                continue
+            ok = self.set_array_element(name, key, value, append=append) and ok
+        return ok
+
     def _call_function(self, name: str, args: list[str]) -> None:
         """Run a function body with $1.. , $#, $@ and $* bound to ``args``
         alone, as bash does, and give the caller its own back afterwards."""
@@ -1235,9 +1500,14 @@ class HoneyPotShell:
         # The caller's loops are not the body's: break / continue in the
         # body only see loops the body itself runs.
         saved_loop_depth, self._loop_depth = self._loop_depth, 0
+        frame: dict[str, tuple[Any, ...]] = {}
+        self._local_frames.append(frame)
 
         def cleanup() -> None:
             self._func_depth = max(0, self._func_depth - 1)
+            if self._local_frames and self._local_frames[-1] is frame:
+                self._local_frames.pop()
+                self._restore_locals(frame)
             for key in self._positional_params():
                 del self.environ[key]
             self.environ.update(saved)
@@ -1688,18 +1958,37 @@ class HoneyPotShell:
         # Probably no reason to be this comprehensive for just PATH...
         environ = copy.copy(self.environ)
         assignments: dict[str, str] = {}
+        # Every leading assignment in order, applied to the shell itself
+        # when no command follows: a compound array assignment, or a
+        # (name, subscript, append, value) word.
+        pending: list[ArrayAssignment | tuple[str, str | None, bool, str]] = []
         cmd_tokens: list[str] = []
         while cmdAndArgs:
             piece = cmdAndArgs.pop(0)
-            if ASSIGNMENT_WORD.match(piece):
-                key, val = piece.split("=", 1)
+            if isinstance(piece, ArrayAssignment):
+                pending.append(piece)
+                continue
+            parts = _ASSIGNMENT_PARTS.fullmatch(piece) if ASSIGNMENT_WORD.match(piece) else None
+            if parts is not None:
+                key, subscript, plus, val = parts.groups()
                 if len(val) > MAX_VAR_VALUE_LEN:
                     val = val[:MAX_VAR_VALUE_LEN]
-                if self._assign_var(environ, key, val):
-                    assignments[key] = val
+                pending.append((key, subscript, bool(plus), val))
+                if subscript is None:
+                    full = (environ.get(key) or "") + val if plus else val
+                    if self._assign_var(environ, key, full):
+                        assignments[key] = full
                 continue
             cmd_tokens = [piece, *cmdAndArgs]
             break
+
+        for assignment in pending:
+            name = assignment.name if isinstance(assignment, ArrayAssignment) else assignment[0]
+            if self.readonly_error(name):
+                # bash skips the command, and the rest of the assignments.
+                self.last_exit_code = 1
+                self._advance()
+                return
 
         if not assignments and cmd_tokens and cmd_tokens[0] == "time":
             self._strip_time(cmd_tokens)
@@ -1719,10 +2008,11 @@ class HoneyPotShell:
             # that of the last command substitution its words ran, as in bash
             # (`x=$(false)` leaves $? = 1); with no substitution a bare
             # assignment succeeds.
-            self.environ = environ
             self.last_exit_code = (
                 self._subst_status if self._subst_status is not None else 0
             )
+            if not self._apply_assignments(pending):
+                self.last_exit_code = 1
             self._advance()
             return
 

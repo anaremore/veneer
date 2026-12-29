@@ -45,9 +45,13 @@ Known deviations from standard bash (none are emulated yet):
 * Of the parameter expansion operators, the length (``${#x}``), the prefix
   and suffix removals (``${x#p}``, ``${x##p}``, ``${x%p}``, ``${x%%p}``) and
   the default and alternate values (``${x:-w}``, ``${x-w}``, ``${x:+w}``,
-  ``${x+w}``) are emulated, each with a literal operand: one holding a quote,
-  a backslash or another expansion is a syntax error, as are the remaining
-  operators (``${x:=w}``, ``${x:?w}``, ``${x/a/b}``, ``${x:1:2}`` ...).
+  ``${x+w}``), substrings (``${x:1:2}``, ``${@:3}``) and pattern
+  substitution (``${x/a/b}``) are emulated, each with a literal operand: one
+  holding a quote, a backslash or another expansion is a syntax error, as
+  are the remaining operators (``${x:=w}``, ``${x:?w}``, ``${a[@]:1}`` ...).
+* Indexed and associative arrays (``a=(x y)``, ``a+=(z)``, ``a[i]=v``,
+  ``${a[@]}``, ``${!a[@]}``) are kept by the shell; ``declare`` / ``local``
+  attributes other than ``-a -A -i -l -u -r -x`` are accepted and ignored.
 * Arithmetic expansion (``$((...))``, see ``arithmetic``) has no assignment,
   increment or comma operators, and nests parentheses at most three deep.
   A rejected expression fails only its own statement, where bash also
@@ -101,7 +105,7 @@ from twisted.logger import Logger
 
 from cowrie.core.config import CowrieConfig
 from cowrie.shell import arithmetic, matching
-from cowrie.shell.parser import Field, HereDocBody
+from cowrie.shell.parser import ArrayAssignment, Field, HereDocBody
 from cowrie.shell.prescan import HereDoc, scan
 
 # Grammar for the supported bash subset. Whitespace is significant as a word
@@ -153,7 +157,16 @@ _after_content: _content | _after_content _WS _arg | _after_op _WS? _content
 _arg: _content | esac_arg
 esac_arg: ESAC -> word
 _after_op: _op | _after_content _WS? _op | _after_op _WS? _op
-_content: subshell | word | _funcdef | case_clause | _COMMENT
+_content: subshell | word | _funcdef | case_clause | array_assign | _COMMENT
+// A compound array assignment, "name=(a b c)" / "name+=(d)": one token up to
+// the "(", which a LITERAL never starts with, so "a=()" is an empty array
+// and never a function named "a=". The elements are words separated by
+// blanks and newlines; a comment only follows one ("a#b" is a word).
+array_assign: ARRAY_OPEN _asep? (_aitems _asep?)? RPAR
+_aitems: word | _aitems _asep word
+_asep: _agap+
+_agap: _WS _COMMENT? | NEWLINE _COMMENT?
+ARRAY_OPEN: /[_a-zA-Z][_a-zA-Z0-9]*\+?=\(/
 // A function definition's "()" is one token, so "f()", "f ()" and "f ( )"
 // all read the same way, and the body may follow it directly ("f(){ ...; }").
 _funcdef: word _WS? FUNC_PARENS _content?
@@ -222,7 +235,7 @@ BRACE_NAME: /[_a-zA-Z0-9]+|[?@$#!*]/
 // "}". An operator always follows the name, which a dollar_brace never has,
 // so a "${...}" has one reading.
 param_op: PARAM_OP
-PARAM_OP: /\$\{(?:#?[_a-zA-Z][_a-zA-Z0-9]*\[(?:[@*]|(?:[^\]}$`'"\\\s]|\$[_a-zA-Z0-9]+)+)\]|#[_a-zA-Z0-9]+|[_a-zA-Z0-9]+(?:##?|%%?)[^}$`'"\\]*|[_a-zA-Z0-9]+:?[-+](?:[^}$`'"\\]|\$(?:[_a-zA-Z0-9]+|[?@$#!*])|\$\([^()`'"\\]*\)|\$\{[_a-zA-Z0-9]+(?::?[-+](?:[^}$`'"\\]|\$(?:[_a-zA-Z0-9]+|[?@$#!*])|\$\([^()`'"\\]*\)|\$\{[_a-zA-Z0-9]+(?::?[-+](?:[^}$`'"\\]|\$(?:[_a-zA-Z0-9]+|[?@$#!*])|\$\([^()`'"\\]*\))*)?\})*)?\})*|[_a-zA-Z0-9]+\/[\/#%]?(?:\\\/|[^}$`'"\\])*)\}/
+PARAM_OP: /\$\{(?:[#!]?[_a-zA-Z][_a-zA-Z0-9]*\[(?:[@*]|(?:[^\]}$`'"\\\s]|\$[_a-zA-Z0-9]+)+)\]|#[_a-zA-Z0-9]+|[_a-zA-Z0-9]+(?:##?|%%?)[^}$`'"\\]*|[_a-zA-Z0-9]+:?[-+](?:[^}$`'"\\]|\$(?:[_a-zA-Z0-9]+|[?@$#!*])|\$\([^()`'"\\]*\)|\$\{[_a-zA-Z0-9]+(?::?[-+](?:[^}$`'"\\]|\$(?:[_a-zA-Z0-9]+|[?@$#!*])|\$\([^()`'"\\]*\)|\$\{[_a-zA-Z0-9]+(?::?[-+](?:[^}$`'"\\]|\$(?:[_a-zA-Z0-9]+|[?@$#!*])|\$\([^()`'"\\]*\))*)?\})*)?\})*|[_a-zA-Z0-9]+\/[\/#%]?(?:\\\/|[^}$`'"\\])*|(?:[_a-zA-Z0-9]+|[@*]):(?![-+=?])(?:[^}$`'"\\]|\$[_a-zA-Z0-9]+)+)\}/
 
 dollar_var: DOLLAR_NAME | DOLLAR_SPECIAL
 DOLLAR_NAME: /\$[_a-zA-Z0-9]+/
@@ -260,7 +273,7 @@ NEWLINE: /\r?\n/
 BARE_DOLLAR: /\$(?![_a-zA-Z0-9{(?@$#!*])/
 // Not a "#" first (that is a comment), and not digits directly before a
 // redirection operator (that is an IO_REDIR file descriptor, "2>&1").
-LITERAL: /(?!#|\d+[<>]|esac(?=[ \t\r\n|&;<>()]|$))[^ \t\r\n|&;<>()$`'"\\]+/
+LITERAL: /(?!#|\d+[<>]|esac(?=[ \t\r\n|&;<>()]|$)|[_a-zA-Z][_a-zA-Z0-9]*\+?=\()[^ \t\r\n|&;<>()$`'"\\]+/
 
 // A "#" at a word start begins a comment.
 _COMMENT: /#[^\r\n]*/
@@ -630,7 +643,7 @@ _STAGE_END = _STATEMENT_END | {"PIPE"}
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # A word whose leading literal is NAME= is an assignment.
-_ASSIGNMENT_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ASSIGNMENT_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 # Builtins whose NAME=value arguments are assignments, so not split.
 _DECLARATION_BUILTINS = frozenset({"declare", "export", "local", "readonly", "typeset"})
 # The characters an unquoted expansion splits on: bash's default IFS.
@@ -643,11 +656,13 @@ _UNQUOTED_EXPANSIONS = frozenset(
 )
 # A subscripted PARAM_OP ("${a[1]}", "${PIPESTATUS[@]}", "${#a[@]}") apart
 # from its "${" and "}": an optional "#" (length), the name and the subscript.
-_SUBSCRIPT = re.compile(r"(#?)([_a-zA-Z][_a-zA-Z0-9]*)\[(.+)\]", re.DOTALL)
+_SUBSCRIPT = re.compile(r"([#!]?)([_a-zA-Z][_a-zA-Z0-9]*)\[(.+)\]", re.DOTALL)
 _SUBSCRIPT_VAR = re.compile(r"\$([_a-zA-Z0-9]+)")
 # A PARAM_OP token apart from its "${" and "}": the name, the operator and
 # the operand (the length form "${#x}" is handled before this is used).
-_PARAM_OP = re.compile(r"([_a-zA-Z0-9]+)(##?|%%?|:?[-+]|/[\/#%]?)(.*)", re.DOTALL)
+_PARAM_OP = re.compile(
+    r"([_a-zA-Z0-9]+|[@*])(##?|%%?|:?[-+]|/[\/#%]?|:)(.*)", re.DOTALL
+)
 
 # Caps on wildcard pattern substitution to avoid catastrophic backtracking on
 # attacker-controlled values. Matching runs under a tight MatchBudget timeout
@@ -1592,6 +1607,10 @@ class BashParser:
                     tokens.append(item)
                 redirect_target = "<" in item or ">" in item
                 continue
+            if item.data == "array_assign":
+                redirect_target = False
+                tokens.append(await self._eval_array_assign(command.line, item))
+                continue
             assignment = self._is_assignment(item)
             whole = (
                 not split
@@ -1609,6 +1628,34 @@ class BashParser:
                 declaration = fields[0] in _DECLARATION_BUILTINS
             tokens.extend(Field(value) for value in fields)
         return tokens
+
+    async def _eval_array_assign(
+        self, line: str, node: Tree[Token]
+    ) -> ArrayAssignment:
+        """Expand ``name=(...)``: each element word is expanded, split and
+        globbed like a command argument, except one written ``[key]=value``,
+        whose value stays one field (an explicit index, or an associative
+        array's key)."""
+        opener = str(node.children[0])
+        name, append = opener[:-2].rstrip("+"), opener[:-2].endswith("+")
+        elements: list[tuple[str | None, str]] = []
+        for word in node.children[1:]:
+            if not isinstance(word, Tree) or word.data != "word":
+                continue
+            first = word.children[0] if word.children else None
+            keyed = (
+                isinstance(first, Token)
+                and first.type == "LITERAL"
+                and str(first).startswith("[")
+                and "]=" in self._word_source(line, word)
+            )
+            fields = await self._eval_word(line, word, split=not keyed)
+            if keyed and fields:
+                key, _, value = fields[0][1:].partition("]=")
+                elements.append((key, value))
+                continue
+            elements.extend((None, value) for value in fields)
+        return ArrayAssignment(name, append, elements)
 
     async def _eval_heredoc(self, heredoc: HereDoc) -> HereDocBody:
         """The body a here-document feeds its command: literal under a quoted
@@ -2002,20 +2049,25 @@ class BashParser:
         """Evaluate a double-quoted string to its segments.
 
         It is one segment, except that ``$@`` expands each positional
-        parameter to a segment of its own: text before it joins the first
-        parameter, text after it the last. A string of only ``$@`` with no
-        positional parameters has no segments at all, so ``"$@"`` then
-        yields no word.
+        parameter to a segment of its own (as do ``${a[@]}``, ``${!a[@]}``
+        and ``${@:n}``, see :meth:`_multi_fields`): text before it joins the
+        first parameter, text after it the last. A string of only such
+        expansions with nothing to expand has no segments at all, so
+        ``"$@"`` then yields no word.
         """
         segments = [""]
         only_at = True
+        any_fields = False
         total_len = 0
         for part in dq.children:
             if total_len >= _MAX_WORD_EXPANSION_LEN:
                 break
-            if isinstance(part, Tree) and self._is_at(part):
-                params = self._positional_params()
+            params = (
+                self._multi_fields(part) if isinstance(part, Tree) else None
+            )
+            if params is not None:
                 if params:
+                    any_fields = True
                     rem = _MAX_WORD_EXPANSION_LEN - total_len
                     first = params[0][:rem]
                     segments[-1] += first
@@ -2035,9 +2087,94 @@ class BashParser:
                 piece = piece[:rem]
             segments[-1] += piece
             total_len += len(piece)
-        if only_at and dq.children and not self._positional_params():
+        if only_at and dq.children and not any_fields:
             return []
         return segments
+
+    def _multi_fields(self, part: Tree[Token]) -> list[str] | None:
+        """The fields a double-quoted ``$@``, ``${name[@]}``, ``${!name[@]}``
+        or ``${@:offset[:length]}`` expands to, one per element as bash
+        gives them; None for any other part (a single field)."""
+        if self._is_at(part):
+            return self._positional_params()
+        if part.data != "param_op":
+            return None
+        body = self._leaf_value(part)[2:-1]
+        subscript = _SUBSCRIPT.fullmatch(body)
+        if subscript is not None:
+            flag, name, index = subscript.groups()
+            if index != "@" or flag == "#":
+                return None
+            elements = self._array_elements(name)
+            return self._array_indices(name, elements) if flag == "!" else elements
+        match = _PARAM_OP.fullmatch(body)
+        if match is not None and match.group(1) == "@" and match.group(2) == ":":
+            return self._positional_slice(match.group(3))
+        return None
+
+    def _array_elements(self, name: str) -> list[str]:
+        get_array = getattr(self.context, "get_array", None)
+        if get_array is not None:
+            return get_array(name) or []
+        value = self.context.get_variable(name)
+        return [] if value is None else [value]
+
+    def _array_indices(self, name: str, elements: list[str]) -> list[str]:
+        """The set indices of an array, for ``${!name[@]}``."""
+        get_indices = getattr(self.context, "get_array_indices", None)
+        indices = get_indices(name) if get_indices is not None else None
+        if indices is None:
+            return [str(i) for i in range(len(elements))]
+        return indices
+
+    def _arith_operand(self, expression: str) -> int:
+        """An offset or length of ``${x:offset:length}``: arithmetic, with
+        ``$name`` references expanded first; a rejected one counts as 0."""
+        expression = _SUBSCRIPT_VAR.sub(
+            lambda m: self.context.get_variable(m.group(1)) or "0", expression
+        )
+        if not expression.strip():
+            return 0
+        try:
+            return int(arithmetic.evaluate(expression, self.context.get_variable))
+        except Exception:
+            return 0
+
+    def _slice_bounds(self, operand: str, size: int) -> tuple[int, int] | None:
+        """Start and end of ``offset[:length]`` over ``size`` items, as bash
+        computes them: a negative offset counts from the end, a negative
+        length is an end position counted from the end. None when bash
+        expands to nothing."""
+        offset_text, sep, length_text = operand.partition(":")
+        start = self._arith_operand(offset_text)
+        if start < 0:
+            start += size
+            if start < 0:
+                return None
+        start = min(start, size)
+        if not sep:
+            return start, size
+        length = self._arith_operand(length_text)
+        end = start + length if length >= 0 else size + length
+        if end < start:
+            return None
+        return start, min(end, size)
+
+    def _substring(self, value: str, operand: str) -> str:
+        """``${x:offset}`` / ``${x:offset:length}`` of a scalar."""
+        bounds = self._slice_bounds(operand, len(value))
+        return "" if bounds is None else value[bounds[0] : bounds[1]]
+
+    def _positional_slice(self, operand: str) -> list[str]:
+        """``${@:offset[:length]}``: offset 0 is $0, 1 is $1, and so on."""
+        params = [self.context.get_variable("0") or "", *self._positional_params()]
+        bounds = self._slice_bounds(operand, len(params))
+        if bounds is None:
+            return []
+        start, end = bounds
+        if start == 0 and operand.partition(":")[0].strip().startswith("-"):
+            start = 1  # a negative offset never reaches $0
+        return params[start:end]
 
     async def _eval_dquoted_part(self, line: str, part: Tree[Token] | Token) -> str:
         if isinstance(part, Token):
@@ -2124,7 +2261,22 @@ class BashParser:
             elements = None if value is None else [value]
         elements = elements or []
         if index in ("@", "*"):
+            if length == "!":
+                return " ".join(self._array_indices(name, elements))
             return str(len(elements)) if length else " ".join(elements)
+        array_key = getattr(self.context, "array_key", None)
+        get_element = getattr(self.context, "get_array_element", None)
+        if array_key is not None and get_element is not None:
+            # The live shell knows sparse and associative arrays: an
+            # associative key is a string, with only $name expanded.
+            key = array_key(
+                name,
+                _SUBSCRIPT_VAR.sub(
+                    lambda m: self.context.get_variable(m.group(1)) or "", index
+                ),
+            )
+            element = (get_element(name, key) if key is not None else None) or ""
+            return str(len(element)) if length else element
         expression = _SUBSCRIPT_VAR.sub(
             lambda m: self.context.get_variable(m.group(1)) or "0", index
         )
@@ -2170,6 +2322,10 @@ class BashParser:
         match = _PARAM_OP.fullmatch(body)
         assert match is not None
         name, operator, operand = match.groups()
+        if operator == ":":
+            if name in ("@", "*"):
+                return " ".join(self._positional_slice(operand))
+            return self._substring(self.context.get_variable(name) or "", operand)
         value = self.context.get_variable(name)
         if operator[-1] in "-+":
             is_set = bool(value) if operator[0] == ":" else value is not None

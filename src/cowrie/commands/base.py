@@ -737,8 +737,18 @@ class Command_unset(HoneyPotCommand):
     """
 
     def call(self) -> None:
+        unset_variable = getattr(self.shell, "unset_variable", None)
         for arg in self.args:
             if arg.startswith("-"):
+                continue
+            if arg in getattr(self.shell, "readonly", ()):
+                self.errorWrite(
+                    f"{self.shell.error_prefix()}unset: {arg}: cannot unset: readonly variable\n"
+                )
+                self.exit_code = 1
+                continue
+            if unset_variable is not None:
+                unset_variable(arg)
                 continue
             self.environ.pop(arg, None)
             self.exported.discard(arg)

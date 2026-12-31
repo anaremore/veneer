@@ -734,6 +734,56 @@ class ElfEmuTests(unittest.TestCase):
         self.assertEqual(skipped[0]["size"], len(elf))
         self.assertEqual(skipped[0]["session"], "sess-elf-2")
 
+    def test_elf_not_emulated_is_read_for_indicators_and_runs_as_what_it_is(self) -> None:
+        """A miner the emulator skips still names its pool, wallet and
+        family in plain bytes: they are logged, and the job it becomes is a
+        GPU miner on GPUs that exist and are free, even with no flags."""
+        from unittest.mock import patch
+        from cowrie.core.events import EventDispatcher, EventLog
+        from cowrie.commands import nvidia_smi
+        from cowrie.shell import gpuproc
+
+        received: list[dict[str, object]] = []
+
+        class _Sink:
+            def write(self, event: dict[str, object]) -> None:
+                received.append(event)
+
+        wallet = b"0x" + b"ab" * 20
+        data = (
+            b"\0T-Rex/0.26.8\0stratum+ssl://pool.miner.test:5555\0" + wallet
+            + b"\0kawpow\0libcuda.so.1\0"
+        )
+        elf = _make_elf64(b"\xb8\x3c\x00\x00\x00\x31\xff\x0f\x05", data)
+        server = FakeServer()
+        server.simulated_gpu_jobs = []
+        proto = HoneyPotInteractiveProtocol(FakeAvatar(server))
+        proto.makeConnection(FakeTransport("", "31337"))
+        proto.events = EventLog(EventDispatcher([_Sink()]), session="sess-elf-3", src_ip="198.51.100.12")
+        proto.fs._ensure_private_fs()
+        proto.fs.mkfile("/tmp/kworker", 0, 0, len(elf), stat.S_IFREG | 0o755)
+        node = proto.fs.getfile("/tmp/kworker")
+        assert node is not None
+        node[fsmod.A_CONTENTS] = elf
+        skip = elfemu.ElfClassification("background", "x86_64", "dynamic_elf")
+        gpus = [{"index": i, "util_gpu": 0} for i in range(4)]
+        with patch.object(elfemu, "classify_elf", return_value=skip), \
+                patch.object(nvidia_smi, "_base_gpus", return_value=gpus), \
+                patch.object(gpuproc, "busy_gpus", return_value={0, 1}), _threads_inline():
+            proto.lineReceived(b"/tmp/kworker &\n")
+        proto.connectionLost()
+
+        analyzed = [e for e in received if e.get("eventid") == "cowrie.elf.analyzed"]
+        self.assertEqual(len(analyzed), 1)
+        self.assertEqual(analyzed[0]["pools"], ["stratum+ssl://pool.miner.test:5555"])
+        self.assertEqual(analyzed[0]["wallets"], ["eth:" + wallet.decode()])
+        self.assertEqual(analyzed[0]["families"], ["T-Rex/0.26.8"])
+        self.assertEqual(analyzed[0]["kind"], "gpu-miner")
+        self.assertEqual(analyzed[0]["session"], "sess-elf-3")
+        job = server.simulated_gpu_jobs[-1]
+        self.assertEqual(job["kind"], "gpu-miner")
+        self.assertEqual(job["gpus"], [2, 3])
+
 
 
 _EXIT_WITH_EAX = b"\x89\xc7" b"\xb8\x3c\x00\x00\x00" b"\x0f\x05"  # mov edi,eax; exit(edi)

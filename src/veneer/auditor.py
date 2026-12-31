@@ -26,6 +26,8 @@ class AuditSummary:
     python_snippets: dict[str, str] = field(default_factory=dict)
     elf_skipped: collections.Counter[str] = field(default_factory=collections.Counter)
     elf_emulated: collections.Counter[str] = field(default_factory=collections.Counter)
+    # "pool:<url>", "wallet:<coin:addr>", "family:<name>" from binaries read but not run.
+    elf_indicators: collections.Counter[str] = field(default_factory=collections.Counter)
     # Human-paced sessions: the command each ended on, and the last few before it.
     human_sessions: int = 0
     drop_off_last: collections.Counter[str] = field(default_factory=collections.Counter)
@@ -132,6 +134,10 @@ def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> Audi
                     reason = str(ev.get("reason") or "unsupported")
                     summary.python_unsupported[reason] += 1
                     summary.python_snippets.setdefault(reason, str(ev.get("snippet") or "")[:120])
+                elif eventid == "cowrie.elf.analyzed":
+                    for key, label in (("pools", "pool"), ("wallets", "wallet"), ("families", "family"), ("endpoints", "endpoint")):
+                        for value in ev.get(key) or ():
+                            summary.elf_indicators[f"{label}:{value}"] += 1
                 elif eventid == "cowrie.elf.skipped":
                     summary.elf_skipped[str(ev.get("reason") or "unknown")] += 1
                 elif eventid == "cowrie.elf.emulated":

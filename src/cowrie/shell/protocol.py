@@ -447,6 +447,10 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                         vfiles[vpath] = self.fs.file_contents(vpath)[:65536]
                     except Exception:
                         pass
+                from cowrie.commands.uname import kernel_build_string, kernel_version
+
+                vfiles["/proc/sys/kernel/osrelease"] = f"{kernel_version()}\n".encode()
+                vfiles["/proc/sys/kernel/version"] = f"{kernel_build_string()}\n".encode()
 
                 emu_pid = int(self.pid)
                 emu_uid = int(self.user["uid"])

@@ -177,6 +177,31 @@ def openssh_version(default: str) -> str:
     return f"1:{m.group(1)}-{m.group(2)}" if m else default
 
 
+def kernel_packages() -> list[tuple[str, str, str, tuple[str, ...]]]:
+    """(name, version, description, files) of the packages that carry the
+    running kernel, derived from what uname reports (so dpkg, uname and
+    /proc/version name one build)."""
+    from cowrie.commands.uname import kernel_build_string, kernel_version
+
+    rel, uts = kernel_version(), kernel_build_string()
+    boot = (f"/boot/vmlinuz-{rel}",)
+    mods = (f"/boot/System.map-{rel}", f"/boot/config-{rel}", f"/lib/modules/{rel}/modules.builtin", f"/lib/modules/{rel}/modules.order")
+    m = re.fullmatch(r"(\d+\.\d+\.\d+-\d+)-generic", rel)
+    u = re.match(r"#(\d+(?:~[\d.]+)?)-Ubuntu ", uts)
+    if m and u:
+        ver = f"{m.group(1)}.{u.group(1)}"
+        series = rel.split("-", 1)[0]
+        return [
+            (f"linux-image-{rel}", ver, "Signed kernel image generic", boot),
+            (f"linux-modules-{rel}", ver, f"Linux kernel extra modules for version {series} on 64 bit x86 SMP", mods),
+        ]
+    d = re.search(r" Debian (\S+) \(", uts)
+    if re.fullmatch(r"\d+\.\d+\.\d+-\d+-amd64", rel) and d:
+        major = ".".join(rel.split(".")[:2])
+        return [(f"linux-image-{rel}", d.group(1), f"Linux {major} for 64-bit PCs (signed)", boot + mods)]
+    return []
+
+
 def stable_version(name: str) -> str:
     """A plausible jammy version for a package not in the catalogue, the same
     on every install (a random one per run would contradict itself)."""

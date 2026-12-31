@@ -9,6 +9,7 @@ on Windows hosts where NTFS cannot store a ``:`` in a filename.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pickle
 import stat
@@ -419,6 +420,34 @@ def _python_310(b: _Builder) -> None:
         link[A_SIZE] = len("python3.10")
 
 
+def _boot_tree(b: _Builder, profile: dict[str, Any], rhel: bool) -> None:
+    """/boot and /lib/modules for the running kernel: `ls /boot` on a real host
+    is never empty, and dpkg/rpm list these files for the kernel package."""
+    rel = str(profile["os"]["kernel_version"])
+    h = int(hashlib.sha256(rel.encode()).hexdigest()[:8], 16)
+    ubuntu = str(profile["os"].get("id", "")) == "ubuntu"
+    secret = 0o600 if ubuntu else 0o644  # Ubuntu keeps the image and System.map root-only
+    files = [
+        (f"/boot/vmlinuz-{rel}", secret, 11_400_000 + h % 3_900_000),
+        (f"/boot/System.map-{rel}", secret, 6_100_000 + h % 2_300_000),
+        (f"/boot/config-{rel}", 0o644, 255_000 + h % 30_000),
+        (f"/boot/initramfs-{rel}.img" if rhel else f"/boot/initrd.img-{rel}", 0o600 if rhel else 0o644, 62_000_000 + h % 48_000_000),
+    ]
+    for path, mode, size in files:
+        b.put(path, T_FILE, stat.S_IFREG | mode, [], size=size, uid=0, gid=0)
+    if not rhel:
+        for link, target in (("vmlinuz", f"vmlinuz-{rel}"), ("initrd.img", f"initrd.img-{rel}")):
+            b.put(f"/boot/{link}", T_LINK, stat.S_IFLNK | 0o777, [], size=len(target), uid=0, gid=0, target=target)
+    b.put("/boot/grub2" if rhel else "/boot/grub", T_DIR, stat.S_IFDIR | 0o755, [], uid=0, gid=0)
+    mods = f"/lib/modules/{rel}"
+    for sub in ("kernel", "kernel/drivers", "kernel/fs", "kernel/net"):
+        b.put(f"{mods}/{sub}", T_DIR, stat.S_IFDIR | 0o755, [], uid=0, gid=0)
+    for name, size in (("modules.dep", 460_000 + h % 90_000), ("modules.dep.bin", 640_000 + h % 90_000),
+                       ("modules.alias", 1_400_000 + h % 200_000), ("modules.builtin", 30_000 + h % 6_000),
+                       ("modules.order", 220_000 + h % 40_000), ("modules.symbols", 600_000 + h % 80_000)):
+        b.put(f"{mods}/{name}", T_FILE, stat.S_IFREG | 0o644, [], size=size, uid=0, gid=0)
+
+
 def build_fs_pickle(
     profile: dict[str, Any],
     runtime_dir: Path,
@@ -500,6 +529,7 @@ def build_fs_pickle(
     _systemd_links(b, profile, rhel)
     if not rhel:
         _python_310(b)
+    _boot_tree(b, profile, rhel)
 
     # txtcmds -> executables in the VFS so `which`/`ls -l` find them
     cmds = 0

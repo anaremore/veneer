@@ -55,6 +55,9 @@ ALL: frozenset[str] = frozenset(
         "cowrie.tunnelproxy-tcpip.data",
         # ELF binary emulation
         "cowrie.elf.emulated",
+        "cowrie.elf.skipped",
+        # Python emulator stopping short (veneer audit ranks the reasons)
+        "cowrie.python.unsupported",
         # GreyNoise reputation lookups
         "cowrie.greynoise.result",
         # MalwareBazaar sample submissions

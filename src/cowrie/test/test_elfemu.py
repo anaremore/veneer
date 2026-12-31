@@ -702,6 +702,38 @@ class ElfEmuTests(unittest.TestCase):
         # Must be cleanly JSON-serialisable for cowrie.json
         json.dumps(ev)
 
+    def test_elf_skipped_event_names_the_reason(self) -> None:
+        """An ELF the emulator will not run is logged with why, so `veneer
+        audit` can rank what fell through (dynamic, too large, Go runtime)."""
+        from unittest.mock import patch
+        from cowrie.core.events import EventDispatcher, EventLog
+
+        received: list[dict[str, object]] = []
+
+        class _Sink:
+            def write(self, event: dict[str, object]) -> None:
+                received.append(event)
+
+        elf = _make_elf64(b"\xb8\x3c\x00\x00\x00\x31\xff\x0f\x05", b"")
+        proto = HoneyPotInteractiveProtocol(FakeAvatar(FakeServer()))
+        proto.makeConnection(FakeTransport("", "31337"))
+        proto.events = EventLog(EventDispatcher([_Sink()]), session="sess-elf-2", src_ip="198.51.100.11")
+        proto.fs._ensure_private_fs()
+        proto.fs.mkfile("/tmp/skipme", 0, 0, len(elf), stat.S_IFREG | 0o755)
+        node = proto.fs.getfile("/tmp/skipme")
+        assert node is not None
+        node[fsmod.A_CONTENTS] = elf
+        skip = elfemu.ElfClassification("background", "x86_64", "dynamic_elf")
+        with patch.object(elfemu, "classify_elf", return_value=skip), _threads_inline():
+            proto.lineReceived(b"/tmp/skipme &\n")
+        proto.connectionLost()
+
+        skipped = [e for e in received if e.get("eventid") == "cowrie.elf.skipped"]
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["reason"], "dynamic_elf")
+        self.assertEqual(skipped[0]["size"], len(elf))
+        self.assertEqual(skipped[0]["session"], "sess-elf-2")
+
 
 
 _EXIT_WITH_EAX = b"\x89\xc7" b"\xb8\x3c\x00\x00\x00" b"\x0f\x05"  # mov edi,eax; exit(edi)

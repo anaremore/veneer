@@ -403,6 +403,7 @@ class Interp:
         self.out_bytes = 0
         self.started = time.monotonic()
         self.frames: list[list[Any]] = []  # [filename, funcname, lineno, lines]
+        self.unsupported: tuple[str, int] | None = None
         self.exec_nesting = 0
         self.fds: dict[int, tuple[str, int]] = {}
         self.next_fd = 3
@@ -479,11 +480,18 @@ class Interp:
                 return self._exit_code(e.exc.args[0] if e.exc.args else None)
             self._traceback(e.exc)
             return 1
-        except Unsupported:
+        except Unsupported as e:
+            self._gave_up(str(e) or "unsupported")
             return 0
         except RecursionError:
+            self._gave_up("recursion")
             return 0
         return 0
+
+    def _gave_up(self, reason: str) -> None:
+        """Remember where the emulation stopped, for run_program to log."""
+        line = self.frames[-1][2] if self.frames else 0
+        self.unsupported = (reason, int(line or 0))
 
     def _exit_code(self, code: Any) -> int:
         if code is None:
@@ -2399,7 +2407,37 @@ def run_program(cmd: Any, source: str, filename: str, argv: list[str], stdin: by
     interp = Interp(cmd, filename, source, argv, stdin)
     try:
         return interp.run()
-    except Unsupported:
+    except Unsupported as e:
+        interp._gave_up(str(e) or "unsupported")
         return 0
     except RecursionError:
+        interp._gave_up("recursion")
         return 0
+    finally:
+        _log_unsupported(cmd, interp, source, filename)
+
+
+def _log_unsupported(cmd: Any, interp: Any, source: str, filename: str) -> None:
+    """A cowrie.python.unsupported event when the emulator stopped short, so
+    `veneer audit` can rank what attackers' scripts need next."""
+    gave_up = getattr(interp, "unsupported", None)
+    if not gave_up:
+        return
+    import hashlib
+
+    reason, line = gave_up
+    lines = source.splitlines()
+    snippet = lines[line - 1].strip()[:160] if 0 < line <= len(lines) else ""
+    try:
+        cmd.protocol.events.dispatch(
+            "cowrie.python.unsupported",
+            "Python emulation stopped at line %(line)d: %(reason)s",
+            reason=str(reason)[:80],
+            line=line,
+            snippet=snippet,
+            filename=str(filename)[:256],
+            source_sha256=hashlib.sha256(source.encode("utf-8", "surrogatepass")).hexdigest(),
+            source_len=len(source),
+        )
+    except AttributeError:
+        pass

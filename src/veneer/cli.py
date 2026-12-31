@@ -181,6 +181,21 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print("Top failed commands (potential tells):")
         for cmd, count in summary.failed_commands.most_common(10):
             print(f"  {count:>5}  {cmd}")
+    if summary.python_unsupported:
+        print("Python emulation stopped at (implement next):")
+        for reason, count in summary.python_unsupported.most_common(10):
+            snippet = summary.python_snippets.get(reason, "")
+            print(f"  {count:>5}  {reason}" + (f"  e.g. {snippet}" if snippet else ""))
+    if summary.elf_emulated or summary.elf_skipped:
+        emulated = ", ".join(f"{k} {v}" for k, v in summary.elf_emulated.most_common())
+        print(f"ELF emulation:     {emulated or 'none'}")
+        for reason, count in summary.elf_skipped.most_common(10):
+            print(f"  {count:>5}  skipped: {reason}")
+    if summary.human_sessions:
+        print(f"Human-paced sessions: {summary.human_sessions}; last command before leaving:")
+        for cmd, count in summary.drop_off_last.most_common(10):
+            tail = " ; ".join(summary.drop_off_tails.get(cmd, []))
+            print(f"  {count:>5}  {cmd:<14} {tail}")
     for path in summary.missing_paths:
         print(f"[WARN] audit input not found, results are incomplete: {path}", file=sys.stderr)
     return 1 if summary.missing_paths else 0

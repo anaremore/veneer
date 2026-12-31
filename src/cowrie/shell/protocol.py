@@ -436,6 +436,16 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                     self.exit_code = 126
                     return True
                 if cls.action != "emulate":
+                    import hashlib
+
+                    self.protocol.events.dispatch(
+                        "cowrie.elf.skipped",
+                        "ELF not emulated (%(arch)s, %(reason)s, %(size)d bytes)",
+                        sha256=hashlib.sha256(raw).hexdigest(),
+                        arch=str(cls.arch),
+                        reason=str(cls.reason),
+                        size=len(raw),
+                    )
                     return False
 
                 vfiles: dict[str, bytes] = {}

@@ -59,6 +59,12 @@ from cowrie.shell.pipe import (
 # downloaders loop a handful of times (over a few URLs or architectures); these
 # ceilings are far above that yet keep a `while true` from running forever.
 MAX_WHILE_ITERATIONS = 1000
+# A loop that reads its input (`... | while read line`) ends when the input
+# does, so its passes that consume input count against this ceiling instead;
+# `top -b` alone is 1500 lines. Passes that read nothing still stop at
+# MAX_WHILE_ITERATIONS, so `while read l < file` cannot run forever. The shell
+# runs on the reactor thread (~0.1 ms a pass), so the ceiling stays near 1 s.
+MAX_INPUT_LOOP_ITERATIONS = 10000
 MAX_FOR_ITEMS = 10000
 MAX_SOURCE_DEPTH = 100
 MAX_FUNC_DEPTH = 64
@@ -68,8 +74,11 @@ MAX_CMDPENDING = 4096
 # text's length, so a construct left open for many lines cannot make the
 # re-parse quadratic.
 LINEWISE_REPARSE_FACTOR = 1
-MAX_VAR_VALUE_LEN = 65536
-MAX_ENVIRON_BYTES = 1024 * 1024
+# One variable holds a whole `x=$(top -b -n 1)` (~150 KB on a big host; a
+# 64 KiB cap cut off its last lines, which scripts check for a status
+# marker), and all of them together stay bounded per session.
+MAX_VAR_VALUE_LEN = 1024 * 1024
+MAX_ENVIRON_BYTES = 8 * 1024 * 1024
 
 # A word is a variable assignment only when a valid shell identifier precedes
 # the =; bash treats words like "=", "=foo" or "1x=5" as command names.
@@ -1298,16 +1307,22 @@ class HoneyPotShell:
         """``while COND; do BODY; done`` (``until`` inverts the test)."""
         self._loop_depth += 1
         iterations = 0
+        idle = 0
+        unread = len(self.stdin) if self.stdin is not None else 0
         # A loop's exit status is its body's last command, or 0 if the body
         # never ran -- never the condition's. Each condition test overwrites $?,
         # so snapshot the body's status before re-testing and restore it on exit.
         body_status = 0
 
         def test() -> None:
-            nonlocal iterations, body_status
+            nonlocal iterations, body_status, idle, unread
             if iterations:
                 body_status = self.last_exit_code
-            if iterations >= MAX_WHILE_ITERATIONS:
+            left = len(self.stdin) if self.stdin is not None else 0
+            if iterations and left >= unread:
+                idle += 1
+            unread = left
+            if idle >= MAX_WHILE_ITERATIONS or iterations >= MAX_INPUT_LOOP_ITERATIONS:
                 self.last_exit_code = body_status
                 self._end_loop()
                 return

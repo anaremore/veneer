@@ -340,6 +340,38 @@ class ExpansionTests(ShellCase):
     def test_cd_dash_and_pwd_variables(self) -> None:
         self.assertEqual(self.run_line("cd /tmp; cd -; echo $PWD $OLDPWD"), b"/root\n/root /tmp\n")
 
+    def test_while_read_reaches_the_end_of_long_input(self) -> None:
+        """A bot pipes `top -b` (1500+ lines on a big host) into a while-read
+        loop and looks for the status line it printed last; a loop cut off at
+        1000 passes never saw it and the bot left. Only the input bounds the
+        loop; a loop that reads nothing still stops."""
+        self.assertEqual(
+            self.run_line(
+                '{ seq 1 3000; echo "S:$?"; } | while IFS= read -r l; do '
+                'case "$l" in S:*) echo "$l";; esac; done'
+            ),
+            b"S:0\n",
+        )
+        self.assertEqual(self.run_line("n=0; while true; do n=$((n+1)); done; echo $n"), b"1000\n")
+
+    def test_command_substitution_keeps_long_output(self) -> None:
+        """`r=$(top -b -n 1; echo S:$?)` is ~150 KB; capped at 64 KiB the
+        marker at the end was lost."""
+        self.assertEqual(
+            self.run_line('r=$(seq 1 40000; echo END); echo "${#r} ${r: -3}"'),
+            b"228897 END\n",
+        )
+
+    def test_star_literal_affix_removal_on_long_values(self) -> None:
+        self.assertEqual(
+            self.run_line('r=$(seq 1 9000; echo S:0); a=${r##*S}; b=${r%%0*}; c=${r#*8999}; echo "$a ${#b} ${#c}"'),
+            b":0 19 9\n",
+        )
+        self.assertEqual(
+            self.run_line("p=/usr/local/bin/x.tar.gz; echo ${p##*/} ${p#*/} ${p%%.*} ${p%.*} ${p%/*} ${p##*.}"),
+            b"x.tar.gz usr/local/bin/x.tar.gz /usr/local/bin/x /usr/local/bin/x.tar /usr/local/bin gz\n",
+        )
+
 
 class DeviceNodeTests(ShellCase):
     def test_ls_shows_device_numbers(self) -> None:

@@ -672,7 +672,9 @@ _PARAM_SUB_MAX_MULTI_STAR_LEN = 4096
 _PARAM_SUB_MAX_STARS = 8
 _PARAM_SUB_TIMEOUT_SECONDS = 0.05
 _PARAM_OP_MAX_LEN = 4096
-_MAX_WORD_EXPANSION_LEN = 65536
+# One expanded word may carry a whole `$(top -b -n 1)` capture; matches the
+# per-variable cap (honeypot.MAX_VAR_VALUE_LEN).
+_MAX_WORD_EXPANSION_LEN = 1024 * 1024
 _MAX_PARSE_DEPTH = 64
 
 
@@ -2345,6 +2347,16 @@ class BashParser:
                 if operand and value.endswith(operand)
                 else value
             )
+        # ``${x##*/}``, ``${x%%.*}``: one star on the outer side of a literal
+        # is a plain search, linear on a value of any length.
+        literal = operand[1:] if operator[0] == "#" else operand[:-1]
+        outer = operand[0] if operator[0] == "#" else operand[-1]
+        if outer == "*" and literal and not any(ch in literal for ch in "*?[\\"):
+            if operator[0] == "#":
+                at = value.find(literal) if operator == "#" else value.rfind(literal)
+                return value if at < 0 else value[at + len(literal) :]
+            at = value.rfind(literal) if operator == "%" else value.find(literal)
+            return value if at < 0 else value[:at]
         # Cap value length and wildcard star count to avoid O(N^2) or ReDoS in
         # prefix/suffix glob trimming on attacker-controlled values.
         if len(value) > _PARAM_OP_MAX_LEN:

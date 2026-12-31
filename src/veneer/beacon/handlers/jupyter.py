@@ -19,8 +19,28 @@ from ..persona import (
     _gpu_cuda,
     _gpu_model,
     _iso_z,
+    _seeded_hex,
     _seeded_uuid,
 )
+
+_NOTEBOOKS = ("h100_finetune", "sft_llama3", "lora_sweep", "qwen_finetune", "dpo_train", "train_8xh100")
+_EVALS = ("cluster_eval", "eval_harness", "bench_tp8", "throughput_eval", "mmlu_eval")
+_TRAIN = ("train_sft", "sft_mix", "chat_sft", "instruct_mix", "train_pairs")
+_EVAL_DATA = ("eval_mmlu", "eval_gsm8k", "heldout", "eval_arc")
+
+
+def _jupyter_files() -> dict[str, object]:
+    """Per-deployment file names and sizes, so the fleet doesn't share one listing."""
+    h = _seeded_hex("jupyter:files")
+    pick = lambda opts, i: opts[int(h[i * 4 : i * 4 + 4], 16) % len(opts)]  # noqa: E731
+    return {
+        "nb1": pick(_NOTEBOOKS, 0) + ".ipynb",
+        "nb2": pick(_EVALS, 1) + ".ipynb",
+        "train": f"{pick(_TRAIN, 2)}_v{1 + int(h[12], 16) % 4}.jsonl",
+        "train_size": 40_000_000 + int(h[16:24], 16) % 160_000_000,
+        "eval": pick(_EVAL_DATA, 6) + ".parquet",
+        "eval_size": 6_000_000 + int(h[28:34], 16) % 14_000_000,
+    }
 
 
 def _jupyter_timeline() -> dict[str, str]:
@@ -132,6 +152,7 @@ class JupyterHandler(_QuietBaseHandler):
             if not sub and params.get("path"):
                 sub = params["path"].strip("/")
             now_iso = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
+            jf = _jupyter_files()
             if sub == "":
                 self._send_json(
                     200,
@@ -145,8 +166,8 @@ class JupyterHandler(_QuietBaseHandler):
                         "mimetype": None,
                         "format": "json" if include_content else None,
                         "content": [
-                            {"name": "h100_finetune.ipynb", "path": "h100_finetune.ipynb", "type": "notebook", "writable": True, "size": 4820, "last_modified": tl["root_modified"]},
-                            {"name": "cluster_eval.ipynb", "path": "cluster_eval.ipynb", "type": "notebook", "writable": True, "size": 3190, "last_modified": tl["nb2_modified"]},
+                            {"name": jf["nb1"], "path": jf["nb1"], "type": "notebook", "writable": True, "size": 4820, "last_modified": tl["root_modified"]},
+                            {"name": jf["nb2"], "path": jf["nb2"], "type": "notebook", "writable": True, "size": 3190, "last_modified": tl["nb2_modified"]},
                             {"name": "datasets", "path": "datasets", "type": "directory", "writable": True, "size": None, "last_modified": tl["ds_modified"]},
                         ] if include_content else None,
                     },
@@ -165,14 +186,14 @@ class JupyterHandler(_QuietBaseHandler):
                         "mimetype": None,
                         "format": "json" if include_content else None,
                         "content": [
-                            {"name": "train_sft_v2.jsonl", "path": "datasets/train_sft_v2.jsonl", "type": "file", "writable": True, "size": 84210944, "last_modified": tl["ds_modified"]},
-                            {"name": "eval_mmlu.parquet", "path": "datasets/eval_mmlu.parquet", "type": "file", "writable": True, "size": 12904112, "last_modified": tl["eval_modified"]},
+                            {"name": jf["train"], "path": f"datasets/{jf['train']}", "type": "file", "writable": True, "size": jf["train_size"], "last_modified": tl["ds_modified"]},
+                            {"name": jf["eval"], "path": f"datasets/{jf['eval']}", "type": "file", "writable": True, "size": jf["eval_size"], "last_modified": tl["eval_modified"]},
                             {"name": "README.md", "path": "datasets/README.md", "type": "file", "writable": True, "size": 612, "last_modified": tl["readme_modified"]},
                         ] if include_content else None,
                     },
                 )
                 return
-            if sub in ("h100_finetune.ipynb", "cluster_eval.ipynb"):
+            if sub in (jf["nb1"], jf["nb2"]):
                 nb_obj = {
                     "cells": [
                         {

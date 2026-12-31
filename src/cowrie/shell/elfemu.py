@@ -678,7 +678,7 @@ def emulate_elf(
 
         sp = stack_top - 0x200
         rand_addr = sp
-        mu.mem_write(rand_addr, hashlib.sha256(raw[:256]).digest()[:16])
+        mu.mem_write(rand_addr, os.urandom(16))
 
         def push_bytes(b: bytes) -> int:
             nonlocal sp
@@ -724,8 +724,8 @@ def emulate_elf(
     files_map: dict[str, bytes] = {
         "/dev/null": b"",
         "/dev/zero": b"\x00" * 4096,
-        "/dev/urandom": hashlib.sha512(b"h100-emu-rng").digest() * 64,
-        "/dev/random": hashlib.sha512(b"h100-emu-rng").digest() * 64,
+        "/dev/urandom": os.urandom(4096),
+        "/dev/random": os.urandom(4096),
         "/etc/hostname": (hostname + "\n").encode(),
         "/proc/sys/kernel/hostname": (hostname + "\n").encode(),
         "/proc/self/comm": (posixpath.basename((argv or ["prog"])[0])[:15] + "\n").encode(),
@@ -1265,7 +1265,7 @@ def emulate_elf(
             ret = handle_readlink(uc, _read_cstr(uc, a2), a3, a4)
         elif nr == 318:  # getrandom
             n = max(0, min(a2, 4096))
-            uc.mem_write(a1, (hashlib.sha512(b"h100-emu-rand").digest() * 64)[:n])
+            uc.mem_write(a1, os.urandom(n))
             ret = n
         else:
             log_sc(f"unimpl_x64:{nr}")

@@ -591,6 +591,20 @@ def register_shell_proc(protocol: Any, shell: Any) -> None:
             None,
         ]
         filesystem.link_entry(dir_node, base)
+    populate_proc_links(protocol, (base,))
+    if filesystem.isdir(f"{base}/fd"):
+        tty = "/dev/pts/0" if getattr(getattr(protocol, "terminal", None), "has_pty", True) else "/dev/null"
+        for fd in ("0", "1", "2", "255"):
+            _set_link(filesystem, f"{base}/fd", fd, tty, ctime)
+    filesystem.generated_files[f"{base}/environ"] = functools.partial(_shell_environ, shell)
+    filesystem.generated_files[f"{base}/limits"] = functools.partial(self_limits, protocol)
+
+
+def _shell_environ(shell: Any) -> bytes:
+    environ = dict(getattr(shell, "environ", None) or {})
+    exported = getattr(shell, "exported", None)
+    items = [(k, v) for k, v in environ.items() if exported is None or k in exported]
+    return ("\0".join(f"{k}={v}" for k, v in items) + "\0").encode(errors="replace") if items else b""
 
 
 def unregister_shell_proc(protocol: Any, shell: Any) -> None:
@@ -600,7 +614,7 @@ def unregister_shell_proc(protocol: Any, shell: Any) -> None:
     if filesystem is None:
         return
     base = f"/proc/{shell.pid}"
-    for name in _PROC_PID_GENERATED_NAMES:
+    for name in (*_PROC_PID_GENERATED_NAMES, "environ", "limits"):
         filesystem.generated_files.pop(f"{base}/{name}", None)
     entry = filesystem.getfile(base, follow_symlinks=False)
     if entry is not None:
@@ -749,6 +763,18 @@ def boot_id(protocol: Any) -> bytes:
         seed = veneer_profile().get("seed")
     except Exception:
         seed = None
+
+    rebooted = None
+    try:
+        from cowrie.shell import instance_state
+
+        rebooted = instance_state.of(protocol).get("boot_time")
+    except Exception:
+        rebooted = None
+    if seed and rebooted:
+        # A reboot inside this instance is a new boot: the kernel draws a new id.
+        digest = hmac.new(str(seed).encode(), f"boot_id:{int(float(rebooted))}".encode(), hashlib.sha256).digest()
+        return f"{uuid.UUID(bytes=digest[:16], version=4)}\n".encode()
 
     if seed:
         try:
@@ -905,3 +931,212 @@ def swap_image(protocol: Any) -> bytes:
     size = int(node[fs.A_SIZE])
     host = str(getattr(protocol, "hostname", "localhost"))
     return build_swap_header(size, host)
+
+
+# ---------------------------------------------------------------------------
+# Container-escape checks: /proc/1/cgroup, /proc/self/{environ,maps,limits},
+# and the ns/ and fd/ links. Every answer says "host PID namespace, no
+# container": the init namespace inode numbers, PID 1 in /init.scope.
+
+# Inode numbers of the initial namespaces in Linux 5.15 (proc_ns inums).
+INIT_NAMESPACES: tuple[tuple[str, int], ...] = (
+    ("cgroup", 4026531835),
+    ("ipc", 4026531839),
+    ("mnt", 4026531841),
+    ("net", 4026531840),
+    ("pid", 4026531836),
+    ("pid_for_children", 4026531836),
+    ("time", 4026531834),
+    ("time_for_children", 4026531834),
+    ("user", 4026531837),
+    ("uts", 4026531838),
+)
+
+
+def nproc_limit() -> int:
+    """RLIMIT_NPROC (and SIGPENDING) as the kernel sets them for init:
+    threads-max / 2, i.e. totalram_pages / 64 (MemTotal kB / 256)."""
+    from cowrie.commands import hwprofile
+
+    return hwprofile.ram_kb() // 256
+
+
+def init_cgroup() -> bytes:
+    return b"0::/init.scope\n"
+
+
+def init_environ(protocol: Any) -> bytes:
+    """/proc/1/environ: what the initramfs hands systemd (root only)."""
+    if _login_uid(protocol) != 0:
+        return b""
+    cmdline = kernel_cmdline(protocol)
+    image = next((w.split("=", 1)[1] for w in cmdline.split() if w.startswith("BOOT_IMAGE=")), "")
+    env = ["HOME=/", "init=/sbin/init", "NETWORK_SKIP_ENSLAVED=", "TERM=linux"]
+    if image:
+        env.append(f"BOOT_IMAGE={image}")
+    env += ["drop_caps=", "PATH=/sbin:/usr/sbin:/bin:/usr/bin", "PWD=/", "rootmnt=/root"]
+    return ("\0".join(env) + "\0").encode()
+
+
+def kernel_cmdline(protocol: Any) -> str:
+    try:
+        return protocol.fs.file_contents("/proc/cmdline").decode(errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def self_environ(protocol: Any) -> bytes:
+    """/proc/self/environ: the reading process's exported environment."""
+    proc = reading_process(protocol)
+    environ = dict(getattr(proc, "environ", None) or {})
+    exported = getattr(proc, "exported", None)
+    items = [(k, v) for k, v in environ.items() if exported is None or k in exported]
+    if not items:
+        return b""
+    return ("\0".join(f"{k}={v}" for k, v in items) + "\0").encode(errors="replace")
+
+
+def _exe_path(proc: Any) -> str:
+    argv = process_argv(proc) if proc is not None else []
+    name = (argv[0] if argv else "bash").rsplit("/", 1)[-1] or "bash"
+    if name in ("-bash", "sh", "dash"):
+        name = "bash" if name == "-bash" else "dash"
+    return f"/usr/bin/{name}"
+
+
+def _root_dev() -> str:
+    from cowrie.commands import hwprofile
+
+    return "09:00" if hwprofile.gpu_count() >= 8 else "103:02"
+
+
+def _inode(path: str) -> int:
+    import zlib
+
+    from cowrie.shell.daemons import sensor_seed
+
+    return 1_000_000 + zlib.crc32(f"{sensor_seed()}:{path}".encode()) % 30_000_000
+
+
+# (permissions, file offset, length) of each mapping of glibc 2.35 and ld.so.
+_LIBC = (("r--p", 0x0, 0x28000), ("r-xp", 0x28000, 0x195000), ("r--p", 0x1BD000, 0x58000),
+         ("---p", 0x215000, 0x1000), ("r--p", 0x215000, 0x4000), ("rw-p", 0x219000, 0x2000))
+_LDSO = (("r--p", 0x0, 0x2000), ("r-xp", 0x2000, 0x2A000), ("r--p", 0x2C000, 0xB000),
+         ("r--p", 0x37000, 0x2000), ("rw-p", 0x39000, 0x2000))
+# coreutils binaries: (permissions, address offset, file offset, length);
+# the RELRO page sits one page above its file offset.
+_EXE = (("r--p", 0x0, 0x0, 0x2000), ("r-xp", 0x2000, 0x2000, 0x5000), ("r--p", 0x7000, 0x7000, 0x3000),
+        ("r--p", 0xA000, 0x9000, 0x1000), ("rw-p", 0xB000, 0xA000, 0x1000))
+
+
+def _map_line(start: int, end: int, perms: str, off: int, dev: str, inode: int, name: str) -> str:
+    head = f"{start:08x}-{end:08x} {perms} {off:08x} {dev} {inode} "
+    return f"{head.ljust(73)}{name}\n" if name else f"{head}\n"
+
+
+def self_maps(protocol: Any) -> bytes:
+    """/proc/self/maps of a small coreutils process, with fresh ASLR bases
+    on every read, as every read is a new process."""
+    rnd = random.SystemRandom()
+    page = 0x1000
+    dev = _root_dev()
+    exe = _exe_path(reading_process(protocol))
+    lines: list[str] = []
+    base = (0x55 << 40 | rnd.getrandbits(28) << 12) & ~(page - 1)
+    for perms, addr, off, size in _EXE:
+        lines.append(_map_line(base + addr, base + addr + size, perms, off, dev, _inode(exe), exe))
+    heap = base + 0xC000 + rnd.getrandbits(13) * page
+    lines.append(_map_line(heap, heap + 0x21000, "rw-p", 0, "00:00", 0, "[heap]"))
+    top = (0x7F << 40 | rnd.getrandbits(28) << 12) & ~(page - 1)
+    cur = top
+    locale = "/usr/lib/locale/locale-archive"
+    lines.append(_map_line(cur, cur + 0x2E8000, "r--p", 0, dev, _inode(locale), locale))
+    cur += 0x2E8000 + 0x3000
+    libc = "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    for perms, off, size in _LIBC:
+        # The guard page after the text pushes the data mappings up a page.
+        start = cur + off + (0x1000 if off >= 0x215000 and perms != "---p" else 0)
+        lines.append(_map_line(start, start + size, perms, off, dev, _inode(libc), libc))
+    cur += 0x21C000
+    lines.append(_map_line(cur, cur + 0xD000, "rw-p", 0, "00:00", 0, ""))
+    cur += 0xD000 + 0x22000
+    lines.append(_map_line(cur, cur + 0x2000, "rw-p", 0, "00:00", 0, ""))
+    cur += 0x2000
+    ld = "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    for perms, off, size in _LDSO:
+        lines.append(_map_line(cur + off, cur + off + size, perms, off, dev, _inode(ld), ld))
+    stack = (0x7FF << 36 | rnd.getrandbits(24) << 12) & ~(page - 1)
+    lines.append(_map_line(stack, stack + 0x21000, "rw-p", 0, "00:00", 0, "[stack]"))
+    vvar = stack + 0x21000 + rnd.getrandbits(12) * page
+    lines.append(_map_line(vvar, vvar + 0x4000, "r--p", 0, "00:00", 0, "[vvar]"))
+    lines.append(_map_line(vvar + 0x4000, vvar + 0x6000, "r-xp", 0, "00:00", 0, "[vdso]"))
+    lines.append(_map_line(0xFFFFFFFFFF600000, 0xFFFFFFFFFF601000, "--xp", 0, "00:00", 0, "[vsyscall]"))
+    return "".join(lines).encode()
+
+
+def self_limits(protocol: Any) -> bytes:
+    """/proc/self/limits, agreeing with `ulimit -a`."""
+    n = nproc_limit()
+    rows = (
+        ("Max cpu time", "unlimited", "unlimited", "seconds"),
+        ("Max file size", "unlimited", "unlimited", "bytes"),
+        ("Max data size", "unlimited", "unlimited", "bytes"),
+        ("Max stack size", "8388608", "unlimited", "bytes"),
+        ("Max core file size", "0", "unlimited", "bytes"),
+        ("Max resident set", "unlimited", "unlimited", "bytes"),
+        ("Max processes", str(n), str(n), "processes"),
+        ("Max open files", "1048576", "1048576", "files"),
+        ("Max locked memory", "unlimited", "unlimited", "bytes"),
+        ("Max address space", "unlimited", "unlimited", "bytes"),
+        ("Max file locks", "unlimited", "unlimited", "locks"),
+        ("Max pending signals", str(n), str(n), "signals"),
+        ("Max msgqueue size", "819200", "819200", "bytes"),
+        ("Max nice priority", "0", "0", ""),
+        ("Max realtime priority", "0", "0", ""),
+        ("Max realtime timeout", "unlimited", "unlimited", "us"),
+    )
+    out = f"{'Limit':<25} {'Soft Limit':<20} {'Hard Limit':<20} {'Units':<10}\n"
+    for name, soft, hard, unit in rows:
+        out += f"{name:<25} {soft:<20} {hard:<20} {unit:<10}\n"
+    return out.encode()
+
+
+def _set_link(filesystem: Any, dirpath: str, name: str, target: str, ctime: float) -> None:
+    """Create or retarget the symlink dirpath/name."""
+    parent = filesystem.getfile(dirpath, follow_symlinks=True)
+    if parent is None or parent[fs.A_TYPE] != fs.T_DIR:
+        return
+    for node in parent[fs.A_CONTENTS]:
+        if node[fs.A_NAME] == name and node[fs.A_TYPE] == fs.T_LINK and node[fs.A_TARGET] == target:
+            return
+    # link_entry replaces an entry of the same name (pickle nodes are immutable).
+    filesystem.link_entry(
+        [name, fs.T_LINK, 0, 0, 0, stat.S_IFLNK | 0o777, ctime, [], target, None], dirpath
+    )
+
+
+def populate_proc_links(protocol: Any, pid_dirs: tuple[str, ...] = ("/proc/self", "/proc/1")) -> None:
+    """ns/ links of the host's initial namespaces, the standard fds of the
+    session, and /proc/self/exe pointing at a real binary of this system."""
+    filesystem = getattr(protocol, "fs", None)
+    if filesystem is None:
+        return
+    now = time.time()
+    for base in pid_dirs:
+        if filesystem.isdir(f"{base}/ns"):
+            for name, inum in INIT_NAMESPACES:
+                kind = name.split("_for_children")[0]
+                _set_link(filesystem, f"{base}/ns", name, f"{kind}:[{inum}]", now)
+    if filesystem.isdir("/proc/1"):
+        _set_link(filesystem, "/proc/1", "exe", "/usr/lib/systemd/systemd", now)
+    if filesystem.isdir("/proc/self"):
+        _set_link(filesystem, "/proc/self", "exe", "/usr/bin/bash", now)
+    if filesystem.isdir("/proc/self/fd"):
+        pty = getattr(getattr(protocol, "terminal", None), "has_pty", True)
+        if pty:
+            targets = ["/dev/pts/0"] * 3
+        else:
+            r = random.SystemRandom()
+            targets = [f"pipe:[{r.randint(60000, 990000)}]" for _ in range(3)]
+        for fd, target in enumerate(targets):
+            _set_link(filesystem, "/proc/self/fd", str(fd), target, now)

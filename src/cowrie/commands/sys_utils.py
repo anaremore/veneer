@@ -889,7 +889,7 @@ class Command_dpkg(HoneyPotCommand):
 
         pkgs = instance_state.of(self.protocol).get("packages") or {}
         base = {row[0] for row in self._installed()}
-        self.write(f"(Reading database ... {194812 + len(pkgs) * 37} files and directories currently installed.)\n")
+        self.write(f"(Reading database ... {debpkg.dpkg_file_base() + len(pkgs) * 37} files and directories currently installed.)\n")
         for n in names:
             if n in pkgs:
                 info = pkgs.pop(n)
@@ -1029,7 +1029,7 @@ def _dpkg_install(cmd: HoneyPotCommand, debs: list[str]) -> None:
         if have is None:
             cmd.write(f"Selecting previously unselected package {name}.\n")
         if first:
-            cmd.write(f"(Reading database ... {194812 + len(debpkg.installed(cmd.protocol)) * 37} files and directories currently installed.)\n")
+            cmd.write(f"(Reading database ... {debpkg.dpkg_file_base() + len(debpkg.installed(cmd.protocol)) * 37} files and directories currently installed.)\n")
             first = False
         cmd.write(f"Preparing to unpack {deb} ...\n")
         if have is not None:
@@ -1111,29 +1111,29 @@ class Command_dpkg_deb(HoneyPotCommand):
 
 class Command_lsof(HoneyPotCommand):
     def call(self) -> None:
+        from cowrie.shell import daemons
+
         self.write("COMMAND     PID    USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n")
         bports = node_beacon_ports()
-        admin = node_admin_user()
-        rows = [
-            "sshd       1204    root    3u  IPv4  19412      0t0  TCP *:ssh (LISTEN)",
-        ]
+        live = daemons.table(self)
+        seed = daemons.sensor_seed()
         has_gpu = bool(hwprofile.gpus())
+        # (port, bind, fd): every listener whose daemon `ps` shows alive,
+        # with that daemon's PID, user and comm.
+        listeners = [(22, "*", 3)]
         if has_gpu:
-            rows.append("nv-hosten  1412    root    7u  IPv4  21408      0t0  TCP 127.0.0.1:5555 (LISTEN)")
-        if 2375 in bports:
-            rows.append("dockerd    2045    root    8u  IPv4  22910      0t0  TCP *:2375 (LISTEN)")
-        if 9400 in bports:
-            rows.append("dcgm-expo  2891    root    6u  IPv4  24810      0t0  TCP *:9400 (LISTEN)")
-        if 11434 in bports:
-            rows.append("ollama     3108  ollama    5u  IPv4  27310      0t0  TCP *:11434 (LISTEN)")
-        if 8265 in bports:
-            rows.append(f"ray-dash   3914 {admin:<9s} 11u  IPv4  34120      0t0  TCP *:8265 (LISTEN)")
-        if 8000 in bports:
-            rows.append(f"python3    4182 {admin:<9s} 14u  IPv4  38920      0t0  TCP *:8000 (LISTEN)")
-            if has_gpu:
-                rows.append(f"python3    4182 {admin:<9s} 22u   CHR  195,0      0t0  412 /dev/nvidia0")
-        if 8888 in bports:
-            rows.append(f"jupyter-l  4210 {admin:<9s}  9u  IPv4  41012      0t0  TCP *:8888 (LISTEN)")
+            listeners.append((5555, "127.0.0.1", 7))
+        listeners += [(p, "*", fd) for p, fd in ((2375, 8), (9400, 6), (11434, 5), (8265, 11), (8000, 14), (8888, 9)) if p in bports]
+        rows = []
+        for port, bind, fd in listeners:
+            row = daemons.find(self, daemons.PORT_OWNERS[port], live)
+            if row is None:
+                continue
+            name = "ssh" if port == 22 else str(port)
+            cmd, pid, user = daemons.comm(row)[:9], int(row["pid"]), str(row["user"])[:8]
+            rows.append(f"{cmd:<9s} {pid:5d} {user:>7s} {fd:3d}u  IPv4 {daemons.inode(seed, pid, port):6d}      0t0  TCP {bind}:{name} (LISTEN)")
+            if port == 8000 and has_gpu:
+                rows.append(f"{cmd:<9s} {pid:5d} {user:>7s} {fd + 8:3d}u   CHR  195,0      0t0  412 /dev/nvidia0")
         filt = next((a for a in self.args if a.startswith(":") or a.startswith("/dev/")), None)
         for r in rows:
             if filt is None or filt in r:

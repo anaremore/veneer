@@ -216,6 +216,36 @@ KERNEL = [
     "ls /boot /lib/modules",
 ]
 
+# One PID per daemon in every tool that names it; a killed daemon stops listening.
+PIDS = [
+    "ps -eo pid,args | grep -E 'sshd: /usr/sbin|/usr/bin/dockerd|/usr/bin/containerd$|nv-hostengine|vllm.entrypoints' | grep -v grep",
+    "netstat -tlnp",
+    "lsof -nP -i",
+    "systemctl status ssh docker containerd nvidia-dcgm | grep 'Main PID'",
+    "cat /run/sshd.pid /run/docker.pid; pidof sshd",
+    "kill -9 $(pgrep -f vllm.entrypoints); netstat -tlnp | grep -c ':8000 '; lsof -nP -i | grep -c ':8000 '",
+]
+
+# Per-sensor network identity: ip, ifconfig and ibstat describe the same NICs.
+NET = [
+    "ip -br addr",
+    "ip -br link",
+    "ifconfig",
+    "ibstat | grep 'Node GUID' | head -1",
+    "ip link show ibp25s0",
+]
+
+# Container-escape checks: everything says host PID 1, initial namespaces.
+ESCAPE = [
+    "cat /proc/1/cgroup",
+    "readlink /proc/self/ns/pid /proc/1/ns/pid /proc/self/ns/mnt /proc/1/ns/mnt",
+    "cat /proc/self/maps",
+    "readlink /proc/self/exe /proc/1/exe",
+    "grep 'Max processes' /proc/self/limits; ulimit -u",
+    "cat /proc/self/environ | tr '\\0' '\\n' | grep -c '^USER=root$'",
+    "ls /proc/self/fd",
+]
+
 TELLS = [
     f"echo {_b64(FF_DEB)} | base64 -d > /tmp/ff.deb; dpkg-deb -f /tmp/ff.deb Package Version; dpkg-deb -c /tmp/ff.deb | wc -l",
     "dpkg -i /tmp/ff.deb; echo rc=$?",
@@ -283,7 +313,7 @@ def probe(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, str], dic
     )
     (base / "downloads").mkdir()
     proc = subprocess.run(
-        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS + TELLS + BANNER + KERNEL)],
+        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS + TELLS + BANNER + KERNEL + PIDS + NET + ESCAPE)],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -642,3 +672,68 @@ def test_kernel_build_agrees_everywhere(probe: tuple[dict[str, str], Any]) -> No
     m = re.match(r"#(\S+?)-Ubuntu ", uts)
     assert all(r.split()[2] == f"{rel.rsplit('-', 1)[0]}.{m.group(1)}" for r in rows), rows
     assert f"vmlinuz-{rel}" in out[KERNEL[7]] and rel in out[KERNEL[7]].split("/lib/modules:")[-1]
+
+
+
+def test_daemon_pids_agree_across_tools(probe: tuple[dict[str, str], Any]) -> None:
+    """2026-12-31 review: sshd was 1204 in netstat/lsof, 1690 in systemctl and
+    /run/sshd.pid, and something else again in ps."""
+    out, _ = probe
+    ps = {}
+    for line in out[PIDS[0]].splitlines():
+        pid, args = line.split(None, 1)
+        key = ("sshd" if args.startswith("sshd:") else "dockerd" if "dockerd" in args
+               else "containerd" if args.startswith("/usr/bin/containerd") else "nv-hostengine" if "nv-hostengine" in args else "vllm")
+        ps.setdefault(key, int(pid))
+    assert set(ps) == {"sshd", "dockerd", "containerd", "nv-hostengine", "vllm"}
+    netstat = out[PIDS[1]]
+    assert re.search(rf"0\.0\.0\.0:22 .* LISTEN +{ps['sshd']}/sshd", netstat)
+    assert re.search(rf":2375 .* LISTEN +{ps['dockerd']}/dockerd", netstat)
+    assert re.search(rf":8000 .* LISTEN +{ps['vllm']}/python3", netstat)
+    assert re.search(rf"127\.0\.0\.1:5555 .* LISTEN +{ps['nv-hostengine']}/", netstat)
+    lsof = out[PIDS[2]]
+    assert re.search(rf"^sshd +{ps['sshd']} ", lsof, re.M) and re.search(rf"^dockerd +{ps['dockerd']} ", lsof, re.M)
+    mains = re.findall(r"Main PID: (\d+) \((\S+)\)", out[PIDS[3]])
+    assert mains == [(str(ps["sshd"]), "sshd"), (str(ps["dockerd"]), "dockerd"),
+                     (str(ps["containerd"]), "containerd"), (str(ps["nv-hostengine"]), "nv-hostengine")]
+    files = out[PIDS[4]].split()
+    assert files[:2] == [str(ps["sshd"]), str(ps["dockerd"])] and str(ps["sshd"]) in files[2:]
+    assert out[PIDS[5]].split()[-2:] == ["0", "0"]
+
+
+def test_network_identity_is_per_sensor_and_agrees(probe: tuple[dict[str, str], Any]) -> None:
+    """2026-12-31 review: every sensor had MAC b8:ce:f6:4a:91:08, IB address
+    192.168.100.11 and the same GUIDs; ip and ifconfig listed different NICs."""
+    out, _ = probe
+    brief = out[NET[0]]
+    assert "b8:ce:f6:4a:91:08" not in out[NET[1]] + out[NET[2]]
+    eth = re.search(r"^enp8s0f0np0 +UP +(\S+)/16", brief, re.M)
+    assert eth and f"inet {eth.group(1)}  netmask 255.255.0.0" in out[NET[2]]
+    mac = re.search(r"^enp8s0f0np0 +UP +(\S+)", out[NET[1]], re.M)
+    assert mac and f"ether {mac.group(1)}" in out[NET[2]]
+    ib = re.search(r"^ibp25s0 +UP +(192\.168\.100\.\d+)/24", brief, re.M)
+    assert ib and f"inet {ib.group(1)}" in out[NET[2]]
+    guid = re.search(r"Node GUID: 0x([0-9a-f]{16})", out[NET[3]])
+    assert guid
+    g = guid.group(1)
+    assert ":".join(g[i : i + 2] for i in range(0, 16, 2)) in out[NET[4]]
+    assert sorted(re.findall(r"^(\w+): flags", out[NET[2]], re.M)) == sorted(
+        line.split()[0] for line in brief.splitlines() if line.strip()
+    )
+
+
+def test_proc_reads_like_the_host_not_a_container(probe: tuple[dict[str, str], Any]) -> None:
+    """2026-12-31 review: /proc/1/cgroup, /proc/self/maps and environ were
+    empty and ns/ had no links -- an empty /proc/1/cgroup reads as a sandbox."""
+    out, _ = probe
+    assert out[ESCAPE[0]].strip() == "0::/init.scope"
+    ns = out[ESCAPE[1]].split()
+    assert ns == ["pid:[4026531836]", "pid:[4026531836]", "mnt:[4026531841]", "mnt:[4026531841]"]
+    maps = out[ESCAPE[2]]
+    assert "/usr/bin/cat" in maps and "libc.so.6" in maps and "[vsyscall]" in maps
+    assert "python" not in maps
+    assert out[ESCAPE[3]].split() == ["/usr/bin/bash", "/usr/lib/systemd/systemd"]
+    limits = out[ESCAPE[4]].split()
+    assert limits[2] == limits[3] == limits[-1]
+    assert out[ESCAPE[5]].strip() == "1"
+    assert out[ESCAPE[6]].split()[:3] == ["0", "1", "2"]

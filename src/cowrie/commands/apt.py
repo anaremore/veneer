@@ -360,7 +360,7 @@ class Command_aptget(HoneyPotCommand):
             if n not in mine:
                 self.write(f"Selecting previously unselected package {n}.\n")
             if first:
-                self.write(f"(Reading database ... {194812 + len(mine) * 37} files and directories currently installed.)\n")
+                self.write(f"(Reading database ... {debpkg.dpkg_file_base() + len(mine) * 37} files and directories currently installed.)\n")
                 first = False
             self.write(f"Preparing to unpack .../{n}_{c[0].split(':')[-1]}_amd64.deb ...\n")
             self.write(f"Unpacking {n} ({c[0]}) ...\n")
@@ -497,7 +497,7 @@ class Command_aptget(HoneyPotCommand):
                 self.write("Abort.\n")
                 self.exit_code = 1
                 return
-        self.write(f"(Reading database ... {194812 + len(mine) * 37} files and directories currently installed.)\n")
+        self.write(f"(Reading database ... {debpkg.dpkg_file_base() + len(mine) * 37} files and directories currently installed.)\n")
         pkgs = self.state.get("packages") or {}
         for t in targets:
             info = pkgs.pop(t, {})

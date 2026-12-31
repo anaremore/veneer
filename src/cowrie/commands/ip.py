@@ -2,67 +2,93 @@ from __future__ import annotations
 
 from typing import Any
 
-from cowrie.core.node_profile import node_internal_ip, node_subnet_prefix
+from cowrie.commands import netmodel
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
 
+_FLAGS = {
+    "loopback": "<LOOPBACK,UP,LOWER_UP>",
+    "ether": "<BROADCAST,MULTICAST,UP,LOWER_UP>",
+    "infiniband": "<BROADCAST,MULTICAST,UP,LOWER_UP>",
+    "bridge": "<NO-CARRIER,BROADCAST,MULTICAST,UP>",
+}
+
+
+def _link(i: int, f: netmodel.Iface, mode: bool) -> list[str]:
+    qdisc = "noqueue" if f.kind in ("loopback", "bridge") else "mq"
+    state = "UNKNOWN" if f.kind == "loopback" else ("UP" if f.up else "DOWN")
+    qlen = f" qlen {f.qlen}" if f.qlen else ""
+    head = f"{i}: {f.name}: {_FLAGS[f.kind]} mtu {f.mtu} qdisc {qdisc} state {state}{' mode DEFAULT' if mode else ''} group default{qlen}"
+    if f.kind == "loopback":
+        hw = "    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00"
+    elif f.kind == "infiniband":
+        hw = f"    link/infiniband {f.hwaddr} brd 00:ff:ff:ff:ff:12:40:1b:ff:ff:00:00:00:00:00:00:ff:ff:ff:ff"
+    else:
+        hw = f"    link/ether {f.hwaddr} brd ff:ff:ff:ff:ff:ff"
+    return [head, hw]
+
 
 class Command_ip(HoneyPotCommand):
     def call(self) -> None:
-        # Skip leading global options like -4, -6, -br, -brief, -o, -oneline, -c
+        opts = [a for a in self.args if a.startswith("-")]
         pos_args = [a for a in self.args if not a.startswith("-")]
         sub = pos_args[0].lower() if pos_args else "help"
-        internal_ip = node_internal_ip()
-        subnet = f"{node_subnet_prefix()}.0.0/16"
-        host_ip = getattr(self.protocol, "kippoIP", internal_ip) or internal_ip
+        ifaces = netmodel.interfaces(self.protocol)
+        brief = any(o in ("-br", "-brief", "--brief") for o in opts)
+        only4 = "-4" in opts
 
-        if sub in ("r", "ro", "route"):
-            gw = ".".join(host_ip.split(".")[:3] + ["1"]) if host_ip.count(".") == 3 else f"{node_subnet_prefix()}.1.1"
-            self.write(
-                f"default via {gw} dev enp8s0f0np0 proto static\n"
-                f"{subnet} dev enp8s0f0np0 proto kernel scope link src {internal_ip}\n"
-                f"172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1 linkdown\n"
-                f"192.168.100.0/24 dev ibp25s0 proto kernel scope link src 192.168.100.11\n"
-            )
+        if sub in ("r", "ro", "rou", "route"):
+            eth = next(f for f in ifaces if f.name == netmodel.PRIMARY)
+            lines = [
+                f"default via {netmodel.gateway()} dev {eth.name} proto static",
+                f"{netmodel.subnet()} dev {eth.name} proto kernel scope link src {eth.addrs[0][0]}",
+            ]
+            for f in ifaces:
+                if f.kind == "bridge":
+                    lines.append(f"172.17.0.0/16 dev {f.name} proto kernel scope link src 172.17.0.1 linkdown")
+                elif f.kind == "infiniband":
+                    lines.append(f"192.168.100.0/24 dev {f.name} proto kernel scope link src {f.addrs[0][0]}")
+            self.write("\n".join(lines) + "\n")
             return
 
-        if sub in ("l", "li", "link"):
-            self.write(
-                "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n"
-                "    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
-                "2: enp8s0f0np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DEFAULT group default qlen 1000\n"
-                "    link/ether b8:ce:f6:4a:91:08 brd ff:ff:ff:ff:ff:ff\n"
-                "3: ibp25s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 4092 qdisc mq state UP mode DEFAULT group default qlen 256\n"
-                "    link/infiniband 00:00:09:49:fe:80:00:00:00:00:00:00:b8:ce:f6:03:00:4a:91:10 brd 00:ff:ff:ff:ff:12:40:1b:ff:ff:00:00:00:00:00:00:ff:ff:ff:ff\n"
-                "4: docker0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN mode DEFAULT group default\n"
-                "    link/ether 02:42:9e:14:21:0b brd ff:ff:ff:ff:ff:ff\n"
-            )
+        if sub in ("l", "li", "lin", "link"):
+            if brief:
+                for f in ifaces:
+                    state = "UNKNOWN" if f.kind == "loopback" else ("UP" if f.up else "DOWN")
+                    self.write(f"{f.name:<16} {state:<14} {f.hwaddr} {_FLAGS[f.kind]}\n")
+                return
+            out: list[str] = []
+            for i, f in enumerate(ifaces, 1):
+                out += _link(i, f, True)
+            self.write("\n".join(out) + "\n")
             return
 
-        if sub in ("a", "ad", "addr", "address"):
-            self.write(
-                "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n"
-                "    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
-                "    inet 127.0.0.1/8 scope host lo\n"
-                "       valid_lft forever preferred_lft forever\n"
-                "    inet6 ::1/128 scope host\n"
-                "       valid_lft forever preferred_lft forever\n"
-                "2: enp8s0f0np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP group default qlen 1000\n"
-                "    link/ether b8:ce:f6:4a:91:08 brd ff:ff:ff:ff:ff:ff\n"
-                f"    inet {host_ip}/24 brd {'.'.join(host_ip.split('.')[:3] + ['255'])} scope global enp8s0f0np0\n"
-                "       valid_lft forever preferred_lft forever\n"
-                f"    inet {internal_ip}/16 scope global enp8s0f0np0\n"
-                "       valid_lft forever preferred_lft forever\n"
-                "3: ibp25s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 4092 qdisc mq state UP group default qlen 256\n"
-                "    link/infiniband 00:00:09:49:fe:80:00:00:00:00:00:00:b8:ce:f6:03:00:4a:91:10 brd 00:ff:ff:ff:ff:12:40:1b:ff:ff:00:00:00:00:00:00:ff:ff:ff:ff\n"
-                "    inet 192.168.100.11/24 brd 192.168.100.255 scope global ibp25s0\n"
-                "       valid_lft forever preferred_lft forever\n"
-                "4: docker0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN group default\n"
-                "    link/ether 02:42:9e:14:21:0b brd ff:ff:ff:ff:ff:ff\n"
-                "    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n"
-                "       valid_lft forever preferred_lft forever\n"
-            )
+        if sub in ("a", "ad", "add", "addr", "address"):
+            if brief:
+                for f in ifaces:
+                    state = "UNKNOWN" if f.kind == "loopback" else ("UP" if f.up else "DOWN")
+                    addrs = " ".join(f"{a}/{p}" for a, p in f.addrs)
+                    if f.ll6 and not only4:
+                        addrs += f" {f.ll6}/64"
+                    if f.kind == "loopback" and not only4:
+                        addrs += " ::1/128"
+                    self.write(f"{f.name:<16} {state:<14} {addrs} \n")
+                return
+            out = []
+            for i, f in enumerate(ifaces, 1):
+                out += _link(i, f, False)
+                for addr, prefix in f.addrs:
+                    scope = "host" if f.kind == "loopback" else "global"
+                    b = "" if f.kind == "loopback" else f" brd {netmodel.brd(addr, prefix)}"
+                    out.append(f"    inet {addr}/{prefix}{b} scope {scope} {f.name}")
+                    out.append("       valid_lft forever preferred_lft forever")
+                if not only4:
+                    if f.kind == "loopback":
+                        out += ["    inet6 ::1/128 scope host", "       valid_lft forever preferred_lft forever"]
+                    elif f.ll6:
+                        out += [f"    inet6 {f.ll6}/64 scope link", "       valid_lft forever preferred_lft forever"]
+            self.write("\n".join(out) + "\n")
             return
 
         self.write(

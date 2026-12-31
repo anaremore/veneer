@@ -192,7 +192,9 @@ def build_process_table(profile: dict[str, Any], now: float | None = None) -> li
     in_docker = docker_installed(profile) and vllm["enabled"] and rng.random() < 0.6
     if docker_installed(profile):
         add("root", "/usr/bin/containerd", "Ssl", 2400000, 52000, 0.2, at_boot(20, 35))
-        add("root", "/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock", "Ssl",
+        # A daemon that answers on :2375 was started with a TCP listener.
+        tcp = " -H tcp://0.0.0.0:2375" if 2375 in (svc.get("beacon_ports") or ()) else ""
+        add("root", f"/usr/bin/dockerd -H fd://{tcp} --containerd=/run/containerd/containerd.sock", "Ssl",
             2800000, 98000, 0.1, at_boot(22, 38))
     if svc["dcgm"]["enabled"] and gpu["enabled"]:
         add("root", "/usr/bin/dcgm-exporter -f /etc/dcgm-exporter/dcp-metrics-included.csv", "Ssl",

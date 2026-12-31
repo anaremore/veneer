@@ -26,10 +26,10 @@ _DEFAULT_LIMITS: dict[str, tuple[str, str]] = {
     "-n": ("open files", "1048576"),
     "-p": ("pipe size", "8"),
     "-q": ("POSIX message queues", "819200"),
-    "-u": ("max user processes", "8257536"),
+    "-u": ("max user processes", "NPROC"),
     "-v": ("virtual memory", "unlimited"),
     "-x": ("file locks", "unlimited"),
-    "-i": ("pending signals", "8257536"),
+    "-i": ("pending signals", "NPROC"),
 }
 
 
@@ -47,6 +47,9 @@ class Command_ulimit(HoneyPotCommand):
             self.write("unlimited\n")
             return
 
+        from cowrie.shell.procfs import nproc_limit
+
+        nproc = nproc_limit()
         for o, _a in opts:
             if o == "-a":
                 self.write(
@@ -55,7 +58,7 @@ class Command_ulimit(HoneyPotCommand):
                     "data seg size               (kbytes, -d) unlimited\n"
                     "scheduling priority                 (-e) 0\n"
                     "file size                   (blocks, -f) unlimited\n"
-                    "pending signals                     (-i) 8257536\n"
+                    f"pending signals                     (-i) {nproc}\n"
                     "max locked memory           (kbytes, -l) unlimited\n"
                     "max memory size             (kbytes, -m) unlimited\n"
                     "open files                          (-n) 1048576\n"
@@ -64,7 +67,7 @@ class Command_ulimit(HoneyPotCommand):
                     "real-time priority                  (-r) 0\n"
                     "stack size                  (kbytes, -s) 8192\n"
                     "cpu time                   (seconds, -t) unlimited\n"
-                    "max user processes                  (-u) 8257536\n"
+                    f"max user processes                  (-u) {nproc}\n"
                     "virtual memory              (kbytes, -v) unlimited\n"
                     "file locks                          (-x) unlimited\n"
                 )
@@ -74,7 +77,7 @@ class Command_ulimit(HoneyPotCommand):
                 # accept it silently just like bash.
                 if pos:
                     return
-                self.write(f"{_DEFAULT_LIMITS[o][1]}\n")
+                self.write(f"{_DEFAULT_LIMITS[o][1].replace('NPROC', str(nproc))}\n")
                 return
 
 

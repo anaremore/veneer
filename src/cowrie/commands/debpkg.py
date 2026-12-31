@@ -170,6 +170,13 @@ def installed(protocol: Any) -> dict[str, dict[str, Any]]:
 _SSH_V_RE = re.compile(r"^OpenSSH_(\S+) (?:Ubuntu|Debian)-(\S+?),")
 
 
+def dpkg_file_base() -> int:
+    """Files dpkg tracks before any install; varies per sensor like a real host's history."""
+    from cowrie.shell.daemons import sensor_seed
+
+    return 186000 + zlib.crc32(f"{sensor_seed()}:dpkg-files".encode()) % 14000
+
+
 def openssh_version(default: str) -> str:
     """The openssh-* package version that matches the banner this sensor sends
     (``ssh -V`` and ``dpkg -l`` must name the same build as the SSH banner)."""

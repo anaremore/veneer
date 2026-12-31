@@ -387,12 +387,14 @@ def _systemd_links(b: _Builder, profile: dict[str, Any], rhel: bool) -> None:
         dirs += ["nvidia-persistenced", "nvidia-xdriver-" + format(zlib.crc32(b.seed.encode()) & 0xFFFFFFFF, "08x")]
     for d in dirs:
         b.put(f"/run/{d}", T_DIR, stat.S_IFDIR | 0o755, [], size=60, uid=0, gid=0)
-    files = {"agetty.reload": b"", "crond.pid": b"1712\n", "sshd.pid": b"1690\n",
-             "motd.dynamic": b"", "utmp": b"", "mdadm/map": b"md127 1.2 00000000:00000000:00000000:00000000 /dev/md/data\n"}
-    if docker:
-        files["docker.pid"] = b"2045\n"
-    if gpu:
-        files["nvidia-persistenced/nvidia-persistenced.pid"] = b"1420\n"
+    # PID files hold the PIDs `ps` shows for their daemons.
+    pids = _daemon_pids(profile)
+    files = {"agetty.reload": b"", "motd.dynamic": b"", "utmp": b"",
+             "mdadm/map": b"md127 1.2 00000000:00000000:00000000:00000000 /dev/md/data\n"}
+    for name, key in (("sshd.pid", "sshd"), ("crond.pid", "cron"), ("docker.pid", "dockerd"),
+                      ("nvidia-persistenced/nvidia-persistenced.pid", "nvidia-persistenced")):
+        if key in pids:
+            files[name] = f"{pids[key]}\n".encode()
     for name, data in files.items():
         b.put(f"/run/{name}", T_FILE, stat.S_IFREG | 0o644, data, size=len(data), uid=0, gid=0)
     b.put("/run/initctl", T_FIFO, stat.S_IFIFO | 0o600, b"", size=0, uid=0, gid=0)
@@ -418,6 +420,26 @@ def _python_310(b: _Builder) -> None:
         head = target.rsplit("/", 1)[0] + "/" if "/" in target else ""
         link[A_TARGET] = head + "python3.10"
         link[A_SIZE] = len("python3.10")
+
+
+def _daemon_pids(profile: dict[str, Any]) -> dict[str, int]:
+    """PIDs of the persona's daemons in the generated process table."""
+    from veneer.procs import build_process_table
+
+    out: dict[str, int] = {}
+    for row in build_process_table(profile):
+        args = str(row["COMMAND"])
+        head = args.split(" ", 1)[0]
+        key = (
+            "sshd" if args.startswith("sshd: /usr/sbin/sshd")
+            else "cron" if head in ("/usr/sbin/cron", "/usr/sbin/crond")
+            else "dockerd" if head == "/usr/bin/dockerd"
+            else "nvidia-persistenced" if head == "/usr/bin/nvidia-persistenced"
+            else None
+        )
+        if key and key not in out:
+            out[key] = int(row["PID"])
+    return out
 
 
 def _boot_tree(b: _Builder, profile: dict[str, Any], rhel: bool) -> None:

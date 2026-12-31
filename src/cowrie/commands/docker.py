@@ -197,6 +197,12 @@ def _status(c: dict[str, Any], now: float) -> str:
 class Command_docker(HoneyPotCommand):
     latency_range = (0.045, 0.095)
 
+    @staticmethod
+    def _image_age(built: str) -> str:
+        """CREATED is the image's build time upstream (as the beacon's image JSON says)."""
+        t = datetime.datetime.fromisoformat(built).timestamp()
+        return human_duration(time.time() - t) + " ago"
+
     def call(self) -> None:
         if not hwprofile.docker_installed():
             hwprofile.command_not_found(self, "docker")
@@ -234,10 +240,13 @@ class Command_docker(HoneyPotCommand):
             if gpu_host and (target == node_vllm_container() or "vllm" in target or (target and vllm_id.startswith(target))):
                 self.write(_vllm_log(vllm_runtime(self.protocol.user.server)))
             elif gpu_host and ("dcgm" in target or (target and dcgm_id.startswith(target))):
+                c = next((x for x in containers(self.protocol) if x["name"] == "dcgm-exporter"), None)
+                t0 = c["started"] if c else float(self.protocol.boot_time()) + 31.0
+                ts = lambda t: datetime.datetime.fromtimestamp(t, datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
                 self.write(
-                    "time=\"2026-11-02T09:15:02Z\" level=info msg=\"Starting dcgm-exporter\"\n"
-                    "time=\"2026-11-02T09:15:03Z\" level=info msg=\"DCGM successfully initialized!\"\n"
-                    "time=\"2026-11-02T09:15:03Z\" level=info msg=\"Pipeline starting\"\n"
+                    f"time=\"{ts(t0)}\" level=info msg=\"Starting dcgm-exporter\"\n"
+                    f"time=\"{ts(t0 + 1.2)}\" level=info msg=\"DCGM successfully initialized!\"\n"
+                    f"time=\"{ts(t0 + 1.4)}\" level=info msg=\"Pipeline starting\"\n"
                 )
             else:
                 self.errorWrite(f"Error response from daemon: No such container: {target}\n")
@@ -280,10 +289,10 @@ class Command_docker(HoneyPotCommand):
                 self.write("REPOSITORY   TAG       IMAGE ID   CREATED   SIZE\n")
                 return
             self.write(
-                "REPOSITORY                           TAG         IMAGE ID       CREATED        SIZE\n"
-                f"nvcr.io/nvidia/vllm                  24.09-py3   {seeded_hex('image:vllm')[:12]}   5 weeks ago    18.4GB\n"
-                f"nvcr.io/nvidia/pytorch               24.09-py3   {seeded_hex('image:pytorch')[:12]}   6 weeks ago    21.8GB\n"
-                f"nvcr.io/nvidia/k8s/dcgm-exporter     3.3.8       {seeded_hex('image:dcgm')[:12]}   2 months ago   642MB\n"
+                "REPOSITORY                           TAG         IMAGE ID       CREATED          SIZE\n"
+                f"nvcr.io/nvidia/vllm                  24.09-py3   {seeded_hex('image:vllm')[:12]}   {self._image_age('2024-09-28T11:20:00+00:00'):<16} 18.4GB\n"
+                f"nvcr.io/nvidia/pytorch               24.09-py3   {seeded_hex('image:pytorch')[:12]}   {self._image_age('2024-09-24T19:02:00+00:00'):<16} 21.8GB\n"
+                f"nvcr.io/nvidia/k8s/dcgm-exporter     3.3.8       {seeded_hex('image:dcgm')[:12]}   {self._image_age('2024-08-15T06:45:00+00:00'):<16} 1.25GB\n"
             )
             return
 

@@ -4,46 +4,21 @@ import time
 from typing import Any
 
 from cowrie.commands import hwprofile
+from cowrie.shell import daemons
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
 
-SERVICES: dict[str, tuple[str, int, str]] = {
-    "nvidia-fabricmanager": (
-        "NVIDIA fabric manager service",
-        1488,
-        "/usr/bin/nv-fabricmanager -c /usr/share/nvidia/nvswitch/fabricmanager.cfg",
-    ),
-    "nvidia-persistenced": (
-        "NVIDIA Persistence Daemon",
-        1420,
-        "/usr/bin/nvidia-persistenced --user nvpd",
-    ),
-    "nvidia-dcgm": (
-        "NVIDIA DCGM service",
-        1542,
-        "/usr/bin/nv-hostengine -n --service-account nvidia-dcgm",
-    ),
-    "docker": (
-        "Docker Application Container Engine",
-        2045,
-        "/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock",
-    ),
-    "containerd": (
-        "containerd container runtime",
-        1814,
-        "/usr/bin/containerd",
-    ),
-    "ssh": (
-        "OpenBSD Secure Shell server",
-        1690,
-        "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups",
-    ),
-    "sshd": (
-        "OpenBSD Secure Shell server",
-        1690,
-        "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups",
-    ),
+# unit -> (description, daemon whose live process is the unit's main PID)
+SERVICES: dict[str, tuple[str, str]] = {
+    "nvidia-fabricmanager": ("NVIDIA fabric manager service", "nv-fabricmanager"),
+    "nvidia-persistenced": ("NVIDIA Persistence Daemon", "nvidia-persistenced"),
+    "nvidia-dcgm": ("NVIDIA DCGM service", "nv-hostengine"),
+    "docker": ("Docker Application Container Engine", "dockerd"),
+    "containerd": ("containerd container runtime", "containerd"),
+    "ssh": ("OpenBSD Secure Shell server", "sshd"),
+    "sshd": ("OpenBSD Secure Shell server", "sshd"),
+    "cron": ("Regular background program processing daemon", "cron"),
 }
 
 
@@ -136,21 +111,33 @@ class Command_systemctl(HoneyPotCommand):
             return
 
         if action == "status" and svc:
-            info = services.get(svc)
-            if info:
-                desc, pid, cmd = info
-                since = self.protocol.boot_time() + 9 + (pid % 37)
-                self.write(
-                    f"● {svc}.service - {desc}\n"
-                    f"     Loaded: loaded (/lib/systemd/system/{svc}.service; enabled; vendor preset: enabled)\n"
-                    f"     Active: active (running) since {time.strftime('%a %Y-%m-%d %H:%M:%S %Z', time.localtime(since))}; {_ago(time.time() - since)} ago\n"
-                    f"   Main PID: {pid} ({svc})\n"
-                    f"     CGroup: /system.slice/{svc}.service\n"
-                    f"             └─{pid} {cmd}\n"
+            blocks: list[str] = []
+            for unit in (w.removesuffix(".service") for w in words[1:]):
+                info = services.get(unit)
+                if not info:
+                    self.errorWrite(f"Unit {unit}.service could not be found.\n")
+                    self.exit_code = 4
+                    continue
+                desc, daemon = info
+                row = daemons.find(self, daemon)
+                head = (
+                    f"● {unit}.service - {desc}\n"
+                    f"     Loaded: loaded (/lib/systemd/system/{unit}.service; enabled; vendor preset: enabled)\n"
                 )
-            else:
-                self.errorWrite(f"Unit {svc}.service could not be found.\n")
-                self.exit_code = 4
+                if row is None:
+                    blocks.append(head + "     Active: inactive (dead)\n")
+                    self.exit_code = self.exit_code or 3
+                    continue
+                pid = int(row["pid"])
+                since = float(row.get("started") or self.protocol.boot_time())
+                blocks.append(
+                    head
+                    + f"     Active: active (running) since {time.strftime('%a %Y-%m-%d %H:%M:%S %Z', time.localtime(since))}; {_ago(time.time() - since)} ago\n"
+                    f"   Main PID: {pid} ({daemons.comm(row)})\n"
+                    f"     CGroup: /system.slice/{unit}.service\n"
+                    f"             └─{pid} {row['args']}\n"
+                )
+            self.write("\n".join(blocks))
             return
 
         if action == "is-active" and svc:

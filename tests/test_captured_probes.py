@@ -198,6 +198,12 @@ FF_DEB = _deb("fastfetch", "2.34.0", {
     "/usr/bin/fastfetch": b"\x7fELF\x02\x01\x01" + b"\0" * 64 + b"fastfetch 2.34.0\0--logo\0" + b"\0" * 64,
     "/usr/share/man/man1/fastfetch.1.gz": b"x",
 })
+# The SSH banner, `ssh -V` and dpkg must all name the same OpenSSH build.
+BANNER = [
+    "ssh -V",
+    "dpkg -l openssh-server openssh-client | grep ^ii",
+]
+
 TELLS = [
     f"echo {_b64(FF_DEB)} | base64 -d > /tmp/ff.deb; dpkg-deb -f /tmp/ff.deb Package Version; dpkg-deb -c /tmp/ff.deb | wc -l",
     "dpkg -i /tmp/ff.deb; echo rc=$?",
@@ -260,11 +266,12 @@ def probe(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, str], dic
             "COWRIE_HONEYPOT_TXTCMDS_PATH": str(rt / "txtcmds"),
             "PYTHONIOENCODING": "utf-8",
             "COWRIE_HONEYPOT_DOWNLOAD_PATH": str(base / "downloads"),
+            "COWRIE_SHELL_SSH_VERSION": prof["os"]["ssh_version"],
         }
     )
     (base / "downloads").mkdir()
     proc = subprocess.run(
-        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS + TELLS)],
+        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS + TELLS + BANNER)],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -589,3 +596,15 @@ def test_tell_hunting_answers(probe: tuple[dict[str, str], Any]) -> None:
     assert answer(TELLS[20]) == ["root:x:0:0:root:/root:/bin/bash"]
     assert answer(TELLS[21]) == ["inside"]
     assert int(answer(TELLS[22])[0]) >= 8
+
+
+def test_openssh_build_agrees_with_the_banner(probe: tuple[dict[str, str], Any]) -> None:
+    """A banner refreshed to the current build while dpkg still listed an old
+    one would let `dpkg -l openssh-server` contradict what port 22 sent."""
+    out, prof = probe
+    banner = prof["os"]["ssh_banner"]
+    upstream, rev = re.fullmatch(r"SSH-2\.0-OpenSSH_(\S+) Ubuntu-(\S+)", banner).groups()
+    assert out[BANNER[0]].strip() == prof["os"]["ssh_version"]
+    rows = out[BANNER[1]].splitlines()
+    assert [r.split()[1] for r in rows] == ["openssh-client", "openssh-server"]
+    assert all(r.split()[2] == f"1:{upstream}-{rev}" for r in rows), rows

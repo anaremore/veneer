@@ -10,6 +10,14 @@ from typing import Any
 
 import yaml
 
+# A pinned banner must be one the OS profile's own OpenSSH package could send:
+# a jammy userland answering with a Debian build would contradict itself.
+_SSH_BANNER_RE = {
+    "ubuntu-22.04": re.compile(r"^SSH-2\.0-OpenSSH_8\.9p1 Ubuntu-3ubuntu0\.\d{1,3}$"),
+    "ubuntu-24.04": re.compile(r"^SSH-2\.0-OpenSSH_9\.6p1 Ubuntu-3ubuntu13\.\d{1,3}$"),
+    "debian-12": re.compile(r"^SSH-2\.0-OpenSSH_9\.2p1 Debian-2\+deb12u\d{1,3}$"),
+    "rocky-9": re.compile(r"^SSH-2\.0-OpenSSH_8\.7$"),
+}
 _HOSTNAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _SUBNET_PREFIX_RE = re.compile(r"^(10\.(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])|172\.(1[6-9]|2\d|3[01])|192\.168)$")
@@ -144,6 +152,9 @@ class PersonaSpec:
     preset: str = "linux-server-cpu"
     seed: str = "auto"
     os_profile: str = "debian-12"
+    # "auto" draws a current OpenSSH build for the OS; the installer then pins the
+    # drawn banner here, because a banner that changes between upgrades is a tell.
+    ssh_banner: str = "auto"
     canary_domain: str = ""
     identity: IdentitySpec = field(default_factory=IdentitySpec)
     hardware: HardwareSpec = field(default_factory=HardwareSpec)
@@ -162,6 +173,10 @@ class PersonaSpec:
             raise ValueError(
                 f"Unsupported os_profile {self.os_profile!r}; choose from {SUPPORTED_OS_PROFILES}"
             )
+
+        banner_re = _SSH_BANNER_RE.get(self.os_profile)
+        if self.ssh_banner != "auto" and (banner_re is None or not banner_re.fullmatch(self.ssh_banner)):
+            raise ValueError(f"ssh_banner {self.ssh_banner!r} is not an OpenSSH build {self.os_profile} ships")
 
         if self.identity.hostname != "auto" and not _HOSTNAME_RE.fullmatch(self.identity.hostname):
             raise ValueError(f"Invalid hostname: {self.identity.hostname!r}")
@@ -382,6 +397,7 @@ def load_persona(path: Path) -> PersonaSpec:
         preset=str(raw.get("preset", "custom")),
         seed=normalize_seed(raw.get("seed")),
         os_profile=str(raw.get("os_profile", "ubuntu-22.04")),
+        ssh_banner=str(raw.get("ssh_banner", "auto")).strip(),
         canary_domain=str(raw.get("canary_domain") or "").strip().lower().rstrip("."),
         identity=identity,
         hardware=hardware,

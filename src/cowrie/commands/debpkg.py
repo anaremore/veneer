@@ -8,11 +8,13 @@ read back."""
 from __future__ import annotations
 
 import posixpath
+import re
 import tarfile
 import zlib
 from typing import Any
 
 from cowrie.commands.tar import _MAX_MEMBER_BYTES, _open_bounded, _TooLarge
+from cowrie.core.config import CowrieConfig
 from cowrie.shell import fs as fsmod
 from cowrie.shell import instance_state
 
@@ -163,6 +165,16 @@ def record(protocol: Any, name: str, version: str, desc: str, files: list[str]) 
 
 def installed(protocol: Any) -> dict[str, dict[str, Any]]:
     return dict(instance_state.of(protocol).get("packages") or {})
+
+
+_SSH_V_RE = re.compile(r"^OpenSSH_(\S+) (?:Ubuntu|Debian)-(\S+?),")
+
+
+def openssh_version(default: str) -> str:
+    """The openssh-* package version that matches the banner this sensor sends
+    (``ssh -V`` and ``dpkg -l`` must name the same build as the SSH banner)."""
+    m = _SSH_V_RE.match(CowrieConfig.get("shell", "ssh_version", fallback=""))
+    return f"1:{m.group(1)}-{m.group(2)}" if m else default
 
 
 def stable_version(name: str) -> str:

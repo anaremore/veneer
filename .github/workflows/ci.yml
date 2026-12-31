@@ -62,7 +62,7 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Ruff
-        run: ruff check src/veneer/ scripts/gpu_ai_beacon.py scripts/run_cowrie.py scripts/fleet_digest.py scripts/triage_captures.py scripts/elf_emu_daemon.py tests/ docker .github/scripts
+        run: ruff check src/veneer/ scripts/gpu_ai_beacon.py scripts/run_cowrie.py scripts/fleet_digest.py scripts/triage_captures.py scripts/elf_emu_daemon.py scripts/refresh_os_versions.py tests/ docker .github/scripts
 
       - name: Pytest
         run: pytest -v tests/ scripts/test_gpu_ai_beacon.py

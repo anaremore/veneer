@@ -759,6 +759,8 @@ class Command_dpkg(HoneyPotCommand):
         """(name, version, arch, description, base name) of every package
         on this host, with the GPU stack's names and versions following the
         persona's driver and CUDA, and absent on a host without GPUs."""
+        from cowrie.commands import debpkg
+
         out = []
         prof = veneer_profile()
         gpus = hwprofile.gpus() if prof else [{}]
@@ -780,12 +782,15 @@ class Command_dpkg(HoneyPotCommand):
                 desc = desc.replace("12.4", cuda)
             if base.startswith("docker-ce") and prof and not hwprofile.gpus() and not prof.get("services", {}).get("docker", {}).get("enabled", False):
                 continue
+            if base.startswith("openssh-"):
+                ver = debpkg.openssh_version(ver)
             out.append((name, ver, arch, desc, base))
-        from cowrie.commands import debpkg
 
         have = {row[0] for row in out}
         for name, ver, desc in debpkg.BASE:
             if name not in have:
+                if name.startswith("openssh-"):
+                    ver = debpkg.openssh_version(ver)
                 out.append((name, ver, "all" if name in ("adduser", "base-passwd", "bash-completion", "ca-certificates", "debconf", "lsb-release", "netbase", "python3-pip", "software-properties-common", "tzdata", "locales") else "amd64", desc, name))
                 have.add(name)
         for name, info in debpkg.installed(self.protocol).items():

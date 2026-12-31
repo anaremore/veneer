@@ -1285,3 +1285,46 @@ def test_fleet_digest_reads_the_split_log_layout(tmp_path: Path) -> None:
             "n1", "2020-01-01T00:00:00", ["127.0.0.1"], [], {"log_dir": log_dir.as_posix(), "services": []}, {})
         assert "error" not in res, res
         assert (res["ssh"]["failed"], res["beacon"]["total"]) == (4, 2), log_dir
+
+
+def test_ssh_banner_draws_a_current_build_and_pins_reproduce_old_personas(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fresh personas answer with a build the distro currently ships; a pinned
+    banner keeps a running sensor's port-22 answer, and refreshing the build
+    table moves nothing but the banner of an unpinned persona."""
+    import dataclasses
+
+    from veneer import entropy
+    from veneer.os_versions import SSH_BUILDS
+
+    for osp in ("ubuntu-22.04", "ubuntu-24.04", "debian-12"):
+        builds = SSH_BUILDS[osp]
+        assert len(builds) >= 2
+        for seed in ("a" * 32, "b" * 32, "c" * 32):
+            prof = resolve_profile(PersonaSpec(seed=seed, os_profile=osp), now=1_800_000_000)
+            assert (prof["os"]["ssh_banner"], prof["os"]["ssh_version"]) in builds
+
+    spec = PersonaSpec(seed="d" * 32, os_profile="ubuntu-22.04")
+    before = resolve_profile(spec, now=1_800_000_000)
+    monkeypatch.setitem(entropy.SSH_BUILDS, "ubuntu-22.04", (("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.99", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.99, OpenSSL 3.0.2 15 Mar 2022"),))
+    after = resolve_profile(spec, now=1_800_000_000)
+    assert after["os"]["ssh_banner"].endswith("0.99")
+    for prof in (before, after):
+        prof["os"].pop("ssh_banner")
+        prof["os"].pop("ssh_version")
+    assert before == after
+
+    old = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"
+    pinned = resolve_profile(dataclasses.replace(spec, ssh_banner=old), now=1_800_000_000)
+    assert pinned["os"]["ssh_banner"] == old
+    assert pinned["os"]["ssh_version"] == "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2 15 Mar 2022"
+
+
+def test_pinned_ssh_banner_must_belong_to_the_os(tmp_path: Path) -> None:
+    good = tmp_path / "good.yaml"
+    good.write_text('os_profile: ubuntu-22.04\nssh_banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18"\n', encoding="utf-8")
+    assert load_persona(good).ssh_banner.endswith("0.18")
+    for banner in ("SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10", "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10\\nx", "OpenSSH_8.9p1"):
+        bad = tmp_path / "bad.yaml"
+        bad.write_text(f'os_profile: ubuntu-22.04\nssh_banner: "{banner}"\n', encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_persona(bad)

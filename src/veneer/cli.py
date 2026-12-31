@@ -191,6 +191,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(f"ELF emulation:     {emulated or 'none'}")
         for reason, count in summary.elf_skipped.most_common(10):
             print(f"  {count:>5}  skipped: {reason}")
+    if summary.elf_indicators:
+        print("Indicators in binaries not emulated:")
+        for indicator, count in summary.elf_indicators.most_common(15):
+            print(f"  {count:>5}  {indicator}")
     if summary.human_sessions:
         print(f"Human-paced sessions: {summary.human_sessions}; last command before leaving:")
         for cmd, count in summary.drop_off_last.most_common(10):

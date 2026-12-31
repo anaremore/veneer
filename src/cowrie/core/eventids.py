@@ -56,6 +56,7 @@ ALL: frozenset[str] = frozenset(
         # ELF binary emulation
         "cowrie.elf.emulated",
         "cowrie.elf.skipped",
+        "cowrie.elf.analyzed",
         # Python emulator stopping short (veneer audit ranks the reasons)
         "cowrie.python.unsupported",
         # GreyNoise reputation lookups

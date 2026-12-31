@@ -92,20 +92,20 @@ def new_job(
     detached: bool,
     nproc: int,
     now: float | None = None,
+    kind: str | None = None,
+    gpus: list[int] | None = None,
 ) -> dict[str, Any]:
-    """A job record for a program started now."""
+    """A job record for a program started now.
+
+    ``kind`` is what the binary itself says it is (``elfstatic``), used when
+    the command line has no telling flags; ``gpus`` are the GPUs a GPU miner
+    takes (``free_gpus``)."""
     now = time.time() if now is None else now
     cmd = " ".join(argv)
-    kind = classify(cmd)
+    by_flags = classify(cmd)
+    kind = by_flags if by_flags != "idle" or kind is None else kind
     seed = zlib.crc32(f"{pid}\0{cmd}".encode("utf-8", "replace"))
-    if kind == "cpu-miner":
-        wanted = _flag_value(argv, _THREAD_FLAGS)
-        threads = int(wanted) if wanted and wanted.isdigit() else max(1, nproc * 3 // 4)
-        threads = max(1, min(threads, nproc))
-    elif kind == "gpu-miner":
-        threads = 12 + seed % 9
-    else:
-        threads = 2 + seed % 7
+    threads = _threads(kind, argv, nproc, seed)
     life = lifetime(argv)
     return {
         "pid": pid,
@@ -124,9 +124,53 @@ def new_job(
         "expires": now + life if life is not None else None,
         "threads": threads,
         "seed": seed,
-        # Only a GPU miner holds GPUs; 0-3 run the host's own vLLM server.
-        "gpus": [4, 5, 6, 7] if kind == "gpu-miner" else [],
+        # Only a GPU miner holds GPUs.
+        "gpus": list(gpus or ()) if kind == "gpu-miner" else [],
     }
+
+
+def _threads(kind: str, argv: list[str], nproc: int, seed: int) -> int:
+    if kind == "cpu-miner":
+        wanted = _flag_value(argv, _THREAD_FLAGS)
+        threads = int(wanted) if wanted and wanted.isdigit() else max(1, nproc * 3 // 4)
+        return max(1, min(threads, nproc))
+    if kind == "gpu-miner":
+        return 12 + seed % 9
+    return 2 + seed % 7
+
+
+def reclassify(job: dict[str, Any], kind: str | None, *, gpus: list[int], nproc: int) -> None:
+    """Make a job whose command line said nothing (``idle``) the kind its
+    binary turned out to be once ``elfstatic`` has read it."""
+    if kind is None or job.get("kind") != "idle":
+        return
+    job["kind"] = kind
+    job["threads"] = _threads(kind, list(job.get("argv") or ()), nproc, int(job.get("seed", 0)))
+    job["gpus"] = list(gpus) if kind == "gpu-miner" else []
+
+
+_DEVICE_FLAGS = ("-d", "--devices", "--device", "--cuda-devices", "--gpu-id", "--gpus", "--cuda-devices-list")
+
+
+def free_gpus(server: Any, argv: list[str]) -> list[int]:
+    """The GPUs a GPU miner started now would take: the ones it names with
+    ``-d 0,2`` / ``--devices`` if they exist, else every GPU that neither
+    the host's own vLLM server nor another job holds. Empty on a host
+    without GPUs or with none free."""
+    from cowrie.commands import nvidia_smi
+    from cowrie.shell import gpuproc
+
+    base = nvidia_smi._base_gpus()
+    present = [int(g["index"]) for g in base]
+    wanted = _flag_value(argv, _DEVICE_FLAGS)
+    if wanted is not None:
+        picked = [int(x) for x in re.split(r"[,\s]+", wanted) if x.isdigit()]
+        return [i for i in dict.fromkeys(picked) if i in present]
+    busy = gpuproc.busy_gpus(server)
+    held = set(busy) if busy is not None else {int(g["index"]) for g in base if g["util_gpu"] > 0}
+    for job in alive(server):
+        held.update(job.get("gpus") or ())
+    return [i for i in present if i not in held]
 
 
 def alive(server: Any, now: float | None = None) -> list[dict[str, Any]]:

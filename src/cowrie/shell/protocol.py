@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from twisted.conch import recvline
 from twisted.conch.insults import insults
+from twisted.internet import defer
 from twisted.internet.protocol import connectionDone
 from twisted.logger import Logger
 from twisted.protocols.policies import TimeoutMixin
@@ -49,6 +50,9 @@ def bundled_text_commands() -> list[str]:
     """Paths, relative to /, of the bundled commands that print canned
     output."""
     return list_data_files("txtcmds")
+
+
+_ELF_ANALYSIS = defer.DeferredSemaphore(1)
 
 
 class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
@@ -429,6 +433,8 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                     return False
 
                 cls = elfemu.classify_elf(raw)
+                if cls.action != "emulate":
+                    self._analyze_elf(raw, cls)
                 if cls.action == "exec_format_error":
                     self.errorWrite(
                         f"{prefix}{name}: cannot execute binary file: Exec format error\n"
@@ -597,6 +603,50 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                     return True
                 return False
 
+            def _analyze_elf(self, raw: bytes, cls: Any) -> None:
+                """Read a binary we will not emulate for what it says about
+                itself (pools, wallets, algorithms, C2 addresses), off the
+                reactor thread: log it, and make the job it runs as the kind
+                it turned out to be."""
+                import hashlib
+
+                from cowrie.shell import elfstatic
+                from cowrie.shell import jobs as jobmod
+                from twisted.internet import threads
+
+                def done(found: dict[str, Any]) -> None:
+                    self._static_kind = found["kind"]
+                    job = getattr(self, "_job", None)
+                    if job is not None:
+                        server = self.protocol.user.server
+                        jobmod.reclassify(
+                            job,
+                            found["kind"],
+                            gpus=jobmod.free_gpus(server, list(job.get("argv") or ())),
+                            nproc=procfs.cpu_count(self.fs),
+                        )
+                    if not elfstatic.has_indicators(found):
+                        return
+                    self.protocol.events.dispatch(
+                        "cowrie.elf.analyzed",
+                        "ELF indicators: %(pools)s %(wallets)s %(families)s",
+                        sha256=hashlib.sha256(raw).hexdigest(),
+                        arch=str(cls.arch),
+                        reason=str(cls.reason),
+                        **found,
+                    )
+
+                def failed(f: Any) -> None:
+                    from twisted.python import log as twisted_log
+
+                    twisted_log.err(f, "static ELF analysis failed")
+
+                # One at a time: a flood of uploads queues here instead of
+                # filling the reactor's thread pool.
+                d = _ELF_ANALYSIS.run(threads.deferToThread, elfstatic.analyze, raw)
+                d.addCallback(done)
+                d.addErrback(failed)
+
             def _start_job(self, path: str, raw: bytes, fnode: Any) -> None:
                 """Run an uploaded program as a job on the host.
 
@@ -630,6 +680,8 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                 else:
                     pid = self.pid
                 job = jobmod.new_job(
+                    kind=getattr(self, "_static_kind", None),
+                    gpus=jobmod.free_gpus(server, argv),
                     pid=pid,
                     ppid=self.ppid,
                     user=str(self.user["username"]),
@@ -646,6 +698,7 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                 if len(jobmod.alive(server)) >= 16:
                     del server.simulated_gpu_jobs[0]
                 server.simulated_gpu_jobs.append(job)
+                self._job = job
                 self.exit_code = 0
 
         return Command_scriptcmd

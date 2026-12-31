@@ -93,6 +93,43 @@ def _format_main_proc_cmd(main_cmd: list[str]) -> str:
     return " ".join(main_cmd)
 
 
+def _ib_ip() -> str:
+    """The InfiniBand address the SSH shell's `ip a` shows (cowrie.commands.netmodel.ib_ip)."""
+    seed = str(state._PROFILE.get("seed") or state._PROFILE.get("hostname") or "veneer")
+    return f"192.168.100.{11 + int(hashlib.sha256(f'{seed}:ib-ip'.encode()).hexdigest()[:12], 16) % 200}"
+
+
+def _host_process_rows() -> list[tuple[int, int, str, float, float, int, int, str, str, str, str]]:
+    """The host's own processes as the SSH shell's `ps` lists them (from the
+    compiled cmdoutput.json), so a --pid=host container sees the same PIDs."""
+    import json
+
+    runtime = state._RUNTIME_DIR
+    if runtime is None:
+        return []
+    try:
+        table = json.loads((runtime / "cmdoutput.json").read_text(encoding="utf-8"))["command"]["ps"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    rows: list[tuple[int, int, str, float, float, int, int, str, str, str, str]] = []
+    shim: int | None = None
+    api: int | None = None
+    for p in table:
+        args, pid = str(p["COMMAND"]), int(p["PID"])
+        if pid == 1:
+            ppid = 0
+        elif args.startswith("VLLM::"):
+            ppid = api or 1
+        else:
+            ppid = shim or 1
+        shim = pid if "containerd-shim" in args.split(" ", 1)[0] else None
+        if "vllm.entrypoints" in args:
+            api = pid
+        rows.append((pid, ppid, str(p["USER"]), float(p["CPU"]), float(p["MEM"]), int(p["VSZ"]), int(p["RSS"]),
+                     str(p["STAT"]), str(p["START"]), str(p["TIME"]), args))
+    return rows
+
+
 def _synthesize_ps(tokens: list[str], ctx: dict[str, Any], exec_wrapper_cmd: str) -> list[str]:
     is_busybox = bool(ctx.get("is_busybox", False))
     host_pids = ctx.get("pid_mode") == "host"
@@ -113,33 +150,37 @@ def _synthesize_ps(tokens: list[str], ctx: dict[str, Any], exec_wrapper_cmd: str
 
         boot_d = _pdate(state._DCGM_STARTED - 412)
         shim = "/usr/bin/containerd-shim-runc-v2 -namespace moby -id {} -address /run/containerd/containerd.sock"
-        procs.extend(
-            [
-                (1, 0, "root", 0.0, 0.0, 168940, 13420, "Ss", boot_d, "0:42", "/sbin/init"),
-                (2, 0, "root", 0.0, 0.0, 0, 0, "S", boot_d, "0:00", "[kthreadd]"),
-                (812, 1, "root", 0.0, 0.0, 15432, 9240, "Ss", boot_d, "0:03", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups"),
-                (1104, 1, "root", 0.1, 0.0, 2418920, 94120, "Ssl", boot_d, "12:18", "/usr/bin/containerd"),
-                (1289, 1, "root", 0.1, 0.0, 3102480, 118400, "Ssl", boot_d, "8:44", "/usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:2375 --containerd=/run/containerd/containerd.sock"),
-                (1420, 1, "root", 0.0, 0.0, 214500, 18240, "Ss", boot_d, "0:15", "/usr/bin/nvidia-persistenced --user nvidia-persistenced --no-persistence-mode --verbose"),
-                (1512, 1, "root", 0.0, 0.0, 482900, 41200, "Ssl", boot_d, "1:09", "/usr/bin/nv-fabricmanager -c /usr/share/nvidia/nvswitch/fabricmanager.cfg"),
-                (2866, 1, "root", 0.0, 0.0, 1238400, 14200, "Sl", _pdate(state._DCGM_STARTED), "0:51", shim.format(_seeded_hex("container:dcgm"))),
-                (2891, 2866, "root", 0.2, 0.0, 1284200, 82400, "Ssl", _pdate(state._DCGM_STARTED), "4:12", "/usr/local/dcgm/dcgm-exporter"),
-                (4160, 1, "root", 0.0, 0.0, 1238400, 14560, "Sl", _pdate(state._VLLM_STARTED), "0:17", shim.format(_seeded_hex("container:vllm"))),
-                (
-                    4182,
-                    4160,
-                    "root",
-                    18.4,
-                    6.2,
-                    84210400,
-                    131072000,
-                    "Ssl",
-                    _pdate(state._VLLM_STARTED),
-                    "184:20",
-                    "python3 -m vllm.entrypoints.openai.api_server " + " ".join(_vllm_args()),
-                ),
-            ]
-        )
+        host_rows = _host_process_rows()
+        if host_rows:
+            procs.extend(host_rows)
+        else:
+            procs.extend(
+                [
+                    (1, 0, "root", 0.0, 0.0, 168940, 13420, "Ss", boot_d, "0:42", "/sbin/init"),
+                    (2, 0, "root", 0.0, 0.0, 0, 0, "S", boot_d, "0:00", "[kthreadd]"),
+                    (812, 1, "root", 0.0, 0.0, 15432, 9240, "Ss", boot_d, "0:03", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups"),
+                    (1104, 1, "root", 0.1, 0.0, 2418920, 94120, "Ssl", boot_d, "12:18", "/usr/bin/containerd"),
+                    (1289, 1, "root", 0.1, 0.0, 3102480, 118400, "Ssl", boot_d, "8:44", "/usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:2375 --containerd=/run/containerd/containerd.sock"),
+                    (1420, 1, "root", 0.0, 0.0, 214500, 18240, "Ss", boot_d, "0:15", "/usr/bin/nvidia-persistenced --user nvidia-persistenced --no-persistence-mode --verbose"),
+                    (1512, 1, "root", 0.0, 0.0, 482900, 41200, "Ssl", boot_d, "1:09", "/usr/bin/nv-fabricmanager -c /usr/share/nvidia/nvswitch/fabricmanager.cfg"),
+                    (2866, 1, "root", 0.0, 0.0, 1238400, 14200, "Sl", _pdate(state._DCGM_STARTED), "0:51", shim.format(_seeded_hex("container:dcgm"))),
+                    (2891, 2866, "root", 0.2, 0.0, 1284200, 82400, "Ssl", _pdate(state._DCGM_STARTED), "4:12", "/usr/local/dcgm/dcgm-exporter"),
+                    (4160, 1, "root", 0.0, 0.0, 1238400, 14560, "Sl", _pdate(state._VLLM_STARTED), "0:17", shim.format(_seeded_hex("container:vllm"))),
+                    (
+                        4182,
+                        4160,
+                        "root",
+                        18.4,
+                        6.2,
+                        84210400,
+                        131072000,
+                        "Ssl",
+                        _pdate(state._VLLM_STARTED),
+                        "184:20",
+                        "python3 -m vllm.entrypoints.openai.api_server " + " ".join(_vllm_args()),
+                    ),
+                ]
+            )
         cpid = int(ctx.get("container_pid") or 0)
         base_pid = cpid if cpid > 5000 else 18420
         shim_pid = base_pid - 21
@@ -675,7 +716,7 @@ def _synthesize_docker_stage(
                 matched_any = True
                 continue
             if "fib_trie" in p_low:
-                out_lines.append(f"{state._PROFILE['internal_ip']}/16 192.168.100.11/24 172.17.0.1/16")
+                out_lines.append(f"{state._PROFILE['internal_ip']}/16 {_ib_ip()}/24 172.17.0.1/16")
                 matched_any = True
                 continue
             if "net/route" in p_low:
@@ -730,7 +771,7 @@ def _synthesize_docker_stage(
 
     # Fallback recon patterns for non-cat/ls commands (e.g. ip, grep on /sys/bus/pci, curl metadata)
     if "fib_trie" in low or "ip -o addr" in low or re.search(r"\bip\s+a(?:ddr)?\b", low):
-        return [f"{state._PROFILE['internal_ip']}/16 192.168.100.11/24 172.17.0.1/16"]
+        return [f"{state._PROFILE['internal_ip']}/16 {_ib_ip()}/24 172.17.0.1/16"]
     if "net/route" in low or "ip route" in low:
         pfx = state._PROFILE["subnet_prefix"]
         return [f"default via {pfx}.0.1 dev enp8s0f0np0;{pfx}.0.0/16 dev enp8s0f0np0"]

@@ -178,8 +178,15 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
             ("/proc/self/cgroup", procfs.self_cgroup),
             ("/proc/self/loginuid", procfs.self_loginuid),
             ("/proc/self/sessionid", procfs.self_sessionid),
+            ("/proc/self/environ", procfs.self_environ),
+            ("/proc/self/maps", procfs.self_maps),
+            ("/proc/self/limits", procfs.self_limits),
         ):
             self.fs.generated_files[path] = session(generate, needs_process=True)
+        self.fs.generated_files["/proc/1/cgroup"] = procfs.init_cgroup
+        self.fs.generated_files["/proc/1/environ"] = session(procfs.init_environ)
+        self.fs.generated_files["/proc/1/limits"] = session(procfs.self_limits)
+        procfs.populate_proc_links(self)
         for path, generate in (
             ("/proc/sys/kernel/hostname", procfs.kernel_hostname),
             ("/proc/sys/kernel/random/boot_id", procfs.boot_id),

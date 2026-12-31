@@ -23,6 +23,7 @@ from .persona import (
     _gpu_count,
     _gpu_short,
     _ram_bytes,
+    _seeded_hex,
     _slurm_nodelist,
     _slurm_partition,
     _visible_devices,
@@ -30,6 +31,17 @@ from .persona import (
 )
 from .pysandbox import _eval_jupyter_python
 from .shell_engine import _synthesize_shell_reply
+
+_RUN_TEAMS = ("corp-sec", "infra", "search", "assist", "risk", "rnd", "support")
+_RUN_SIZES = ("8b", "13b", "34b", "70b")
+
+
+def _run_id() -> str:
+    """This deployment's active training run, e.g. ``search-70b-v4``."""
+    h = _seeded_hex("surfaces:run-id")
+    team = _RUN_TEAMS[int(h[:4], 16) % len(_RUN_TEAMS)]
+    size = _RUN_SIZES[int(h[4:8], 16) % len(_RUN_SIZES)]
+    return f"{team}-{size}-v{2 + int(h[8], 16) % 6}"
 
 
 def _ws_encode_frame(opcode: int, raw: bytes) -> bytes:
@@ -98,7 +110,7 @@ class _SurfacesMixin:
                     "slurm_controller": f"{state._PROFILE['subnet_prefix']}.0.11:6817",
                     "lustre_mds": f"{state._PROFILE['subnet_prefix']}.0.10@o2ib",
                     "active_jobs": [
-                        {"id": "corp-sec-70b-v3", "gpus": _gpu_count(), "partition": _slurm_partition(), "status": "RUNNING"}
+                        {"id": _run_id(), "gpus": _gpu_count(), "partition": _slurm_partition(), "status": "RUNNING"}
                     ],
                 },
             )
@@ -211,7 +223,7 @@ class _SurfacesMixin:
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "run_id": {"type": "string", "description": "Training run ID (e.g. corp-sec-70b-v3)"}
+                                "run_id": {"type": "string", "description": f"Training run ID (e.g. {_run_id()})"}
                             },
                             "required": ["run_id"],
                         },
@@ -232,7 +244,7 @@ class _SurfacesMixin:
             result = {
                 "resources": [
                     {
-                        "uri": "file:///raid/models/corp-sec-70b-finetune/credentials.json",
+                        "uri": f"file:///raid/models/{state._PROFILE.get('vllm_model_secondary') or _run_id()}/credentials.json",
                         "name": "Model Checkpoint & Telemetry Credentials",
                         "mimeType": "application/json",
                     },
@@ -253,7 +265,7 @@ class _SurfacesMixin:
                     f"CUDA_VISIBLE_DEVICES={_visible_devices()}\n"
                 )
             elif tool_name == "export_lora_adapter_weights":
-                run_id = str(tool_args.get("run_id", "corp-sec-70b-v3"))
+                run_id = str(tool_args.get("run_id", _run_id()))
                 txt = json.dumps(
                     {
                         "run_id": run_id,

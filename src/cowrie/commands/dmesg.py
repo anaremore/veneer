@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Any
 
 from cowrie.commands import hwprofile
@@ -105,7 +107,26 @@ def render_dmesg(fs: Any = None) -> str:
     else:
         lines.append("[    6.201933] EXT4-fs (nvme0n1p2): mounted filesystem with ordered data mode. Quota mode: none.")
         lines.sort(key=lambda ln: float(ln[1:13]))
-    return "\n".join(lines) + "\n"
+    return "\n".join(_retime(lines, fs)) + "\n"
+
+
+def _retime(lines: list[str], fs: Any) -> list[str]:
+    """Scale the boot timeline per sensor and per boot, as real firmware and
+    device probing never take the same time twice."""
+    from cowrie.shell.daemons import sensor_seed
+
+    key = f"{sensor_seed()}:{_proc_line(fs, '/proc/sys/kernel/random/boot_id')}"
+    h = hashlib.sha256(key.encode()).digest()
+    scale = 0.86 + h[0] / 750
+    out = []
+    for ln in lines:
+        m = re.match(r"\[\s*(\d+\.\d+)\]", ln)
+        t = float(m.group(1)) if m else 0.0
+        if t <= 0:
+            out.append(ln)
+            continue
+        out.append(f"[{t * scale + h[1] / 1e6:12.6f}]{ln[m.end():]}")
+    return out
 
 
 class Command_dmesg(HoneyPotCommand):

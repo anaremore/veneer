@@ -40,10 +40,10 @@ Scanners (Shodan, Censys, Masscan, and botnet pre-checks) classify SSH honeypots
 
 Veneer locks the SSH banner (`ssh.cfg` `version`), kernel version (`uname -a`, `/proc/version`), and `/etc/os-release` to the same `os_profile`:
 
-- `ubuntu-22.04` → OpenSSH `8.9p1 Ubuntu-3ubuntu0.10` or `.11` + Linux `5.15.0-*` / `6.8.0-45-generic`
-- `ubuntu-24.04` → OpenSSH `9.6p1 Ubuntu-3ubuntu13.5` or `.8` + Linux `6.8.0-*`
-- `debian-12` → OpenSSH `9.2p1 Debian-2+deb12u3` or `u4` + Linux `6.1.0-*`
+- `ubuntu-22.04`, `ubuntu-24.04`, `debian-12` → a recent distro OpenSSH build and kernel drawn per seed from `src/veneer/os_versions.py` (refreshed weekly by `.github/workflows/refresh-os-versions.yml`), with the real `uname -v` builder/compiler strings; `deploy/install-systemd.sh` pins both in `persona.yaml` so a running sensor never changes them on upgrade
 - `rocky-9` → OpenSSH `8.7` + Linux `5.14.0-427.*.el9_4.x86_64`
+
+**No pre-auth banner.** Stock OpenSSH ships `Banner none`, so Veneer sends `SSH_MSG_USERAUTH_BANNER` only when the decoy `/etc/ssh/sshd_config` has a `Banner <path>` directive (the generated one does not). An unconditional `/etc/issue.net` marked every sensor to banner grabbers.
 
 Never manually edit `runtime/ssh.cfg` to put an Ubuntu SSH banner on a `debian-12` or `rocky-9` persona. Always change `os_profile` in `persona.yaml` and re-run `veneer build && veneer verify`.
 
@@ -76,6 +76,15 @@ Static process tables and shared decoy files in an open-source repo are easy pos
 - **CPU-scaled PIDs**: User-space daemon PIDs begin above the kernel-thread PID range for the persona's `total_vcpus` and advance with per-seed jitter so no two sensors share PID layouts.
 - **Boot-relative `START` & lifetime `TIME`**: Boot daemons derive their `START` column (`HH:MM`, `MmmDD`, or `YYYY`) from `os.boot_offset`; user-started workloads (vLLM, Ray, Jupyter, Ollama, MCP, `tmux`) start later than boot; cumulative `TIME` scales with each process's CPU% and elapsed lifetime.
 - **OS & hardware gating**: Daemons match `os_profile` (`systemd-resolved`/`snapd`/`unattended-upgrades` on Ubuntu, `chronyd`/`auditd`/`firewalld`/`tuned` on Rocky 9, minimal set on Debian 12). GPU and AI processes (`nvidia-persistenced`, `nv-fabricmanager`, `nv-hostengine`, `dcgm-exporter`, `dockerd`, vLLM workers, Ray, Ollama) appear *only* when the corresponding hardware or service is enabled.
+
+### One Answer per Fact, Different on Every Sensor
+
+Tell-hunting operators cross-check tools against each other and compare sensors. Every value below has a single source and is seeded per sensor:
+
+- **Daemon PIDs and listeners** (`src/cowrie/shell/daemons.py`): `ps`, `netstat`, `lsof`, `systemctl status`, `/run/*.pid` and the beacon's `ps` read the same process table. A listener appears only while its daemon runs, so killing vLLM drops `:8000`.
+- **Network identity** (`src/cowrie/commands/netmodel.py`): `ip`, `ifconfig`, `ibstat`, `netstat -r` and the beacon share one NIC list; the MAC, docker0 MAC, IB GUIDs and IB address, and interface counters (which grow with uptime) are seeded.
+- **Content and timing**: synthesized ELF bytes (sizes stay real), dmesg timings (per sensor and per boot), `docker images` build dates, `docker logs dcgm-exporter`, `last` history, the dpkg file count, `ulimit -u` and `/proc/self/limits` (from RAM), Jupyter file names and sizes, and the MCP training run id. The emulator's `/dev/urandom`, `AT_RANDOM` and `getrandom` return fresh random bytes.
+- **Container-escape checks**: `/proc/1/cgroup` is `0::/init.scope`, `/proc/{self,1}/ns/*` link to the initial namespaces, `/proc/self/{maps,environ,limits,fd}` are populated, `/proc/self/exe` is `/usr/bin/bash`, and `boot_id` changes when the instance reboots.
 
 ### Seed-Generated Decoys (`src/veneer/decoys.py`) & `--decoys` Overlay
 

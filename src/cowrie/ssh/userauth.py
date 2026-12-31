@@ -72,19 +72,21 @@ class HoneyPotSSHUserAuthServer(userauth.SSHUserAuthServer):
 
     def sendBanner(self):
         """
-        This is the pre-login banner. The post-login banner is the MOTD file
-        Display contents of <honeyfs>/etc/issue.net
+        The pre-login banner, sent only when the host's sshd_config asks for
+        one with ``Banner <path>``. Stock OpenSSH sends none (``Banner none``
+        is the default), so an unconditional /etc/issue.net would mark every
+        sensor to any client or banner-grabbing scanner.
         """
         if self.bannerSent:
             return
         self.bannerSent = True
 
+        path = self._configured_banner()
+        if not path:
+            return
         try:
-            banner = read_honeyfs_bytes("etc/issue.net").decode(
-                "utf-8", errors="replace"
-            )
-        except FileNotFoundError:
-            self._log.failure("ERROR: Failed to load /etc/issue.net")
+            banner = read_honeyfs_bytes(path.lstrip("/")).decode("utf-8", errors="replace")
+        except (FileNotFoundError, OSError, ValueError):
             return
 
         if not banner or not banner.strip():
@@ -94,6 +96,20 @@ class HoneyPotSSHUserAuthServer(userauth.SSHUserAuthServer):
             self.transport.sendPacket(
                 userauth.MSG_USERAUTH_BANNER, NS(banner) + NS(b"")
             )
+
+    @staticmethod
+    def _configured_banner() -> str | None:
+        """The path of sshd_config's first ``Banner`` directive, or None for
+        none / absent (sshd uses the first value it reads for a keyword)."""
+        try:
+            text = read_honeyfs_bytes("etc/ssh/sshd_config").decode("utf-8", errors="replace")
+        except (FileNotFoundError, OSError, ValueError):
+            return None
+        for line in text.splitlines():
+            parts = line.split("#", 1)[0].split()
+            if len(parts) >= 2 and parts[0].lower() == "banner":
+                return None if parts[1].lower() == "none" else parts[1]
+        return None
 
     def ssh_USERAUTH_REQUEST(self, packet: bytes) -> Any:
         """

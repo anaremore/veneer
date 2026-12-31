@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 
 from cowrie.core.node_profile import (
@@ -80,7 +81,12 @@ class Command_last(HoneyPotCommand):
             prof = veneer_profile()
             os_id = str(prof.get("os", {}).get("id", "ubuntu")).lower()
             ops_user = "ubuntu" if (not prof or os_id == "ubuntu") else admin_user
-            for uname, tty, host, age_s, dur_s in self._HISTORICAL_SESSIONS:
+            seed = str(prof.get("seed") or prof.get("hostname") or "")
+            for i, (uname, tty, host, age_s, dur_s) in enumerate(self._HISTORICAL_SESSIONS):
+                # Per-sensor jitter (0.75x-1.25x) keeps the order but not the fleet-wide offsets.
+                j = hashlib.sha256(f"{seed}:last:{i}".encode()).digest()
+                age_s = int(age_s * (0.75 + j[0] / 510)) + j[1] * 7
+                dur_s = int(dur_s * (0.6 + j[2] / 320))
                 uname = admin_user if uname == "admin" else (ops_user if uname == "ops" else uname)
                 host = bastion1 if host == "bastion1" else bastion2
                 start_ts = self.protocol.logintime - age_s

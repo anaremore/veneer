@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from cowrie.commands import hwprofile
+from cowrie.commands import hwprofile, netmodel
 from cowrie.shell.command import HoneyPotCommand
 
 commands: dict[str, Any] = {}
@@ -23,7 +23,7 @@ class Command_ibstat(HoneyPotCommand):
                 "\tNumber of ports: 1\n"
                 "\tFirmware version: 28.41.1000\n"
                 "\tHardware version: 0\n"
-                f"\tNode GUID: 0xb8cef603004a91{10 + i:02x}\n"
+                f"\tNode GUID: 0x{netmodel.ib_guid(i)}\n"
                 "\tPort 1:\n"
                 "\t\tState: Active\n"
                 "\t\tPhysical state: LinkUp\n"

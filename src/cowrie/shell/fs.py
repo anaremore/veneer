@@ -1155,7 +1155,9 @@ class HoneyPotFilesystem:
             if node is None:
                 raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
         target: str = node[A_TARGET] or ""
-        if target.startswith("/"):
+        # Absolute targets, and the kernel's anonymous ones (net:[4026531840],
+        # pipe:[81234]) under /proc, read back as written.
+        if target.startswith("/") or ":[" in target:
             return target
         absolute = "/" + target
         linkdir = posixpath.dirname(path) or "/"

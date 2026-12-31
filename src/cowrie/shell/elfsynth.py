@@ -232,6 +232,15 @@ def synthesize(path: str, size: int, arch: str) -> bytes | None:
     return image
 
 
+def _sensor_seed() -> str:
+    try:
+        from cowrie.core.node_profile import veneer_profile
+
+        return str(veneer_profile().get("seed") or "")
+    except Exception:
+        return ""
+
+
 def _remember(key: tuple[str, int, str], image: bytes) -> None:
     global _cache_size
     if len(image) > _CACHE_BYTES // 4:
@@ -251,7 +260,9 @@ def _build(path: str, size: int, spec: tuple[int, str, int]) -> bytes:
     machine, interp, page = spec
     name = posixpath.basename(path)
     library = SHARED_LIBRARY.search(name) is not None
-    seed = hashlib.sha256(f"{path}\0{size}".encode("utf-8", "replace")).digest()
+    # The sensor's seed goes in too: an image computable from the public repo
+    # alone would hand anyone a "known honeypot" hash for sha256sum to match.
+    seed = hashlib.sha256(f"{_sensor_seed()}\0{path}\0{size}".encode("utf-8", "replace")).digest()
     rng = random.Random(seed)
     build_id = hashlib.sha1(b"build-id" + seed).digest()
 

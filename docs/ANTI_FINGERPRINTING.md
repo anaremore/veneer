@@ -174,7 +174,7 @@ Run `veneer audit` weekly (or automate it alongside `scripts/fleet_digest.py`):
 
 ```bash
 veneer audit \
-  --log /opt/veneer/data/log/cowrie.json /opt/veneer/data/log/beacon.jsonl \
+  --log /opt/veneer/data/ssh/log/cowrie.json /opt/veneer/data/beacon/log/beacon.jsonl \
   --canaries /opt/veneer/runtime/canaries.json
 ```
 
@@ -184,5 +184,9 @@ veneer audit \
    - Indicates an attacker read a decoy credential file (`.aws/credentials`, `.env`, etc.) and actively referenced or exfiltrated the token. Prioritize full session replay (`data/tty/`) and payload triage (`data/downloads/`).
 2. **Top Failed Commands (`cowrie.command.failed`)**:
    - Repeated `command not found` errors for standard Linux or GPU utilities (e.g., `lshw`, `numactl`, `ibstat`, `nvcc`) reveal where attackers hit the boundary of emulation. Add realistic static outputs to `txtcmds/` or open a PR to improve command coverage.
-3. **Session Drop-Off Patterns**:
-   - If human operators consistently disconnect immediately after running a specific enumeration one-liner, inspect that command's output against a real machine running the same `os_profile`.
+3. **Python emulation stopped at (`cowrie.python.unsupported`)**:
+   - The in-process Python emulator stops quietly (exit 0, output so far kept) when a script needs something it does not implement; each stop is logged with the reason, line and source line. The most common reasons are what to implement next. Stops over and over at the same line of one script mean one actor is hitting that wall.
+4. **ELF emulation (`cowrie.elf.emulated` / `cowrie.elf.skipped`)**:
+   - Emulation outcomes by status, and why uploaded binaries were not emulated (`dynamic_elf`, `too_large`, `heavy_runtime`, ...). Skipped binaries run as simulated jobs; their samples are in `data/downloads/` for offline analysis.
+5. **Human-paced sessions: last command before leaving**:
+   - Sessions with at least three commands and a median gap of 1.5 s or more between them (bots fire back to back), ranked by the command they ended on, with the last three commands as an example. If people keep leaving right after one command, compare its output with a real machine running the same `os_profile`.

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import collections
+import datetime
+import itertools
 import json
+import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,6 +21,54 @@ class AuditSummary:
     canary_hits: list[dict[str, Any]] = field(default_factory=list)
     captured_files: int = 0
     missing_paths: list[Path] = field(default_factory=list)
+    # Where the emulation stops short: what to build next.
+    python_unsupported: collections.Counter[str] = field(default_factory=collections.Counter)
+    python_snippets: dict[str, str] = field(default_factory=dict)
+    elf_skipped: collections.Counter[str] = field(default_factory=collections.Counter)
+    elf_emulated: collections.Counter[str] = field(default_factory=collections.Counter)
+    # Human-paced sessions: the command each ended on, and the last few before it.
+    human_sessions: int = 0
+    drop_off_last: collections.Counter[str] = field(default_factory=collections.Counter)
+    drop_off_tails: dict[str, list[str]] = field(default_factory=dict)
+
+
+# A session counts as human-paced when it ran at least this many commands with
+# a median gap between them of at least this many seconds (bots fire theirs
+# back to back).
+HUMAN_MIN_COMMANDS = 3
+HUMAN_MEDIAN_GAP_S = 1.5
+TAIL_LEN = 3
+
+
+def _ts(ev: dict[str, Any]) -> float | None:
+    raw = ev.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _first_word(cmd: str) -> str:
+    words = cmd.split()
+    return words[0].rsplit("/", 1)[-1] if words else ""
+
+
+def _finish_sessions(summary: AuditSummary, sessions: dict[str, list[tuple[float, str]]]) -> None:
+    for cmds in sessions.values():
+        if len(cmds) < HUMAN_MIN_COMMANDS:
+            continue
+        cmds.sort(key=lambda c: c[0])
+        gaps = [b[0] - a[0] for a, b in itertools.pairwise(cmds)]
+        if statistics.median(gaps) < HUMAN_MEDIAN_GAP_S:
+            continue
+        summary.human_sessions += 1
+        last = _first_word(cmds[-1][1])
+        if not last:
+            continue
+        summary.drop_off_last[last] += 1
+        summary.drop_off_tails.setdefault(last, [c[1][:120] for c in cmds[-TAIL_LEN:]])
 
 
 def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> AuditSummary:
@@ -46,6 +97,7 @@ def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> Audi
             if isinstance(token, str) and token:
                 canary_tokens[token] = name
 
+    sessions: dict[str, list[tuple[float, str]]] = collections.defaultdict(list)
     for path in log_paths:
         if not path.is_file():
             summary.missing_paths.append(path)
@@ -76,6 +128,19 @@ def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> Audi
                         summary.failed_commands[cmd.split()[0]] += 1
                 elif eventid in ("cowrie.session.file_download", "cowrie.session.file_upload"):
                     summary.captured_files += 1
+                elif eventid == "cowrie.python.unsupported":
+                    reason = str(ev.get("reason") or "unsupported")
+                    summary.python_unsupported[reason] += 1
+                    summary.python_snippets.setdefault(reason, str(ev.get("snippet") or "")[:120])
+                elif eventid == "cowrie.elf.skipped":
+                    summary.elf_skipped[str(ev.get("reason") or "unknown")] += 1
+                elif eventid == "cowrie.elf.emulated":
+                    summary.elf_emulated[str(ev.get("status") or "unknown")] += 1
+                elif eventid == "cowrie.command.input":
+                    sid, ts = ev.get("session"), _ts(ev)
+                    cmd = str(ev.get("input", "")).strip()
+                    if isinstance(sid, str) and ts is not None and cmd:
+                        sessions[sid].append((ts, cmd))
 
                 if canary_tokens:
                     serialized = json.dumps(ev)
@@ -90,4 +155,5 @@ def audit_logs(log_paths: list[Path], canaries_path: Path | None = None) -> Audi
                                 }
                             )
 
+    _finish_sessions(summary, sessions)
     return summary

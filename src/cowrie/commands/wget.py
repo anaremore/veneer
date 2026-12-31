@@ -119,7 +119,7 @@ class Command_wget(HoneyPotCommand):
     proglen: int = 0
     stalled: bool = False  # the artifact ended the transfer before it finished
     wget_version: str = (
-        "1.25.0"  # GNU wget version used in --help and User-Agent header
+        "1.21.2"  # jammy's wget, as dpkg reports it; --help, --version, User-Agent
     )
     url: bytes
     host: str
@@ -178,6 +178,38 @@ class Command_wget(HoneyPotCommand):
     @inlineCallbacks
     def start(self):
         url: str
+        if self.args and self.args[0] in ("-V", "--version"):
+            self.write(
+                f"GNU Wget {self.wget_version} built on linux-gnu.\n\n"
+                "-cares +digest -gpgme +https +ipv6 +iri +large-file -metalink +nls \n"
+                "+ntlm +opie +psl +ssl/openssl \n\n"
+                "Wgetrc: \n    /etc/wgetrc (system)\n"
+                "Locale: \n    /usr/share/locale \n"
+                "Compile: \n    gcc -DHAVE_CONFIG_H -DSYSTEM_WGETRC=\"/etc/wgetrc\" \n"
+                "    -DLOCALEDIR=\"/usr/share/locale\" -I. -I../../src -I../lib \n"
+                "    -I../../lib -Wdate-time -D_FORTIFY_SOURCE=2 -DHAVE_LIBSSL -DNDEBUG \n"
+                "    -g -O2 -ffile-prefix-map=/build/wget-ZiMdo0/wget-1.21.2=. \n"
+                "    -flto=auto -ffat-lto-objects -flto=auto -ffat-lto-objects \n"
+                "    -fstack-protector-strong -Wformat -Werror=format-security \n"
+                "    -DNO_SSLv2 -D_FILE_OFFSET_BITS=64 -g -Wall \n"
+                "Link: \n    gcc -DHAVE_LIBSSL -DNDEBUG -g -O2 \n"
+                "    -ffile-prefix-map=/build/wget-ZiMdo0/wget-1.21.2=. -flto=auto \n"
+                "    -ffat-lto-objects -flto=auto -ffat-lto-objects \n"
+                "    -fstack-protector-strong -Wformat -Werror=format-security \n"
+                "    -DNO_SSLv2 -D_FILE_OFFSET_BITS=64 -g -Wall -Wl,-Bsymbolic-functions \n"
+                "    -flto=auto -ffat-lto-objects -flto=auto -Wl,-z,relro -Wl,-z,now \n"
+                "    -lpcre2-8 -luuid -lidn2 -lssl -lcrypto -lpsl -lz ftp-opie.o \n"
+                "    openssl.o http-ntlm.o ../lib/libgnu.a \n\n"
+                "Copyright (C) 2015 Free Software Foundation, Inc.\n"
+                "License GPLv3+: GNU GPL version 3 or later\n"
+                "<http://www.gnu.org/licenses/gpl.html>.\n"
+                "This is free software: you are free to change and redistribute it.\n"
+                "There is NO WARRANTY, to the extent permitted by law.\n\n"
+                "Originally written by Hrvoje Niksic <hniksic@xemacs.org>.\n"
+                "Please send bug reports and questions to <bug-wget@gnu.org>.\n"
+            )
+            self.exit()
+            return
         try:
             optlist, args = getopt.gnu_getopt(
                 self.args,

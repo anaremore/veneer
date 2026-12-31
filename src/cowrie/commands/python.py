@@ -93,7 +93,7 @@ class Command_python(HoneyPotCommand):
         elif "sys.version" in code:
             self.write("3.10.12 (main, Sep 11 2024, 15:47:36) [GCC 11.4.0]\n")
         else:
-            self._eval_safe_prints(code)
+            self._interpret(code, "<string>", ["-c"], self.input_data)
 
     @staticmethod
     def _safe_eval_node(node: ast.AST) -> Any:
@@ -318,39 +318,49 @@ class Command_python(HoneyPotCommand):
         for line in output:
             self.write(line + "\n")
 
+    def _prog(self) -> str:
+        argv0 = getattr(getattr(self, "pp", None), "argv0", None) or "python3"
+        return str(argv0).rsplit("/", 1)[-1]
+
+    def _interpret(self, source: str, filename: str, argv: list[str], stdin: bytes | None) -> None:
+        from cowrie.commands import pyinterp
+
+        self.exit_code = pyinterp.run_program(self, source, filename, argv, stdin)
+
+    def _run_code(self, code: str, argv: list[str]) -> None:
+        """`python3 -c CODE`: the torch probes keep their persona answers,
+        everything else goes through the interpreter."""
+        if "torch" in code:
+            self._run_inline_code(code)
+            return
+        self._interpret(code, "<string>", argv, self.input_data)
+
     def start(self) -> None:
         try:
-            opts, args = getopt.gnu_getopt(
-                self.args, "BdEhiORsStuvVx3c:m:Q:W:", ["help", "version"]
+            # Options stop at the script name (or -c/-m), as CPython's do.
+            opts, args = getopt.getopt(
+                self.args, "bBdEhiIOqRsStuvVx3c:m:Q:W:X:", ["help", "version"]
             )
         except getopt.GetoptError as err:
-            self.write(f"Unknown option: -{err.opt}\n")
-            self.write(
-                "usage: python [option] ... [-c cmd | -m mod | file | -] [arg] ... \n"
+            self.errorWrite(f"Unknown option: -{err.opt}\n")
+            self.errorWrite(
+                f"usage: {self._prog()} [option] ... [-c cmd | -m mod | file | -] [arg] ...\n"
             )
-            self.write("Try `python -h' for more information.\n")
+            self.errorWrite(f"Try `{self._prog()} -h' for more information.\n")
+            self.exit_code = 2
             self.exit()
             return
 
-        # Parse options
         for o, _a in opts:
-            if o in "-V":
+            if o in ("-V", "--version"):
                 self.version()
                 self.exit()
                 return
-            elif o in "--help":
+            if o in ("-h", "--help"):
                 self.help()
                 self.exit()
                 return
-            elif o in "-h":
-                self.help()
-                self.exit()
-                return
-            elif o in "--version":
-                self.version()
-                self.exit()
-                return
-            elif o == "-c":
+            if o == "-c":
                 if (
                     ("stdin" in _a or "memfd_create" in _a)
                     and self.input_data is None
@@ -359,24 +369,52 @@ class Command_python(HoneyPotCommand):
                     # Keep the exec channel open until EOF so streamed binaries
                     # (e.g. memfd_create ELF loaders) are captured in full.
                     self._pending_code = _a
+                    self._pending_argv = ["-c", *args]
                     return
-                self._run_inline_code(_a)
+                self._run_code(_a, ["-c", *args])
+                self.exit()
+                return
+            if o == "-m":
                 self.exit()
                 return
 
-        for value in args:
+        if args and args[0] != "-":
+            value = args[0]
             sourcefile = self.fs.resolve_path(value, self.cwd)
-
-            if self.fs.exists(sourcefile) or value == "-":
-                self.exit()
-            else:
-                self.write(
-                    f"python: can't open file '{value}': [Errno 2] No such file or directory\n"
+            if not self.fs.exists(sourcefile):
+                self.errorWrite(
+                    f"{self._prog()}: can't open file '{sourcefile}': [Errno 2] No such file or directory\n"
                 )
-                self.exit()
+                self.exit_code = 2
+            elif self.fs.isdir(sourcefile):
+                self.errorWrite(f"{self._prog()}: can't find '__main__' module in '{value}'\n")
+                self.exit_code = 1
+            else:
+                try:
+                    raw = self.fs.file_contents(sourcefile)
+                except Exception:
+                    raw = b""
+                if not self.fs.is_readable(sourcefile, self.user["uid"], self.user["gid"]):
+                    self.errorWrite(
+                        f"{self._prog()}: can't open file '{sourcefile}': [Errno 13] Permission denied\n"
+                    )
+                    self.exit_code = 2
+                elif b"\x00" in raw[:65536]:
+                    self.errorWrite("SyntaxError: source code cannot contain null bytes\n")
+                    self.exit_code = 1
+                else:
+                    self._interpret(raw.decode("utf-8", "replace"), value, list(args), self.input_data)
+            self.exit()
+            return
 
-        if not len(self.args):
-            pass
+        if self.input_data is not None:
+            # `python3 -` or a pipe/heredoc into python3: the program is stdin.
+            self._interpret(self.input_data.decode("utf-8", "replace"), "<stdin>", ["-" if args else "", *args[1:]], b"")
+            self.exit()
+            return
+        if args:
+            self.exit()
+            return
 
     def lineReceived(self, line: str) -> None:
         self.protocol.events.dispatch(
@@ -390,7 +428,7 @@ class Command_python(HoneyPotCommand):
         pending = getattr(self, "_pending_code", None)
         if pending:
             self._pending_code = None
-            self._run_inline_code(pending)
+            self._run_code(pending, getattr(self, "_pending_argv", ["-c"]))
         self.exit()
 
 

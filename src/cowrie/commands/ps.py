@@ -188,6 +188,11 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
     except Exception:
         boot = now - 86400 * 7
 
+    from cowrie.shell import instance_state
+
+    rebooted = instance_state.boot_override(server) is not None and boot >= (
+        instance_state.boot_override(server) or 0
+    )
     rows: list[dict[str, Any]] = []
     # Parent links the flat process list implies: a containerd shim parents the
     # process listed right after it, and vLLM's TP workers are children of the
@@ -227,10 +232,21 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
                 "start": str(p["START"]),
                 "started": _start_epoch(str(p["START"]), pid, boot, now),
                 "seconds": seconds,
+                "_cpu": cpu,
                 "comm": _comm_for(args),
                 "args": args,
             }
         )
+    if rebooted:
+        # Everything in the persona's list came up with the reboot: services
+        # in boot order, user workloads a little later.
+        for r in rows:
+            late = 0.0 if r["user"] == "root" or r["pid"] < 3000 else 60.0 + (r["pid"] % 97)
+            r["started"] = min(boot + (r["pid"] % 4099) * 0.004 + late, now)
+            r["start"] = jobmod.start_time(r["started"], now)
+            r["seconds"] = r["_cpu"] / 100 * max(now - r["started"], 0)
+    for r in rows:
+        r.pop("_cpu", None)
     init_start = next((r["start"] for r in rows if r["pid"] == 1), None)
     if init_start is None and rows:
         init_start = min(rows, key=lambda r: r["pid"])["start"]
@@ -238,7 +254,9 @@ def process_table(command: HoneyPotCommand) -> list[dict[str, Any]]:
     # boot clock, so ps never shows a kernel thread older than PID 1.
     init_started = next((r["started"] for r in rows if r["pid"] == 1), boot)
     rows.extend(_kernel_threads(nproc, {r["pid"] for r in rows}, init_start or "Nov02", init_started))
-    killed = getattr(server, "killed_pids", None) or set()
+    from cowrie.shell import gpuproc
+
+    killed = gpuproc.killed(server)
     if killed:
         rows = [r for r in rows if r["pid"] not in killed]
 
@@ -667,17 +685,21 @@ class Command_kill(HoneyPotCommand):
             elif int(self.user.get("uid", 0)) != 0:
                 self.errorWrite(f"{self.shell.error_prefix()}kill: ({pid}) - Operation not permitted\n")
                 self.exit_code = 1
+            elif pid == 1 and signal.upper().removeprefix("SIG") in ("INT", "2"):
+                # SIGINT to systemd is Ctrl-Alt-Del: ctrl-alt-del.target reboots.
+                from cowrie.commands.shutdown import take_down
+
+                take_down(self.protocol, delay=0.5)
             elif pid > 2 and signal not in ("0", "CONT", "SIGCONT", "18"):
                 kill_host_process(server, pid)
 
 
 def kill_host_process(server: Any, pid: int) -> None:
-    """Root killed one of the host's own processes: it is gone from now on."""
-    killed = getattr(server, "killed_pids", None)
-    if not isinstance(killed, set):
-        killed = set()
-        server.killed_pids = killed
-    killed.add(pid)
+    """Root killed one of the host's own processes: it is gone until the
+    next reboot (vLLM's processes go down together)."""
+    from cowrie.shell import gpuproc
+
+    gpuproc.kill(server, pid)
 
 
 commands["/bin/ps"] = Command_ps

@@ -69,11 +69,14 @@ def sh():
         (rb"find /etc -regex '\(a*\)*b'", b"Regular expression too big"),
         (b"seq 1e4000 1e4000", b"invalid floating point argument"),
         (b"seq 1e800000", b"invalid floating point argument"),
-        # The print() evaluator refuses oversized results and %-formatting.
+        # The interpreter refuses oversized results: huge ints stop quietly,
+        # huge strings fail as an exhausted CPython would, and %-formatting
+        # with a giant width is refused while ordinary formatting works.
         (b"python3 -c 'print(9**9**9)'", b""),
-        (b"python3 -c 'print(\"a\"*10**9)'", b""),
+        (b"python3 -c 'print(\"a\"*10**9)'", b"MemoryError"),
         (b"python3 -c 'print((2**4000)*(2**4000))'", b""),
-        (b"python3 -c 'print(\"%s\" % 1)'", b""),
+        (b"python3 -c 'print(\"%999999999s\" % 1)'", b""),
+        (b"python3 -c 'print(\"%s\" % 1)'", b"1\n"),
     ],
 )
 def test_bounded_inputs_finish_quickly_and_small(sh, line, expected) -> None:

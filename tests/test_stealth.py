@@ -911,10 +911,11 @@ print("@@JSON@@" + json.dumps({"commands": out}))
 """
 
 
-def test_ps_and_docker_follow_generated_process_table(beacon: Any, tmp_path: Path) -> None:
+@pytest.mark.parametrize("seed", ["e" * 32, "1" * 32])  # vLLM on the host / in a container
+def test_ps_and_docker_follow_generated_process_table(beacon: Any, tmp_path: Path, seed: str) -> None:
     from veneer.procs import render_cmdoutput
 
-    path, prof = _write_profile(tmp_path, "dgx-h100-8x", "e" * 32)
+    path, prof = _write_profile(tmp_path, "dgx-h100-8x", seed)
     vllm = prof["services"]["vllm"]
     assert vllm["enabled"]
     cmdout = render_cmdoutput(prof)
@@ -944,13 +945,19 @@ def test_ps_and_docker_follow_generated_process_table(beacon: Any, tmp_path: Pat
     assert f"tensor_parallel_size={vllm['tensor_parallel_size']}," in logs
     if vllm["model_path"] != "/raid/models/Llama-3.1-70B-Instruct":
         assert "Llama-3.1-70B-Instruct" not in logs
-    inspect = json.loads(out[f"docker inspect {container}"])
-    assert inspect[0]["State"]["Pid"] == int(api["PID"])
-
-    # The Docker API reports the same objects as the CLI, and no fleet-wide constants.
+    in_docker = any("containerd-shim" in p["COMMAND"] for p in table)
     beacon.load_profile_file(path)
     api_ctrs = {c["Names"][0]: c["Id"] for c in _serve_get_json(beacon, "DockerAPIHandler", "/containers/json")}
-    assert inspect[0]["Id"] == api_ctrs[f"/{container}"]
+    if in_docker:
+        inspect = json.loads(out[f"docker inspect {container}"])
+        assert inspect[0]["State"]["Pid"] == int(api["PID"])
+        # The Docker API reports the same objects as the CLI, and no fleet-wide constants.
+        assert inspect[0]["Id"] == api_ctrs[f"/{container}"]
+    else:
+        # vLLM runs on the host: neither the CLI nor the API shows a container for it.
+        assert out[f"docker inspect {container}"].startswith("[]")
+        assert container not in out["docker ps"].split()
+        assert f"/{container}" not in api_ctrs
     assert all(cid[:12] in out["docker ps"] for cid in api_ctrs.values())
     for img in _serve_get_json(beacon, "DockerAPIHandler", "/images/json"):
         assert img["Id"].removeprefix("sha256:")[:12] in out["docker images"]

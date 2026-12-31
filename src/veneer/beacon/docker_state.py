@@ -361,12 +361,20 @@ def _resolve_image(ref: str) -> dict[str, Any] | None:
 
 
 def _builtin_containers() -> list[dict[str, Any]]:
+    builtins = _all_builtin_containers()
+    if state._PROFILE.get("vllm_in_docker") is False:
+        # vLLM runs on the host in this persona's process table: no container.
+        builtins = [b for b in builtins if b["Id"] != _seeded_hex("container:vllm")]
+    return builtins
+
+
+def _all_builtin_containers() -> list[dict[str, Any]]:
     return [
         {
             "Id": _seeded_hex("container:vllm"),
             "Name": f"/{state._PROFILE['vllm_container']}",
             "Created": _utc_now_iso(state._VLLM_STARTED - 41),
-            "State": {"Status": "running", "Running": True, "Pid": 4182, "StartedAt": _utc_now_iso(state._VLLM_STARTED)},
+            "State": {"Status": "running", "Running": True, "Pid": int(state._PROFILE.get("vllm_api_pid") or 4182), "StartedAt": _utc_now_iso(state._VLLM_STARTED)},
             "Image": f"sha256:{_seeded_hex('image:vllm')}",
             "Config": {
                 "Image": "nvcr.io/nvidia/vllm:24.09-py3",

@@ -170,6 +170,61 @@ SCRIPTS = [
 ]
 
 
+def _ar(members: list[tuple[str, bytes]]) -> bytes:
+    out = b"!<arch>\n"
+    for name, data in members:
+        out += f"{name:<16}{1_700_000_000:<12}{0:<6}{0:<6}{0o100644:<8o}{len(data):<10}`\n".encode()
+        out += data + (b"\n" if len(data) % 2 else b"")
+    return out
+
+
+def _deb(package: str, version: str, files: dict[str, bytes]) -> bytes:
+    control = (
+        f"Package: {package}\nVersion: {version}\nArchitecture: amd64\n"
+        f"Maintainer: Example <pkg@example.invalid>\nDescription: test package\n"
+    ).encode()
+    return _ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.gz", _tgz({"./control": control})),
+        ("data.tar.gz", _tgz({f"./{k.lstrip('/')}": v for k, v in files.items()})),
+    ])
+
+
+# 2026-12-30 tell-hunting session: an operator installed a system-info tool
+# from its release .deb, asked dpkg and tar to prove they work, rebooted,
+# killed the GPU jobs and set up a desktop. Every answer below is the one a
+# real jammy host gives.
+FF_DEB = _deb("fastfetch", "2.34.0", {
+    "/usr/bin/fastfetch": b"\x7fELF\x02\x01\x01" + b"\0" * 64 + b"fastfetch 2.34.0\0--logo\0" + b"\0" * 64,
+    "/usr/share/man/man1/fastfetch.1.gz": b"x",
+})
+TELLS = [
+    f"echo {_b64(FF_DEB)} | base64 -d > /tmp/ff.deb; dpkg-deb -f /tmp/ff.deb Package Version; dpkg-deb -c /tmp/ff.deb | wc -l",
+    "dpkg -i /tmp/ff.deb; echo rc=$?",
+    "dpkg -l fastfetch | tail -1; dpkg -L fastfetch | grep bin/; fastfetch --version",
+    "dpkg -i /etc/hostname; echo rc=$?; dpkg -i /tmp/none.deb; echo rc=$?",
+    "apt-get -qq install -y eza; echo rc=$?",
+    "apt-get install -y no-such-pkg-zz; echo rc=$?",
+    "add-apt-repository -y -n ppa:zhangsongcui3371/fastfetch >/dev/null; echo rc=$?; ls /etc/apt/sources.list.d/",
+    "tar --version | head -1; tar -f /tmp/x.tar; echo rc=$?",
+    "printf 'hello\\n' > /tmp/g.txt; gzip -t /tmp/g.txt; echo rc=$?; ls /tmp/g.txt",
+    "python3 -c 'import sys; print(sys.version_info[:2]); sys.exit(4)'; echo rc=$?",
+    "python3 -c 'open(\"/nonexistent/f\")'; echo rc=$?",
+    "printf 'def f(n):\\n    return 10 // n\\nprint(f(2))\\nf(0)\\n' > /tmp/t.py; python3 /tmp/t.py; echo rc=$?",
+    "echo 'print(sum(i * i for i in range(4)))' | python3",
+    "python3 -c 'import os; s = os.stat(\"/etc/hostname\"); print(s.st_size == len(open(\"/etc/hostname\").read()))'",
+    "ls -l /usr/bin/python3 | grep -o 'python3 -> .*'; python3 --version",
+    "yes | head -2; yes no | head -1",
+    "wget --version | head -1; systemctl --version | head -1; systemctl list-jobs",
+    "sysctl -w vm.swappiness=1; cat /proc/sys/vm/swappiness 2>/dev/null; echo 1 > /proc/sys/kernel/sysrq; sysctl -n kernel.sysrq",
+    "ls -l /sbin/reboot /usr/sbin/shutdown | grep -o '/[a-z/]* -> .*'",
+    "ldd /bin/bash | grep -c libc.so.6; ldd /etc/hostname; echo rc=$?",
+    "strings -n 6 /etc/passwd | head -1",
+    "script -q -c 'echo inside' /dev/null",
+    "grep -c ' - ' /proc/self/mountinfo",
+]
+
+
 def _cowrie_python() -> str | None:
     import importlib.util
     import sys
@@ -209,7 +264,7 @@ def probe(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, str], dic
     )
     (base / "downloads").mkdir()
     proc = subprocess.run(
-        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS)],
+        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS + TELLS)],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -465,3 +520,72 @@ def test_miner_launcher_arrays_and_locals(probe: tuple[dict[str, str], Any]) -> 
         "rc=1",
     ]
     assert answer("w=hello; e=(a b c)") == ["ell lo ell", "q r s q r", "3"]
+
+
+def test_tell_hunting_answers(probe: tuple[dict[str, str], Any]) -> None:
+    """What the 2026-12-30 operator checked, answered as jammy answers it."""
+    out, _ = probe
+
+    def answer(cmd: str) -> list[str]:
+        return out[cmd].splitlines()
+
+    assert answer(TELLS[0]) == ["Package: fastfetch", "Version: 2.34.0", "2"]
+    assert answer(TELLS[1])[0] == "Selecting previously unselected package fastfetch."
+    assert answer(TELLS[1])[-3:] == [
+        "Setting up fastfetch (2.34.0) ...",
+        "Processing triggers for man-db (2.10.2-1) ...",
+        "rc=0",
+    ]
+    listed = answer(TELLS[2])
+    assert listed[0].split()[:3] == ["ii", "fastfetch", "2.34.0"]
+    assert listed[1:] == ["/usr/bin/fastfetch", "fastfetch 2.34.0 (x86_64)"]
+    assert answer(TELLS[3]) == [
+        "dpkg-deb: error: '/etc/hostname' is not a Debian format archive",
+        "dpkg: error processing archive /etc/hostname (--install):",
+        " dpkg-deb --control subprocess returned error exit status 2",
+        "Errors were encountered while processing:",
+        " /etc/hostname",
+        "rc=1",
+        "dpkg: error: cannot access archive '/tmp/none.deb': No such file or directory",
+        "rc=2",
+    ]
+    # eza is not in jammy (nor fastfetch, without its PPA); -qq keeps the error.
+    assert answer(TELLS[4]) == ["E: Unable to locate package eza", "rc=100"]
+    assert answer(TELLS[5])[-2:] == ["E: Unable to locate package no-such-pkg-zz", "rc=100"]
+    assert answer(TELLS[6])[0] == "rc=0"
+    assert "zhangsongcui3371-ubuntu-fastfetch-jammy.list" in answer(TELLS[6])
+    assert answer(TELLS[7]) == [
+        "tar (GNU tar) 1.34",
+        "tar: You must specify one of the '-Acdtrux', '--delete' or '--test-label' options",
+        "Try 'tar --help' or 'tar --usage' for more information.",
+        "rc=2",
+    ]
+    assert answer(TELLS[8]) == ["gzip: /tmp/g.txt: not in gzip format", "rc=1", "/tmp/g.txt"]
+    assert answer(TELLS[9]) == ["(3, 10)", "rc=4"]
+    assert answer(TELLS[10]) == [
+        "Traceback (most recent call last):",
+        '  File "<string>", line 1, in <module>',
+        "FileNotFoundError: [Errno 2] No such file or directory: '/nonexistent/f'",
+        "rc=1",
+    ]
+    assert answer(TELLS[11]) == [
+        "5",
+        "Traceback (most recent call last):",
+        '  File "/tmp/t.py", line 4, in <module>',
+        "    f(0)",
+        '  File "/tmp/t.py", line 2, in f',
+        "    return 10 // n",
+        "ZeroDivisionError: integer division or modulo by zero",
+        "rc=1",
+    ]
+    assert answer(TELLS[12]) == ["14"]
+    assert answer(TELLS[13]) == ["True"]
+    assert answer(TELLS[14]) == ["python3 -> python3.10", "Python 3.10.12"]
+    assert answer(TELLS[15]) == ["y", "y", "no"]
+    assert answer(TELLS[16]) == ["GNU Wget 1.21.2 built on linux-gnu.", "systemd 249 (249.11-0ubuntu3.12)", "No jobs running."]
+    assert answer(TELLS[17]) == ["vm.swappiness = 1", "1"] or answer(TELLS[17]) == ["vm.swappiness = 1", "1", "1"]
+    assert answer(TELLS[18]) == ["/sbin/reboot -> /bin/systemctl", "/usr/sbin/shutdown -> /bin/systemctl"]
+    assert answer(TELLS[19]) == ["1", "\tnot a dynamic executable", "rc=1"]
+    assert answer(TELLS[20]) == ["root:x:0:0:root:/root:/bin/bash"]
+    assert answer(TELLS[21]) == ["inside"]
+    assert int(answer(TELLS[22])[0]) >= 8

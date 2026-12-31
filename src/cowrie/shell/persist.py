@@ -19,7 +19,8 @@ What is saved, per instance, in ``<state_path>/instances/<hash>.json``:
   dd output, crontab text) are written to the download directory by hash,
   so they are kept for analysis too.
 - chattr attributes, the swap state, the PID counter, running simulated
-  jobs and per-instance password overrides.
+  jobs, per-instance password overrides and ``instance_state`` (packages
+  apt installed, stopped containers, the last reboot, sysctls).
 
 Only JSON is read back, and every field is checked: a snapshot is attacker
 influenced data. Sizes are capped, snapshots expire after
@@ -42,6 +43,7 @@ from twisted.logger import Logger
 
 from cowrie.core.config import CowrieConfig
 from cowrie.shell import fs as fsmod
+from cowrie.shell import instance_state
 
 if TYPE_CHECKING:
     from cowrie.shell.server import CowrieServer
@@ -256,6 +258,7 @@ def snapshot(server: CowrieServer, key: str) -> dict[str, Any] | None:
         "last_pid": getattr(server, "last_pid", None),
         "pid_clock": getattr(server, "_pid_clock", 0.0),
         "jobs": jobs,
+        "state": dict(getattr(server, "instance_state", None) or {}),
         "passwords": passwords,
         "fs": entries,
     }
@@ -268,6 +271,8 @@ def is_dirty(server: CowrieServer, key: str) -> bool:
     if filesystem is not None and (filesystem._private_fs or filesystem.swap_kb):
         return True
     if getattr(server, "simulated_gpu_jobs", None):
+        return True
+    if getattr(server, "instance_state", None):
         return True
     return any(k == key for k, _ in auth._IP_PASSWORDS)
 
@@ -427,6 +432,7 @@ def restore(server: CowrieServer, key: str, state: dict[str, Any]) -> None:
         server.last_pid = state["last_pid"]
         server._pid_clock = float(state.get("pid_clock") or time.time())
     server.simulated_gpu_jobs = [dict(job) for job in state.get("jobs", [])][-16:]
+    server.instance_state = instance_state.clean(state.get("state"))
     for user, pw in state.get("passwords", []):
         auth.set_ip_password(
             _key_ip(key), base64.b64decode(user), base64.b64decode(pw)

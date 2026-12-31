@@ -263,6 +263,18 @@ class PipeProtocol:
                 f"{self.error_prefix}{target}: Is a directory\n"
             )
             return None
+        from cowrie.shell import procwrite
+
+        if procwrite.writable(self.protocol, outfile, self.user["uid"]):
+            # A tunable or sysrq-trigger root may write: the bytes go to the
+            # kernel, not into a file.
+            return {
+                "virtual": outfile,
+                "real": None,
+                "append": append,
+                "written": 0,
+                "proc": True,
+            }
         # /proc, /sys and /dev/pts are read-only for both > and >>; the
         # append path never reaches mkfile's check, so enforce it here.
         parent = posixpath.dirname(outfile)
@@ -490,6 +502,11 @@ class PipeProtocol:
         self._write_to_fd(2, f"{prefix}{name}: {message}\n".encode())
 
     def _write_to_file(self, file_info: dict[str, Any], data: bytes) -> None:
+        if file_info.get("proc"):
+            from cowrie.shell import procwrite
+
+            procwrite.write(self.protocol, file_info["virtual"], data)
+            return
         limit = _max_redirect_size()
         remaining = limit - file_info["written"]
         if remaining <= 0:

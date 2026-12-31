@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import re
+import time
 from typing import Any
 
 from cowrie.commands import hwprofile
@@ -103,6 +105,95 @@ def _vllm_log(rt: dict[str, Any]) -> str:
     )
 
 
+def human_duration(seconds: float) -> str:
+    """Docker's (go-units) HumanDuration."""
+    s = int(max(seconds, 0))
+    if s < 1:
+        return "Less than a second"
+    if s == 1:
+        return "1 second"
+    if s < 60:
+        return f"{s} seconds"
+    m = s // 60
+    if m == 1:
+        return "About a minute"
+    if m < 60:
+        return f"{m} minutes"
+    h = round(s / 3600)
+    if h == 1:
+        return "About an hour"
+    if h < 48:
+        return f"{h} hours"
+    if h < 24 * 7 * 2:
+        return f"{h // 24} days"
+    if h < 24 * 30 * 2:
+        return f"{h // 24 // 7} weeks"
+    if h < 24 * 365 * 2:
+        return f"{h // 24 // 30} months"
+    return f"{h // 24 // 365} years"
+
+
+def containers(protocol: Any) -> list[dict[str, Any]]:
+    """The host's containers as docker reports them: the vLLM server when it
+    runs in one, and the DCGM exporter. Up-times never exceed the uptime."""
+    from cowrie.shell import gpuproc
+
+    server = protocol.user.server
+    now = time.time()
+    boot = float(protocol.boot_time())
+    first_boot = float(getattr(protocol, "first_boot_time", protocol.boot_time)())
+    out: list[dict[str, Any]] = []
+    info = gpuproc.vllm(server)
+    rows = list(getattr(server, "process", None) or [])
+    if info is not None and info["container"]:
+        rt = vllm_runtime(server)
+        first = max(first_boot + 60.0, now - 86400 * 3) if not rows else None
+        if first is None:
+            from cowrie.commands.ps import _start_epoch
+
+            row = info["row"]
+            first = _start_epoch(str(row.get("START", "")), int(row["PID"]), first_boot, now)
+        # A reboot restarts the container: a new start, the same creation.
+        started = first if first >= boot else boot + 25.0
+        out.append({
+            "id": seeded_hex("container:vllm"), "name": info["container"],
+            "image": "nvcr.io/nvidia/vllm:24.09-py3", "cmd": '"python3 -m vllm.ent…"',
+            "ports": f"127.0.0.1:{rt['port']}->{rt['port']}/tcp", "created": first - 40,
+            "started": started, "pid": info["api"],
+        })
+    if hwprofile.gpus() and any("dcgm-exporter" in str(r.get("COMMAND", "")) for r in rows) or (hwprofile.gpus() and not rows):
+        port = _service_port("dcgm", 9400)
+        created = first_boot - 86400 * (20 + int(seeded_hex("dcgm-age")[:2], 16) % 30)
+        out.append({
+            "id": seeded_hex("container:dcgm"), "name": "dcgm-exporter",
+            "image": "nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8", "cmd": '"/usr/bin/dcgm-expor…"',
+            "ports": f"127.0.0.1:{port}->{port}/tcp", "created": min(created, first_boot - 3600),
+            "started": boot + 31.0, "pid": None,
+        })
+    out = [c for c in out if (gpuproc.container_state(server, c["name"]) or {}).get("state") != "removed"]
+    for c in out:
+        st = gpuproc.container_state(server, c["name"])
+        if st is not None and st.get("state") != "running":
+            c["running"] = False
+            c["code"] = int(st.get("code", 0))
+            c["finished"] = float(st.get("since", now))
+        else:
+            c["running"] = True
+            if st is not None and st.get("since"):
+                c["started"] = max(float(st["since"]), c["started"])
+        if c["name"] == (info or {}).get("container") and not gpuproc.vllm_alive(server):
+            c["running"] = False
+            c.setdefault("code", 137)
+            c.setdefault("finished", now)
+    return out
+
+
+def _status(c: dict[str, Any], now: float) -> str:
+    if c["running"]:
+        return f"Up {human_duration(now - c['started'])}"
+    return f"Exited ({c.get('code', 0)}) {human_duration(now - c.get('finished', now))} ago"
+
+
 class Command_docker(HoneyPotCommand):
     latency_range = (0.045, 0.095)
 
@@ -131,20 +222,11 @@ class Command_docker(HoneyPotCommand):
             return
 
         if sub == "ps":
-            if not gpu_host:
-                self.write(
-                    "CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES\n"
-                )
-                return
-            vllm_port = vllm_runtime(self.protocol.user.server)["port"]
-            dcgm_port = _service_port("dcgm", 9400)
-            vllm_map = f"127.0.0.1:{vllm_port}->{vllm_port}/tcp"
-            dcgm_map = f"127.0.0.1:{dcgm_port}->{dcgm_port}/tcp"
-            self.write(
-                "CONTAINER ID   IMAGE                                        COMMAND                  CREATED       STATUS       PORTS                       NAMES\n"
-                f"{vllm_id[:12]}   nvcr.io/nvidia/vllm:24.09-py3                \"python3 -m vllm.ent…\"   3 days ago    Up 3 days    {vllm_map:<27} {node_vllm_container()}\n"
-                f"{dcgm_id[:12]}   nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8       \"/usr/bin/dcgm-expor…\"   5 weeks ago   Up 5 weeks   {dcgm_map:<27} dcgm-exporter\n"
-            )
+            self._ps()
+            return
+
+        if sub in ("kill", "stop", "start", "restart", "rm", "pause", "unpause"):
+            self._lifecycle(sub)
             return
 
         if sub == "logs":
@@ -169,9 +251,28 @@ class Command_docker(HoneyPotCommand):
                 self.errorWrite(f"Error: No such object: {target}\n")
                 self.exit_code = 1
                 return
-            self.write(
-                f'[{{"Id":"{vllm_id}","Name":"/{node_vllm_container()}","State":{{"Status":"running","Running":true,"Pid":{vllm_runtime(self.protocol.user.server)["pid"]}}},"HostConfig":{{"Runtime":"nvidia"}}}}]\n'
-            )
+            target = next((a for a in self.args[1:] if not a.startswith("-")), "")
+            c = self._find(target)
+            if c is None:
+                self.write("[]\n")
+                self.errorWrite(f"Error: No such object: {target}\n")
+                self.exit_code = 1
+                return
+            iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")  # noqa: E731
+            state = {
+                "Status": "running" if c["running"] else "exited", "Running": c["running"],
+                "Paused": False, "Restarting": False, "OOMKilled": False, "Dead": False,
+                "Pid": (c["pid"] or 0) if c["running"] else 0, "ExitCode": 0 if c["running"] else c.get("code", 0),
+                "Error": "", "StartedAt": iso(c["started"]),
+                "FinishedAt": iso(c["finished"]) if not c["running"] else "0001-01-01T00:00:00Z",
+            }
+            self.write(json.dumps([{
+                "Id": c["id"], "Created": iso(c["created"]), "Path": c["cmd"].strip('"').split()[0],
+                "State": state, "Image": "sha256:" + seeded_hex("image:" + c["name"]),
+                "Name": "/" + c["name"], "RestartCount": 0, "Driver": "overlay2",
+                "HostConfig": {"Runtime": "nvidia", "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+                "Config": {"Hostname": c["id"][:12], "Image": c["image"]},
+            }], indent=4) + "\n")
             return
 
         if sub == "images":
@@ -214,8 +315,137 @@ class Command_docker(HoneyPotCommand):
             )
             return
 
-        self.errorWrite(f"docker: permission denied or unsupported subcommand '{sub}'\n")
+        if sub in ("exec", "run", "pull", "cp", "top", "stats", "network", "volume", "compose", "build", "login", "save", "load", "tag", "push", "rmi", "commit", "system"):
+            self.errorWrite(
+                f"Error response from daemon: {sub} is not available: context deadline exceeded\n"
+                if sub in ("pull", "push", "login") else
+                "Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: error running hook #0: error running hook: exit status 1, stdout: , stderr: Auto-detected mode as 'legacy'\nnvidia-container-cli: initialization error: nvml error: driver/library version mismatch: unknown\n"
+            )
+            self.exit_code = 125 if sub == "run" else 1
+            return
+        self.errorWrite(
+            f"docker: '{sub}' is not a docker command.\nSee 'docker --help'\n"
+        )
         self.exit_code = 1
+
+    def _find(self, target: str) -> dict[str, Any] | None:
+        if not target:
+            return None
+        for c in containers(self.protocol):
+            if target in (c["name"], "/" + c["name"]) or (len(target) >= 2 and c["id"].startswith(target)):
+                return c
+        return None
+
+    def _ps(self) -> None:
+        args = self.args[1:]
+        show_all = any(a in ("-a", "--all") or (a.startswith("-") and not a.startswith("--") and "a" in a) for a in args)
+        quiet = any(a in ("-q", "--quiet") or (a.startswith("-") and not a.startswith("--") and "q" in a) for a in args)
+        fmt = None
+        for i, a in enumerate(args):
+            if a == "--format" and i + 1 < len(args):
+                fmt = args[i + 1]
+            elif a.startswith("--format="):
+                fmt = a.split("=", 1)[1]
+        now = time.time()
+        rows = [c for c in containers(self.protocol) if show_all or c["running"]]
+        if quiet:
+            for c in rows:
+                self.write(c["id"][:12] + "\n")
+            return
+        if fmt:
+            for c in rows:
+                line = fmt.replace("\\t", "\t")
+                for key, val in (("ID", c["id"][:12]), ("Names", c["name"]), ("Image", c["image"]),
+                                 ("Status", _status(c, now)), ("Ports", c["ports"] if c["running"] else ""),
+                                 ("Command", c["cmd"]), ("CreatedAt", time.strftime("%Y-%m-%d %H:%M:%S +0000 UTC", time.gmtime(max(0.0, c["created"])))),
+                                 ("RunningFor", human_duration(now - c["created"]) + " ago"),
+                                 ("State", "running" if c["running"] else "exited")):
+                    line = re.sub(r"\{\{\s*\." + key + r"\s*\}\}", val, line)
+                line = line.replace("table ", "", 1) if line.startswith("table ") else line
+                self.write(line + "\n")
+            return
+        self.write(
+            f"{'CONTAINER ID':<15}{'IMAGE':<45}{'COMMAND':<25}{'CREATED':<14}{'STATUS':<27}{'PORTS':<28}NAMES\n"
+        )
+        def col(text: str, width: int) -> str:
+            # docker's tabwriter keeps at least three spaces between columns.
+            return text.ljust(width) if len(text) <= width - 3 else text + "   "
+
+        for c in rows:
+            created = human_duration(now - c["created"]) + " ago"
+            ports = c["ports"] if c["running"] else ""
+            self.write(
+                f"{col(c['id'][:12], 15)}{col(c['image'], 45)}{col(c['cmd'], 25)}{col(created, 14)}{col(_status(c, now), 27)}{col(ports, 28)}{c['name']}\n"
+            )
+
+    def _lifecycle(self, sub: str) -> None:
+        from cowrie.shell import gpuproc
+
+        server = self.protocol.user.server
+        targets = [a for a in self.args[1:] if not a.startswith("-")]
+        if sub in ("stop", "restart", "kill") and any(a in ("-t", "--time", "-s", "--signal") for a in self.args[1:]):
+            # drop the option values
+            cleaned, skip = [], False
+            for a in self.args[1:]:
+                if skip:
+                    skip = False
+                    continue
+                if a in ("-t", "--time", "-s", "--signal"):
+                    skip = True
+                    continue
+                if not a.startswith("-"):
+                    cleaned.append(a)
+            targets = cleaned
+        force = any(a in ("-f", "--force") for a in self.args[1:])
+        if not targets:
+            self.errorWrite(
+                f'"docker {sub}" requires at least 1 argument.\nSee \'docker {sub} --help\'.\n\n'
+                f"Usage:  docker {sub} [OPTIONS] CONTAINER [CONTAINER...]\n"
+            )
+            self.exit_code = 1
+            return
+        info = gpuproc.vllm(server)
+        for t in targets:
+            c = self._find(t)
+            if c is None:
+                self.errorWrite(f"Error response from daemon: No such container: {t}\n")
+                self.exit_code = 1
+                continue
+            is_vllm = info is not None and c["name"] == info["container"]
+            if sub in ("kill", "stop"):
+                if not c["running"]:
+                    if sub == "kill":
+                        self.errorWrite(f"Error response from daemon: cannot kill container: {t}: container {c['id']} is not running\n")
+                        self.exit_code = 1
+                        continue
+                code = 137 if sub == "kill" else 0
+                gpuproc.set_container(server, c["name"], "exited", code, user=True)
+                if is_vllm:
+                    for pid in info["pids"] + ([info["shim"]] if info["shim"] else []):
+                        if pid not in gpuproc.killed(server):
+                            st = gpuproc.instance_state.get(server)
+                            st.setdefault("killed", []).append(pid)
+                self.write(t + "\n")
+            elif sub in ("start", "restart", "unpause"):
+                gpuproc.set_container(server, c["name"], "running", 0, user=True)
+                if is_vllm:
+                    gpuproc.revive(server, info["pids"] + ([info["shim"]] if info["shim"] else []))
+                self.write(t + "\n")
+            elif sub == "pause":
+                self.write(t + "\n")
+            elif sub == "rm":
+                if c["running"] and not force:
+                    self.errorWrite(
+                        f"Error response from daemon: cannot remove container \"/{c['name']}\": container is running: stop the container before removing or force remove\n"
+                    )
+                    self.exit_code = 1
+                    continue
+                gpuproc.set_container(server, c["name"], "removed", 137 if c["running"] else c.get("code", 0), user=True)
+                if is_vllm:
+                    for pid in info["pids"] + ([info["shim"]] if info["shim"] else []):
+                        if pid not in gpuproc.killed(server):
+                            gpuproc.instance_state.get(server).setdefault("killed", []).append(pid)
+                self.write(t + "\n")
 
 
 commands["/usr/bin/docker"] = Command_docker

@@ -370,6 +370,65 @@ def process_cgroup(protocol: Any, process: Any) -> bytes:
     return f"0::/user.slice/user-{uid}.slice/session-{session}.scope\n".encode()
 
 
+def _proc_mounts(protocol: Any) -> list[list[str]]:
+    try:
+        raw = protocol.fs.file_contents("/proc/mounts").decode("utf-8", "replace")
+    except Exception:
+        return []
+    return [line.split() for line in raw.splitlines() if len(line.split()) >= 4]
+
+
+_DEV_NUMBERS = {
+    "sysfs": "0:21", "proc": "0:22", "devtmpfs": "0:5", "devpts": "0:23", "tmpfs": "0:25",
+    "cgroup2": "0:26", "vfat": "259:1", "nfs4": "0:52",
+}
+
+
+def self_mounts(protocol: Any) -> bytes:
+    """/proc/self/mounts: the same table /proc/mounts shows."""
+    try:
+        return protocol.fs.file_contents("/proc/mounts")
+    except Exception:
+        return b""
+
+
+def self_mountinfo(protocol: Any) -> bytes:
+    """/proc/self/mountinfo, derived from /proc/mounts: mount and parent
+    IDs, device numbers, per-mount options and the super-block options."""
+    rows = _proc_mounts(protocol)
+    out = []
+    ids: dict[str, int] = {}
+    tmpfs_minor = 25
+    for i, (src, target, fstype, opts, *_rest) in enumerate(rows):
+        mid = 22 + i if target != "/" else 1
+        ids[target] = mid
+    for src, target, fstype, opts, *_rest in rows:
+        mid = ids[target]
+        parent_path = target
+        parent = 1
+        while parent_path not in ("", "/"):
+            parent_path = parent_path.rsplit("/", 1)[0] or "/"
+            if parent_path in ids and parent_path != target:
+                parent = ids[parent_path]
+                break
+        if target == "/":
+            parent = 0
+        if fstype in ("ext4", "xfs") and src.startswith("/dev/nvme"):
+            dev = "259:2"
+        elif src.startswith("/dev/md"):
+            dev = "9:127"
+        elif fstype == "tmpfs":
+            dev = f"0:{tmpfs_minor}"
+            tmpfs_minor += 1
+        else:
+            dev = _DEV_NUMBERS.get(fstype, "0:40")
+        mount_opts = ",".join(o for o in opts.split(",") if o in ("rw", "ro", "nosuid", "nodev", "noexec", "relatime", "noatime"))
+        super_opts = ",".join(o for o in opts.split(",") if o not in ("nosuid", "nodev", "noexec", "relatime", "noatime")) or "rw"
+        shared = f" shared:{mid}" if target != "/" else " shared:1"
+        out.append(f"{mid} {parent} {dev} / {target} {mount_opts}{shared} - {fstype} {src} {super_opts}")
+    return ("\n".join(out) + "\n").encode() if out else b""
+
+
 def self_cgroup(protocol: Any) -> bytes:
     """/proc/self/cgroup: the cgroup v2 scope pam_systemd put the login in."""
     uid = _login_uid(protocol)

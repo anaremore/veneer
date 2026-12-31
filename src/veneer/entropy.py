@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from veneer.os_versions import SSH_BUILDS
 from veneer.schema import MAX_GPUS, PersonaSpec, normalize_seed
 
 # Realistic OS profiles with matched kernel + OpenSSH versions & cipher suites.
@@ -35,10 +36,11 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
             ("5.15.0-125-generic", "#135-Ubuntu SMP Fri Sep 27 13:53:58 UTC 2024"),
             ("6.8.0-45-generic", "#45~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Sep 11 15:25:05 UTC 2024"),
         ],
-        "ssh_banners": [
+        "legacy_ssh_banners": [
             ("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2 15 Mar 2022"),
             ("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.11", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.11, OpenSSL 3.0.2 15 Mar 2022"),
         ],
+        "openssl": "OpenSSL 3.0.2 15 Mar 2022",
         "ssh_ciphers": "aes128-ctr,aes192-ctr,aes256-ctr",
         "ssh_macs": "hmac-sha2-256,hmac-sha2-512",
     },
@@ -55,10 +57,11 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
             ("6.8.0-48-generic", "#48-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep 27 14:04:52 UTC 2024"),
             ("6.8.0-49-generic", "#49-Ubuntu SMP PREEMPT_DYNAMIC Mon Nov 4 02:06:24 UTC 2024"),
         ],
-        "ssh_banners": [
+        "legacy_ssh_banners": [
             ("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024"),
             ("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.8", "OpenSSH_9.6p1 Ubuntu-3ubuntu13.8, OpenSSL 3.0.13 30 Jan 2024"),
         ],
+        "openssl": "OpenSSL 3.0.13 30 Jan 2024",
         "ssh_ciphers": "aes128-ctr,aes192-ctr,aes256-ctr",
         "ssh_macs": "hmac-sha2-256,hmac-sha2-512",
     },
@@ -75,10 +78,11 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
             ("6.1.0-26-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.112-1 (2024-09-30)"),
             ("6.1.0-28-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)"),
         ],
-        "ssh_banners": [
+        "legacy_ssh_banners": [
             ("SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3", "OpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.14 4 Jun 2024"),
             ("SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u4", "OpenSSH_9.2p1 Debian-2+deb12u4, OpenSSL 3.0.15 3 Sep 2024"),
         ],
+        "openssl": "OpenSSL 3.0.15 3 Sep 2024",
         "ssh_ciphers": "aes128-ctr,aes192-ctr,aes256-ctr",
         "ssh_macs": "hmac-sha2-256,hmac-sha2-512",
     },
@@ -94,9 +98,10 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
             ("5.14.0-427.33.1.el9_4.x86_64", "#1 SMP PREEMPT_DYNAMIC Fri Aug 30 11:02:14 UTC 2024"),
             ("5.14.0-427.37.1.el9_4.x86_64", "#1 SMP PREEMPT_DYNAMIC Wed Sep 25 14:21:08 UTC 2024"),
         ],
-        "ssh_banners": [
+        "legacy_ssh_banners": [
             ("SSH-2.0-OpenSSH_8.7", "OpenSSH_8.7, OpenSSL 3.0.7 1 Nov 2022"),
         ],
+        "openssl": "OpenSSL 3.0.7 1 Nov 2022",
         "ssh_ciphers": "aes128-ctr,aes192-ctr,aes256-ctr",
         "ssh_macs": "hmac-sha2-256,hmac-sha2-512",
     },
@@ -376,6 +381,33 @@ def internal_model_slug(rng: random.Random, primary: str) -> str:
     return f"{team}-{model_slug(primary)}-{task}-{ver}"
 
 
+# Recency weights for the current builds, oldest first: most of a real fleet
+# sits on the newest build or one behind, with a tail that patches less often.
+_BUILD_WEIGHTS = (1, 1, 2, 3, 5, 8)
+
+
+def ssh_version_for(os_profile: str, banner: str) -> str:
+    """The ``ssh -V`` line that goes with ``banner`` on ``os_profile``."""
+    os_meta = OS_PROFILES[os_profile]
+    for b, v in (*SSH_BUILDS.get(os_profile, ()), *os_meta["legacy_ssh_banners"]):
+        if b == banner:
+            return v
+    builds = SSH_BUILDS.get(os_profile)
+    # A host on an older OpenSSH build still runs the current libssl.
+    openssl = builds[-1][1].split(", ", 1)[1] if builds else os_meta["openssl"]
+    return f"{banner.removeprefix('SSH-2.0-')}, {openssl}"
+
+
+def _ssh_build(spec: Any, seed: str, os_meta: dict[str, Any], legacy_pick: tuple[str, str]) -> tuple[str, str]:
+    if spec.ssh_banner != "auto":
+        return spec.ssh_banner, ssh_version_for(spec.os_profile, spec.ssh_banner)
+    builds = SSH_BUILDS.get(spec.os_profile)
+    if not builds:
+        return legacy_pick
+    weights = _BUILD_WEIGHTS[-len(builds):] if len(builds) <= len(_BUILD_WEIGHTS) else None
+    return _rng_for(seed, "ssh-build").choices(builds, weights=weights)[0]
+
+
 def generate_seed() -> str:
     """Return a fresh 128-bit hex seed."""
     return secrets.token_hex(16)
@@ -549,7 +581,11 @@ def resolve_profile(spec: PersonaSpec, now: datetime | float | None = None) -> d
     # OS & SSH
     os_meta = OS_PROFILES[spec.os_profile]
     kernel_version, kernel_build_string = rng_os.choice(os_meta["kernel_versions"])
-    ssh_banner, ssh_version = rng_os.choice(os_meta["ssh_banners"])
+    # The os stream used to pick the banner here from the frozen legacy list.
+    # Keep consuming exactly that draw so every later os-stream value (uptime,
+    # filesystem age) stays the same for personas built before banners moved.
+    legacy_pick = rng_os.choice(os_meta["legacy_ssh_banners"])
+    ssh_banner, ssh_version = _ssh_build(spec, seed, os_meta, legacy_pick)
 
     # Realistic jittered uptime (11 to 97 days) & filesystem ctime (90-420 days ago)
     boot_offset = rng_os.randint(11 * 86400, 97 * 86400)

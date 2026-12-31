@@ -938,7 +938,10 @@ def test_ps_and_docker_follow_generated_process_table(beacon: Any, tmp_path: Pat
     workers = [r for r in rows if r[7].startswith("VLLM::Worker_TP")]
     assert len(workers) == int(vllm["tensor_parallel_size"]) - 1
     assert all(int(r[2]) == int(api["PID"]) for r in workers)
-    assert all(int(r[2]) != 18420 for r in rows)
+    # The legacy fixed vLLM PID must not parent anything from the process table
+    # (the session's own sshd/bash PIDs are random and may land on it by chance).
+    table_pids = {int(p["PID"]) for p in table}
+    assert all(int(r[2]) != 18420 for r in rows if int(r[1]) in table_pids)
 
     logs = out[f"docker logs {container}"]
     assert f"model='{vllm['model_path']}'" in logs

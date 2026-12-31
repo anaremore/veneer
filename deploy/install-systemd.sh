@@ -433,6 +433,51 @@ if persona_seed_is_auto && [[ -f "$INSTALL_DIR/runtime.prev/profile.json" ]]; th
     warn "persona.yaml had 'seed: auto'; pinned the running sensor's seed so its identity is kept."
   fi
 fi
+# The SSH banner is drawn from the current OpenSSH builds, a table that each
+# release refreshes. Pin it the same way: a sensor whose banner changes across
+# an upgrade shows returning attackers a different machine.
+pin_persona_banner() {
+  "$VENV/bin/python" - "$INSTALL_DIR/persona.yaml" "$1" <<'PY'
+import re, sys
+path, banner = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+line = f'ssh_banner: "{banner}"'
+auto = re.compile(r"""^ssh_banner:[ \t]*(?:auto|"auto"|'auto')?[ \t]*(#.*)?$""", re.M)
+if auto.search(text):
+    text = auto.sub(lambda m: line + (f"  {m.group(1)}" if m.group(1) else ""), text, count=1)
+elif re.search(r"^ssh_banner:", text, re.M):
+    sys.exit(1)
+else:
+    block = f"# Pinned by install-systemd.sh; changing it shows returning attackers a new banner.\n{line}\n"
+    seed = re.search(r"^seed:.*$", text, re.M)
+    if seed:
+        text = text[: seed.end()] + "\n" + block.rstrip("\n") + text[seed.end():]
+    else:
+        text = text.rstrip("\n") + "\n" + block
+open(path, "w", encoding="utf-8").write(text)
+PY
+}
+profile_os_field() {
+  "$VENV/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["os"].get(sys.argv[2]) or "")' \
+    "$1" "$2" 2>/dev/null || true
+}
+persona_field() {
+  "$VENV/bin/python" -c 'import sys,yaml; print((yaml.safe_load(open(sys.argv[1])) or {}).get(sys.argv[2]) or "")' \
+    "$INSTALL_DIR/persona.yaml" "$1" 2>/dev/null || true
+}
+persona_banner_is_auto() {
+  [[ "$(persona_field ssh_banner)" == "" || "$(persona_field ssh_banner)" == "auto" ]]
+}
+PREV_PROFILE="$INSTALL_DIR/runtime.prev/profile.json"
+if persona_banner_is_auto && [[ -f "$PREV_PROFILE" ]] \
+  && [[ "$(profile_seed "$PREV_PROFILE")" == "$(persona_field seed)" ]] \
+  && [[ "$(profile_os_field "$PREV_PROFILE" profile)" == "$(persona_field os_profile)" ]]; then
+  PREV_BANNER="$(profile_os_field "$PREV_PROFILE" ssh_banner)"
+  if [[ -n "$PREV_BANNER" ]]; then
+    pin_persona_banner "$PREV_BANNER" || die "could not pin the running sensor's SSH banner into persona.yaml"
+    log "Pinned the running sensor's SSH banner into persona.yaml: $PREV_BANNER"
+  fi
+fi
 (cd "$INSTALL_DIR" && "$VENV/bin/veneer" build -c "$INSTALL_DIR/persona.yaml" \
   -o "$INSTALL_DIR/runtime" --data "$DATA_DIR/ssh")
 "$VENV/bin/veneer" verify -r "$INSTALL_DIR/runtime"
@@ -441,6 +486,12 @@ if persona_seed_is_auto; then
   [[ -n "$NEW_SEED" ]] || die "build wrote no seed to runtime/profile.json"
   pin_persona_seed "$NEW_SEED" || die "could not pin the drawn seed into persona.yaml"
   log "Pinned the drawn seed into persona.yaml so later upgrades keep this identity."
+fi
+if persona_banner_is_auto; then
+  NEW_BANNER="$(profile_os_field "$INSTALL_DIR/runtime/profile.json" ssh_banner)"
+  [[ -n "$NEW_BANNER" ]] || die "build wrote no SSH banner to runtime/profile.json"
+  pin_persona_banner "$NEW_BANNER" || die "could not pin the drawn SSH banner into persona.yaml"
+  log "Pinned the drawn SSH banner into persona.yaml: $NEW_BANNER"
 fi
 
 SSH_PORT="$("$VENV/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"]["ssh"]["listen_port"])' \

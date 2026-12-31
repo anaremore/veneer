@@ -25,12 +25,14 @@ The `os_profile` field selects a matched set of `/etc/os-release` metadata, Linu
 
 | `os_profile` | Pretty Name | Kernel Candidates | OpenSSH Banner Candidates |
 | :--- | :--- | :--- | :--- |
-| `ubuntu-22.04` | `Ubuntu 22.04.5 LTS` | `5.15.0-119/122/125-generic`, `6.8.0-45-generic` | `SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10`, `.11` |
-| `ubuntu-24.04` | `Ubuntu 24.04.1 LTS` | `6.8.0-45/48/49-generic` | `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`, `.8` |
-| `debian-12` | `Debian GNU/Linux 12 (bookworm)` | `6.1.0-25/26/28-amd64` | `SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3`, `u4` |
+| `ubuntu-22.04` | `Ubuntu 22.04.5 LTS` | `5.15.0-119/122/125-generic`, `6.8.0-45-generic` | The last 6 builds in `src/veneer/os_versions.py` |
+| `ubuntu-24.04` | `Ubuntu 24.04.1 LTS` | `6.8.0-45/48/49-generic` | The last 6 builds in `src/veneer/os_versions.py` |
+| `debian-12` | `Debian GNU/Linux 12 (bookworm)` | `6.1.0-25/26/28-amd64` | The last 6 builds in `src/veneer/os_versions.py` |
 | `rocky-9` | `Rocky Linux 9.4 (Blue Onyx)` | `5.14.0-427.33.1/37.1.el9_4.x86_64` | `SSH-2.0-OpenSSH_8.7` |
 
-The specific patch-level kernel and OpenSSH banner are chosen deterministically from your deployment's `seed`.
+The specific patch-level kernel and OpenSSH banner are chosen deterministically from your deployment's `seed`. The banner is drawn from the OpenSSH builds each distro currently ships, weighted towards the newest. A weekly workflow (`.github/workflows/refresh-os-versions.yml`, running `scripts/refresh_os_versions.py`) refreshes that table from Launchpad and Debian and proposes the change as a pull request. `ssh -V` and `dpkg -l openssh-*` always name the same build as the banner.
+
+Because the table moves, `deploy/install-systemd.sh` pins the drawn banner into `persona.yaml` as `ssh_banner`, just as it pins `seed`. On an upgrade it pins the banner the running sensor already sends. A sensor's port-22 answer therefore never changes underneath returning attackers. To move a sensor to a current build, set `ssh_banner: auto` and reinstall.
 
 ---
 
@@ -45,6 +47,7 @@ All fields are validated by `src/veneer/schema.py`. Unknown keys raise a `ValueE
 | `preset` | `string` | `"custom"` | Label identifying the source preset (informational). |
 | `seed` | `string` | `"auto"` | 128-bit hex string for deterministic procedural generation. `veneer init` populates a fresh random seed; `"auto"` generates a new seed on every build. |
 | `os_profile` | `string` | `"ubuntu-22.04"` | One of `ubuntu-22.04`, `ubuntu-24.04`, `debian-12`, `rocky-9`. |
+| `ssh_banner` | `string` | `"auto"` | `"auto"` draws a current OpenSSH build for `os_profile`. Otherwise it must be a build that OS ships, for example `"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18"`. The installer pins it automatically. |
 | `identity` | `object` | `{}` | Hostname, domain, user, subnet, and timezone settings. |
 | `hardware` | `object` | `{}` | Platform, RAM, storage, CPU, and GPU specifications. |
 | `services` | `object` | `{}` | SSH, AI/infra beacons, and ELF emulation settings. |

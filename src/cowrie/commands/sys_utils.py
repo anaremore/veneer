@@ -349,54 +349,123 @@ def _apply_width(value: str, spec: str) -> str:
 
 
 class Command_sysctl(HoneyPotCommand):
+    """sysctl: reads /proc/sys, and -w / -p write through to it (as root), so
+    `sysctl x`, `cat /proc/sys/x` and the next session agree until reboot."""
+
     _DEFAULTS: dict[str, str] = {
         "kernel.ostype": "Linux",
         "kernel.osrelease": "5.15.0-122-generic",
         "kernel.hostname": node_hostname(),
         "kernel.pid_max": "4194304",
+        "kernel.sysrq": "176",
+        "kernel.randomize_va_space": "2",
+        "kernel.panic": "0",
+        "kernel.nmi_watchdog": "0",
+        "kernel.numa_balancing": "0",
+        "kernel.yama.ptrace_scope": "1",
+        "kernel.dmesg_restrict": "1",
+        "kernel.kptr_restrict": "1",
         "vm.nr_hugepages": "0",
         "vm.swappiness": "10",
+        "vm.overcommit_memory": "0",
+        "vm.max_map_count": "65530",
+        "vm.drop_caches": "0",
         "net.ipv4.ip_forward": "1",
-        "fs.file-max": "2097152",
+        "net.core.somaxconn": "4096",
+        "net.ipv4.tcp_congestion_control": "cubic",
+        "fs.file-max": "9223372036854775807",
+        "fs.inotify.max_user_watches": "1048576",
     }
 
-    def call(self) -> None:
-        store: dict[str, str] = getattr(self.protocol.user.server, "_sysctl_store", None)
-        if store is None:
-            store = dict(self._DEFAULTS)
-            self.protocol.user.server._sysctl_store = store
+    def _read(self, key: str) -> str | None:
+        from cowrie.shell import procwrite
 
-        values_only = "-n" in self.args
-        write_mode = "-w" in self.args
-        show_all = "-a" in self.args
-        pos = [a for a in self.args if not a.startswith("-")]
+        over = procwrite.sysctl_values(self.protocol).get(key)
+        if over is not None:
+            return over
+        if key == "kernel.hostname":
+            return self.protocol.hostname
+        if key in self._DEFAULTS:
+            return self._DEFAULTS[key]
+        path = "/proc/sys/" + key.replace(".", "/")
+        try:
+            return self.fs.file_contents(path).decode("utf-8", "replace").strip()
+        except Exception:
+            return None
+
+    def call(self) -> None:
+        from cowrie.shell import procwrite
+
+        args = list(self.args)
+        if "--version" in args or "-V" in args:
+            self.write("sysctl from procps-ng 3.3.17\n")
+            return
+        flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+        values_only = "n" in flags
+        write_mode = "w" in flags or "--write" in args
+        quiet = "q" in flags or "--quiet" in args
+        show_all = "a" in flags or "A" in flags or "X" in flags or "--all" in args
+        load = "p" in flags or "--load" in args or "--system" in args
+        pos = [a for a in args if not a.startswith("-")]
 
         if show_all:
-            for k, v in sorted(store.items()):
-                self.write(f"{k} = {v}\n")
+            keys = set(self._DEFAULTS) | set(procwrite.sysctl_values(self.protocol))
+            for k in sorted(keys):
+                v = self._read(k)
+                self.write(f"{v}\n" if values_only else f"{k} = {v}\n")
             return
-
+        if load:
+            files = pos or ["/etc/sysctl.conf"]
+            pos = []
+            for f in files:
+                try:
+                    text = self.fs.file_contents(self.fs.resolve_path(f, self.cwd)).decode("utf-8", "replace")
+                except Exception:
+                    self.errorWrite(f"sysctl: cannot open \"{f}\": No such file or directory\n")
+                    self.exit_code = 255
+                    return
+                for line in text.splitlines()[:256]:
+                    line = line.strip()
+                    if line and not line.startswith(("#", ";")) and "=" in line:
+                        pos.append(line.replace(" ", ""))
+            write_mode = True
         if not pos:
-            self.errorWrite("sysctl: no variable specified\n")
-            self.exit_code = 1
+            if load:
+                return
+            self.errorWrite("sysctl: no variables specified\nTry `sysctl --help' for more information.\n")
+            self.exit_code = 255
             return
 
         for item in pos:
             if "=" in item or write_mode:
-                k, _, v = item.partition("=")
-                k, v = k.strip(), v.strip()
-                if self.user.get("uid", 0) != 0:
-                    self.errorWrite(f'sysctl: permission denied on key "{k}"\n')
-                    self.exit_code = 1
-                    continue
-                store[k] = v
-                self.write(f"{k} = {v}\n")
-            else:
-                if item in store:
-                    self.write(f"{store[item]}\n" if values_only else f"{item} = {store[item]}\n")
-                else:
-                    self.errorWrite(f'sysctl: cannot stat /proc/sys/{item.replace(".", "/")}: No such file or directory\n')
+                k, eq, v = item.partition("=")
+                k, v = k.strip().replace("/", "."), v.strip()
+                if not eq:
+                    self.errorWrite(f'sysctl: "{k}" must be of the form name=value\n')
                     self.exit_code = 255
+                    continue
+                if self._read(k) is None:
+                    self.errorWrite(f'sysctl: cannot stat /proc/sys/{k.replace(".", "/")}: No such file or directory\n')
+                    self.exit_code = 255
+                    continue
+                if int(self.user.get("uid", 0)) != 0:
+                    self.errorWrite(f'sysctl: permission denied on key "{k}"\n')
+                    self.exit_code = 255
+                    continue
+                if k == "kernel.hostname":
+                    self.protocol.hostname = v
+                procwrite.set_value(self.protocol, k, v)
+                procwrite.register(self.protocol, k)
+                if not quiet:
+                    self.write(f"{v}\n" if values_only else f"{k} = {v}\n")
+            else:
+                k = item.replace("/", ".")
+                v = self._read(k)
+                if v is None:
+                    self.errorWrite(f'sysctl: cannot stat /proc/sys/{k.replace(".", "/")}: No such file or directory\n')
+                    self.exit_code = 255
+                else:
+                    self.write(f"{v}\n" if values_only else f"{k} = {v}\n")
 
 
 _KILLALL_USAGE = """Usage: killall [ -Z CONTEXT ] [ -u USER ] [ -y TIME ] [ -o TIME ] [ -eIgiqrvw ]
@@ -712,12 +781,30 @@ class Command_dpkg(HoneyPotCommand):
             if base.startswith("docker-ce") and prof and not hwprofile.gpus() and not prof.get("services", {}).get("docker", {}).get("enabled", False):
                 continue
             out.append((name, ver, arch, desc, base))
+        from cowrie.commands import debpkg
+
+        have = {row[0] for row in out}
+        for name, ver, desc in debpkg.BASE:
+            if name not in have:
+                out.append((name, ver, "all" if name in ("adduser", "base-passwd", "bash-completion", "ca-certificates", "debconf", "lsb-release", "netbase", "python3-pip", "software-properties-common", "tzdata", "locales") else "amd64", desc, name))
+                have.add(name)
+        for name, info in debpkg.installed(self.protocol).items():
+            if name not in have:
+                out.append((name, str(info.get("version", "")), "amd64", str(info.get("desc", "")), name))
         return sorted(out)
+
+    def _files_of(self, base: str) -> tuple[str, ...]:
+        from cowrie.commands import debpkg
+
+        extra = debpkg.installed(self.protocol).get(base)
+        if extra is not None:
+            return tuple(extra.get("files") or ())
+        return self._FILES.get(base, ())
 
     def _search(self, patterns: list[str]) -> None:
         import fnmatch
 
-        owners = [(name, path) for name, _v, _a, _d, base in self._installed() for path in self._FILES.get(base, ())]
+        owners = [(name, path) for name, _v, _a, _d, base in self._installed() for path in self._files_of(base)]
         status = 0
         for pat in patterns:
             glob = pat if any(c in pat for c in "*?[") else (pat if pat.startswith("/") else f"*{pat}*")
@@ -747,7 +834,7 @@ class Command_dpkg(HoneyPotCommand):
                 )
                 self.exit_code = 1
                 continue
-            paths = self._FILES.get(row[4], ())
+            paths = self._files_of(row[4])
             dirs: set[str] = set()
             for path in paths:
                 parent = posixpath.dirname(path)
@@ -776,6 +863,33 @@ class Command_dpkg(HoneyPotCommand):
                 f"Architecture: {arch}\nVersion: {ver}\nDescription: {desc}\n"
             )
 
+    def _install(self, debs: list[str]) -> None:
+        _dpkg_install(self, debs)
+
+    def _remove(self, names: list[str], purge: bool) -> None:
+        from cowrie.commands import debpkg
+        from cowrie.shell import instance_state
+
+        pkgs = instance_state.of(self.protocol).get("packages") or {}
+        base = {row[0] for row in self._installed()}
+        self.write(f"(Reading database ... {194812 + len(pkgs) * 37} files and directories currently installed.)\n")
+        for n in names:
+            if n in pkgs:
+                info = pkgs.pop(n)
+                self.write(f"Removing {n} ({info.get('version')}) ...\n")
+                for f in info.get("files") or []:
+                    try:
+                        if self.fs.isfile(f):
+                            self.fs.remove(f)
+                    except Exception:
+                        pass
+            elif n in base:
+                self.errorWrite(f"dpkg: dependency problems prevent removal of {n}:\n ubuntu-server depends on {n}.\n\ndpkg: error processing package {n} (--{'purge' if purge else 'remove'}):\n dependency problems - not removing\nErrors were encountered while processing:\n {n}\n")
+                self.exit_code = 1
+            else:
+                self.errorWrite(f"dpkg: warning: ignoring request to remove {n} which isn't installed\n")
+        _ = debpkg
+
     def call(self) -> None:
         args = list(self.args)
         if "--print-architecture" in args:
@@ -788,6 +902,17 @@ class Command_dpkg(HoneyPotCommand):
                 "later for copying conditions. There is NO warranty.\n"
             )
             return
+        for flag in ("-i", "--install", "--unpack"):
+            if flag in args:
+                self._install([a for a in args if not a.startswith("-")])
+                return
+        for flag in ("-r", "--remove", "-P", "--purge"):
+            if flag in args:
+                self._remove([a for a in args if not a.startswith("-")], purge=flag in ("-P", "--purge"))
+                return
+        if "--info" in args or "-I" in args or "--contents" in args or "-c" in args:
+            Command_dpkg_deb.call(self)  # type: ignore[arg-type]
+            return
         for flag, handler in (("-S", self._search), ("--search", self._search),
                               ("-L", self._list_files), ("--listfiles", self._list_files),
                               ("-s", self._status), ("--status", self._status)):
@@ -799,16 +924,29 @@ class Command_dpkg(HoneyPotCommand):
                     return
                 handler(operands)
                 return
-        if "-l" in args or "--list" in args or "-W" in args:
-            self.write(
-                "Desired=Unknown/Install/Remove/Purge/Hold\n"
-                "| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
-                "|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n"
-                "||/ Name                       Version                        Architecture Description\n"
-                "+++-==========================-==============================-============-========================================\n"
-            )
-            for name, ver, arch, desc, _base in self._installed():
-                self.write(f"ii  {name:<26} {ver:<30} {arch:<12} {desc}\n")
+        if "-l" in args or "--list" in args or "-W" in args or "--show" in args:
+            import fnmatch
+
+            pats = [a for a in args if not a.startswith("-")]
+            rows = self._installed()
+            chosen = [r for r in rows if not pats or any(fnmatch.fnmatchcase(r[0], p) for p in pats)]
+            missing = [p for p in pats if not any(fnmatch.fnmatchcase(r[0], p) for r in rows)]
+            if "-W" in args or "--show" in args:
+                for name, ver, _arch, _desc, _base in chosen:
+                    self.write(f"{name}\t{ver}\n")
+            elif chosen:
+                self.write(
+                    "Desired=Unknown/Install/Remove/Purge/Hold\n"
+                    "| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
+                    "|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n"
+                    "||/ Name                       Version                        Architecture Description\n"
+                    "+++-==========================-==============================-============-========================================\n"
+                )
+                for name, ver, arch, desc, _base in chosen:
+                    self.write(f"ii  {name:<26} {ver:<30} {arch:<12} {desc}\n")
+            for p in missing:
+                self.errorWrite(f"dpkg-query: no packages found matching {p}\n")
+                self.exit_code = 1
             return
         self.errorWrite(
             "dpkg: error: need an action option\n\n"
@@ -820,6 +958,138 @@ class Command_dpkg(HoneyPotCommand):
             "Options marked [*] produce a lot of output - pipe it through 'less' or 'more' !\n"
         )
         self.exit_code = 2
+
+
+def _dpkg_install(cmd: HoneyPotCommand, debs: list[str]) -> None:
+    from cowrie.commands import debpkg
+
+    if not debs:
+        cmd.errorWrite("dpkg: error: --install needs at least one package archive file argument\n\nType dpkg --help for help about installing and deinstalling packages [*];\nUse 'apt' or 'aptitude' for user-friendly package management;\nType dpkg -Dhelp for a list of dpkg debug flag values;\nType dpkg --force-help for a list of forcing options;\nType dpkg-deb --help for help about manipulating *.deb files;\n\nOptions marked [*] produce a lot of output - pipe it through 'less' or 'more' !\n")
+        cmd.exit_code = 2
+        return
+    if int(cmd.user.get("uid", 0)) != 0:
+        cmd.errorWrite("dpkg: error: requested operation requires superuser privilege\n")
+        cmd.exit_code = 2
+        return
+    failed: list[str] = []
+    first = True
+    for deb in debs:
+        path = cmd.fs.resolve_path(deb, cmd.cwd)
+        if not cmd.fs.exists(path) or cmd.fs.isdir(path):
+            cmd.errorWrite(f"dpkg: error: cannot access archive '{deb}': No such file or directory\n")
+            cmd.exit_code = 2
+            return
+        try:
+            raw = cmd.fs.file_contents(path)
+            control, data = debpkg.read_deb(raw)
+        except debpkg.NotADeb:
+            cmd.errorWrite(
+                f"dpkg-deb: error: '{deb}' is not a Debian format archive\n"
+                f"dpkg: error processing archive {deb} (--install):\n"
+                " dpkg-deb --control subprocess returned error exit status 2\n"
+            )
+            failed.append(deb)
+            continue
+        except Exception:
+            cmd.errorWrite(
+                f"dpkg-deb: error: unexpected end of file in archive member header in {deb}\n"
+                f"dpkg: error processing archive {deb} (--install):\n"
+                " dpkg-deb --control subprocess returned error exit status 2\n"
+            )
+            failed.append(deb)
+            continue
+        name = control.get("Package", "unknown")
+        ver = control.get("Version", "0")
+        arch = control.get("Architecture", "amd64")
+        if arch not in ("amd64", "all"):
+            cmd.errorWrite(
+                f"dpkg: error processing archive {deb} (--install):\n"
+                f" package architecture ({arch}) does not match system (amd64)\n"
+            )
+            failed.append(deb)
+            continue
+        have = debpkg.installed(cmd.protocol).get(name)
+        if have is None:
+            cmd.write(f"Selecting previously unselected package {name}.\n")
+        if first:
+            cmd.write(f"(Reading database ... {194812 + len(debpkg.installed(cmd.protocol)) * 37} files and directories currently installed.)\n")
+            first = False
+        cmd.write(f"Preparing to unpack {deb} ...\n")
+        if have is not None:
+            cmd.write(f"Unpacking {name} ({ver}) over ({have.get('version')}) ...\n")
+        else:
+            cmd.write(f"Unpacking {name} ({ver}) ...\n")
+        files = debpkg.unpack(cmd, data)
+        desc = control.get("Description", "").split("\n")[0]
+        debpkg.record(cmd.protocol, name, ver, desc, [f for f in files if not f.endswith("/")])
+        cmd.write(f"Setting up {name} ({ver}) ...\n")
+        if any(f.startswith("/usr/share/man/") for f in files):
+            cmd.write("Processing triggers for man-db (2.10.2-1) ...\n")
+    if failed:
+        cmd.errorWrite("Errors were encountered while processing:\n" + "".join(f" {d}\n" for d in failed))
+        cmd.exit_code = 1
+
+
+class Command_dpkg_deb(HoneyPotCommand):
+    """dpkg-deb -c/--contents, -x/--extract, -I/--info, -f/--field, --version."""
+
+    def call(self) -> None:
+        from cowrie.commands import debpkg
+
+        args = list(self.args)
+        if "--version" in args:
+            self.write("Debian 'dpkg-deb' package management program version 1.21.1 (amd64).\n"
+                       "This is free software; see the GNU General Public License version 2 or\n"
+                       "later for copying conditions. There is NO warranty.\n")
+            return
+        action = next((a for a in args if a in ("-c", "--contents", "-x", "--extract", "-X", "--vextract", "-I", "--info", "-f", "--field", "-W", "--show")), None)
+        operands = [a for a in args if not a.startswith("-")]
+        if action is None or not operands:
+            self.errorWrite("dpkg-deb: error: need an action option\n\nType dpkg-deb --help for help.\n")
+            self.exit_code = 2
+            return
+        deb = operands[0]
+        path = self.fs.resolve_path(deb, self.cwd)
+        if not self.fs.exists(path) or self.fs.isdir(path):
+            self.errorWrite(f"dpkg-deb: error: failed to read archive '{deb}': No such file or directory\n")
+            self.exit_code = 2
+            return
+        try:
+            control, data = debpkg.read_deb(self.fs.file_contents(path))
+        except Exception:
+            self.errorWrite(f"dpkg-deb: error: '{deb}' is not a Debian format archive\n")
+            self.exit_code = 2
+            return
+        if action in ("-c", "--contents"):
+            from cowrie.commands.tar import Command_tar
+
+            for m in debpkg.list_data(data):
+                line = Command_tar._long(m)
+                self.write(line.replace(f"{m.uname or m.uid}/{m.gname or m.gid}", "root/root", 1))
+        elif action in ("-x", "--extract", "-X", "--vextract"):
+            if len(operands) < 2:
+                self.errorWrite("dpkg-deb: error: --extract needs a target directory.\nPerhaps you should be using dpkg --install ?\n")
+                self.exit_code = 2
+                return
+            target = self.fs.resolve_path(operands[1], self.cwd)
+            if not self.fs.exists(target):
+                self.fs.mkdir(target, self.user["uid"], self.user["gid"], 4096, 0o40755)
+            files = debpkg.unpack(self, data, target)
+            if action in ("-X", "--vextract"):
+                for f in files:
+                    self.write("." + f + "\n")
+        elif action in ("-f", "--field"):
+            wanted = operands[1:]
+            for k, v in control.items():
+                if not wanted or k in wanted:
+                    self.write((f"{k}: {v}" if not wanted or len(wanted) > 1 else v) + "\n")
+        elif action in ("-W", "--show"):
+            self.write(f"{control.get('Package')}\t{control.get('Version')}\n")
+        else:
+            raw = self.fs.file_contents(path)
+            self.write(f" new Debian package, version 2.0.\n size {len(raw)} bytes: control archive=1024 bytes.\n")
+            for k, v in control.items():
+                self.write(f" {k}: {v}\n")
 
 
 class Command_lsof(HoneyPotCommand):
@@ -968,19 +1238,48 @@ class Command_gzip(HoneyPotCommand):
         decompress = self.decompress_default
         to_stdout = self.stdout_default
         keep = False
+        test = False
+        listing = False
+        force = False
         files: list[str] = []
+        prog = "zcat" if self.stdout_default else ("gunzip" if self.decompress_default else "gzip")
         for a in self.args:
             if a == "-" or not a.startswith("-"):
                 files.append(a)
             elif a.startswith("--"):
+                if a in ("--version",):
+                    self.write(
+                        "gzip 1.10\nCopyright (C) 2018 Free Software Foundation, Inc.\n"
+                        "Copyright (C) 1993 Jean-loup Gailly.\n"
+                        "This is free software.  You may redistribute copies of it under the terms of\n"
+                        "the GNU General Public License <https://www.gnu.org/licenses/gpl.html>.\n"
+                        "There is NO WARRANTY, to the extent permitted by law.\n\n"
+                        "Written by Jean-loup Gailly.\n"
+                    )
+                    return
+                if a == "--help":
+                    self.write(f"Usage: {prog} [OPTION]... [FILE]...\nCompress or uncompress FILEs (by default, compress FILES in-place).\n")
+                    return
                 decompress |= a in ("--decompress", "--uncompress")
                 to_stdout |= a in ("--stdout", "--to-stdout")
                 keep |= a == "--keep"
+                test |= a == "--test"
+                listing |= a == "--list"
+                force |= a == "--force"
             else:
                 # Short flags may be clustered: -dc, -cd, -dkf ...
                 decompress |= "d" in a[1:]
                 to_stdout |= "c" in a[1:]
                 keep |= "k" in a[1:]
+                test |= "t" in a[1:]
+                listing |= "l" in a[1:]
+                force |= "f" in a[1:]
+                if "V" in a[1:]:
+                    self.write("gzip 1.10\n")
+                    return
+        if test or listing:
+            self._test_or_list(files, listing)
+            return
         if not files:
             data = self.input_data or b""
             try:
@@ -996,8 +1295,13 @@ class Command_gzip(HoneyPotCommand):
                 self.errorWrite(f"gzip: {f}: No such file or directory\n")
                 self.exit_code = 1
                 continue
-            if decompress and not to_stdout and not p.endswith(".gz"):
+            suffix = next((x for x in (".gz", ".tgz", ".taz", ".z", "-gz", ".Z") if p.endswith(x)), None)
+            if decompress and not to_stdout and suffix is None:
                 self.errorWrite(f"gzip: {f}: unknown suffix -- ignored\n")
+                self.exit_code = 2
+                continue
+            if not decompress and not to_stdout and p.endswith((".gz", ".tgz")) and not force:
+                self.errorWrite(f"gzip: {f} already has {'.gz' if p.endswith('.gz') else '.tgz'} suffix -- unchanged\n")
                 self.exit_code = 2
                 continue
             raw = self.fs.file_contents(p)
@@ -1010,8 +1314,16 @@ class Command_gzip(HoneyPotCommand):
             if to_stdout:
                 self.writeBytes(out)
             else:
-                dest = p[:-3] if decompress else (p + ".gz")
-                dest_disp = f[:-3] if decompress else (f + ".gz")
+                if decompress:
+                    repl = ".tar" if suffix in (".tgz", ".taz") else ""
+                    dest = p[: -len(suffix or ".gz")] + repl
+                    dest_disp = f[: -len(suffix or ".gz")] + repl
+                else:
+                    dest, dest_disp = p + ".gz", f + ".gz"
+                if self.fs.exists(dest) and not force:
+                    self.errorWrite(f"gzip: {dest_disp} already exists;\tnot overwritten\n")
+                    self.exit_code = 2
+                    continue
                 try:
                     self.fs.mkfile(dest, self.user["uid"], self.user["gid"], len(out), 33188)
                 except fs.OperationNotPermitted:
@@ -1027,6 +1339,42 @@ class Command_gzip(HoneyPotCommand):
                         self.fs.remove(p)
                     except Exception:
                         pass
+
+
+    def _test_or_list(self, files: list[str], listing: bool) -> None:
+        """gzip -t (check integrity, change nothing) and gzip -l."""
+        if listing:
+            self.write("         compressed        uncompressed  ratio uncompressed_name\n")
+        tot_c = tot_u = 0
+        for f in files or ["-"]:
+            if f == "-":
+                raw = self.input_data or b""
+                shown = "stdin"
+            else:
+                p = self.fs.resolve_path(f, self.cwd)
+                if not self.fs.exists(p) or self.fs.isdir(p):
+                    self.errorWrite(f"gzip: {f}: No such file or directory\n")
+                    self.exit_code = 1
+                    continue
+                raw = self.fs.file_contents(p)
+                shown = f
+            try:
+                out = _gunzip_bounded(raw)
+            except EOFError:
+                self.errorWrite(f"gzip: {shown}: unexpected end of file\n")
+                self.exit_code = 1
+                continue
+            except Exception:
+                self.errorWrite(f"gzip: {shown}: not in gzip format\n")
+                self.exit_code = 1
+                continue
+            if listing:
+                size_u = int.from_bytes(raw[-4:], "little") if len(raw) >= 4 else len(out)
+                ratio = (1 - len(raw) / size_u) * 100 if size_u else 0.0
+                name = shown[:-3] if shown.endswith(".gz") else (shown[:-4] + ".tar" if shown.endswith(".tgz") else shown)
+                self.write(f"{len(raw):>19} {size_u:>19} {ratio:5.1f}% {name}\n")
+                tot_c += len(raw)
+                tot_u += size_u
 
 
 class Command_gunzip(Command_gzip):
@@ -1126,6 +1474,7 @@ for _name, _cls in (
     ("timeout", Command_timeout),
     ("dpkg", Command_dpkg),
     ("dpkg-query", Command_dpkg),
+    ("dpkg-deb", Command_dpkg_deb),
     ("lsof", Command_lsof),
     ("file", Command_file),
     ("gzip", Command_gzip),

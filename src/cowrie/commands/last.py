@@ -46,15 +46,20 @@ class Command_last(HoneyPotCommand):
 
     def call(self) -> None:
         limit: int | None = None
+        names: list[str] = []
+        extended = False
         line = list(self.args)
         while len(line):
             arg = line.pop(0)
             if not arg.startswith("-"):
+                names.append(arg)
                 continue
             elif arg == "-n" and len(line) and line[0].isdigit():
                 limit = int(line.pop(0))
             elif arg[1:].isdigit():
                 limit = int(arg[1:])
+            elif arg in ("-x", "--system"):
+                extended = True
 
         boot = self.protocol.boot_time()
         rows: list[str] = [
@@ -97,16 +102,16 @@ class Command_last(HoneyPotCommand):
                     )
                 )
 
-            if self.protocol.logintime - boot > 86_400:
-                rows.append(
-                    "{:8s} {:12s} {:16s} {}   still running\n".format(
-                        "reboot",
-                        "system boot",
-                        str(veneer_profile().get("os", {}).get("kernel_version") or "5.15.0-122-generic")[:16],
-                        last_date(boot, seconds=False),
-                    )
-                )
-
+        kernel = str(veneer_profile().get("os", {}).get("kernel_release") or veneer_profile().get("os", {}).get("kernel_version") or "5.15.0-122-generic")[:16]
+        if extended:
+            rows.append("{:8s} {:12s} {:16s} {}   still running\n".format(
+                "runlevel", "(to lvl 5)", kernel, last_date(boot + 14, seconds=False)))
+        rows.append("{:8s} {:12s} {:16s} {}   still running\n".format(
+            "reboot", "system boot", kernel, last_date(boot, seconds=False)))
+        if names:
+            rows = [r for r in rows if r.split(" ", 1)[0] in names
+                    or ("reboot" in names and r.startswith("runlevel"))
+                    or any(r[9:21].strip() == n or r[9:21].strip() == f"pts/{n}" for n in names)]
         if limit is not None:
             rows = rows[:limit]
 

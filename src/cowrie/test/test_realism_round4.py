@@ -517,7 +517,8 @@ class ChattrOperationNotPermittedTests(_ShellBase):
         self.proto.fs.mkfile("/tmp/plain", 0, 0, 5, stat.S_IFREG | 0o644)
         self.proto.fs.getfile("/tmp/plain")[fs.A_CONTENTS] = b"hello"
         self._make_immutable_file("/tmp/plain.gz")
-        gzout = self.run_cmd("gzip /tmp/plain; echo rc=$?")
+        # -f: without it gzip stops at "already exists; not overwritten".
+        gzout = self.run_cmd("gzip -f /tmp/plain; echo rc=$?")
         self.assertEqual(gzout, b"gzip: /tmp/plain.gz: Operation not permitted\nrc=1\n")
 
     def test_pwd_install_session_user_survives_immutable_home(self) -> None:

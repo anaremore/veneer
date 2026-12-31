@@ -215,6 +215,11 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
             self._emit_connect_pending = True
         else:
             self._emit_connect()
+            if self._instance_rebooting():
+                # The client's machine is still coming back from a reboot it
+                # was given: sshd is not listening yet.
+                self.transport.loseConnection()
+                return
 
         self.transport.write(self.ourVersionString + b"\r\n")
         self.currentEncryptions = transport.SSHCiphers(
@@ -224,6 +229,16 @@ class HoneyPotSSHTransport(KexMessageTransport, TimeoutMixin):
 
         self.startTime = time.time()
         self.setTimeout(self.auth_timeout)
+
+    def _instance_rebooting(self) -> bool:
+        from cowrie.core import reboot_gate
+
+        try:
+            peer = self.transport.getPeer().host
+        except Exception:
+            return False
+        m = self.ipv4rex.search(peer)
+        return reboot_gate.is_rebooting(m.group(1) if m else peer)
 
     def _emit_connect(self) -> None:
         """

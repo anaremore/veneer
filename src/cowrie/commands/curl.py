@@ -687,6 +687,13 @@ class Command_curl(HoneyPotCommand):
             api_key = f"sk-{host[:8]}-{hashlib.sha256(host.encode()).hexdigest()[:32]}"
         auth_ok = any(api_key in h for h in self.req_headers)
         if self.port == 8000:
+            from cowrie.shell import gpuproc
+
+            if not gpuproc.vllm_alive(self.protocol):
+                return None
+            vcfg = prof.get("services", {}).get("vllm", {}) if prof else {}
+            model_id = str(vcfg.get("primary_model") or vcfg.get("model_path") or "meta-llama/Llama-3.1-70B-Instruct")
+            max_len = int(vcfg.get("max_model_len") or 32768)
             if path == "/version":
                 return 200, '{"version":"0.6.2"}\n', "application/json"
             if path == "/health":
@@ -696,13 +703,13 @@ class Command_curl(HoneyPotCommand):
             if path == "/v1/models":
                 return (
                     200,
-                    '{"object":"list","data":[{"id":"/raid/models/Llama-3.1-70B-Instruct","object":"model","created":1733620800,"owned_by":"vllm","max_model_len":32768}]}\n',
+                    json.dumps({"object": "list", "data": [{"id": model_id, "object": "model", "created": int(self.protocol.boot_time()) + 3600, "owned_by": "vllm", "root": str(vcfg.get("model_path") or model_id), "parent": None, "max_model_len": max_len}]}, separators=(",", ":")) + "\n",
                     "application/json",
                 )
             if path == "/v1/chat/completions":
                 return (
                     200,
-                    '{"id":"chatcmpl-9f2a8c1e","object":"chat.completion","created":1733875200,"model":"/raid/models/Llama-3.1-70B-Instruct","choices":[{"index":0,"message":{"role":"assistant","content":"Ready."},"finish_reason":"stop"}]}\n',
+                    json.dumps({"id": "chatcmpl-" + hashlib.sha256(str(time.time()).encode()).hexdigest()[:32], "object": "chat.completion", "created": int(time.time()), "model": model_id, "choices": [{"index": 0, "message": {"role": "assistant", "content": "Ready."}, "logprobs": None, "finish_reason": "stop", "stop_reason": None}], "usage": {"prompt_tokens": 12, "total_tokens": 15, "completion_tokens": 3}}, separators=(",", ":")) + "\n",
                     "application/json",
                 )
             return 404, '{"detail":"Not Found"}\n', "application/json"

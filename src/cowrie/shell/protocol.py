@@ -23,7 +23,7 @@ from twisted.protocols.policies import TimeoutMixin
 import cowrie.commands
 from cowrie.core.config import CowrieConfig
 from cowrie.core.resources import list_data_files, read_data_bytes
-from cowrie.shell import command, devices, fs, honeypot, procfs
+from cowrie.shell import command, devices, fs, honeypot, instance_state, procfs
 from cowrie.shell.script import run_script_file
 
 if TYPE_CHECKING:
@@ -184,12 +184,19 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
             ("/proc/sys/kernel/hostname", procfs.kernel_hostname),
             ("/proc/sys/kernel/random/boot_id", procfs.boot_id),
             ("/proc/meminfo", procfs.meminfo),
+            ("/proc/self/mountinfo", procfs.self_mountinfo),
+            ("/proc/self/mounts", procfs.self_mounts),
+            ("/proc/1/mountinfo", procfs.self_mountinfo),
+            ("/proc/1/mounts", procfs.self_mounts),
             ("/swap.img", procfs.swap_image),
         ):
             self.fs.generated_files[path] = session(generate)
         self.fs.generated_files["/proc/sys/kernel/osrelease"] = procfs.kernel_osrelease
         self.fs.generated_files["/proc/sys/kernel/version"] = procfs.kernel_version_string
         self.fs.generated_files["/proc/sys/kernel/random/uuid"] = procfs.random_uuid
+        from cowrie.shell import procwrite
+
+        procwrite.register_all(self)
 
         idle_timeout = CowrieConfig.getint("honeypot", "idle_timeout", fallback=180)
         self.setTimeout(idle_timeout)
@@ -355,6 +362,24 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
                     raw = self.fs.file_contents(path)
                 except Exception:
                     raw = b""
+                from cowrie.commands import fetch as _fetch
+
+                known = _fetch.identify(raw) if raw else None
+                if known is None:
+                    from cowrie.commands import pkgbin as _pkgbin
+
+                    known = _pkgbin.lookup(self.protocol, path)
+                if known is not None:
+                    # A tool we emulate, unpacked from its release or
+                    # installed from a package: run the emulation instead
+                    # of a silent job or the script through our shell.
+                    sub = known(self.protocol, *self.args)
+                    sub.write = self.write  # type: ignore[method-assign]
+                    sub.errorWrite = self.errorWrite  # type: ignore[method-assign]
+                    sub.input_data = getattr(self, "input_data", None)
+                    sub.call()
+                    self.exit_code = getattr(sub, "exit_code", 0)
+                    return
                 if is_uploaded and raw[:4] == b"\x7fELF":
                     if self._try_emulate_elf(path, raw, prefix, fnode):
                         return
@@ -884,6 +909,20 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
             if not live_stdin:
                 obj.eofReceived()
 
+    def first_boot_time(self) -> float:
+        """When the machine booted before any reboot inside this instance:
+        what container creation dates and old log lines are anchored to."""
+        override = instance_state.boot_override(instance_state.server_of(self))
+        if override is None:
+            return self.boot_time()
+        state = instance_state.server_of(self).instance_state
+        saved = state.pop("boot_time", None)
+        try:
+            return self.boot_time()
+        finally:
+            if saved is not None:
+                state["boot_time"] = saved
+
     def boot_time(self) -> float:
         """When the emulated machine booted: boot_offset before cowrie
         started."""
@@ -898,7 +937,14 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
         starttime = getattr(factory, "starttime", None)
         if starttime is None:
             starttime = time.time()
-        return float(starttime) - boot_offset()
+        base = float(starttime) - boot_offset()
+        # A reboot inside this instance moves its boot time forward.
+        override = instance_state.boot_override(instance_state.server_of(self))
+        if override is None:
+            return base
+        # While the machine is still "down" the new boot is in the future;
+        # a session that outlives the cut never sees a negative uptime.
+        return max(base, min(override, time.time() - 1.0))
 
     def uptime(self):
         """

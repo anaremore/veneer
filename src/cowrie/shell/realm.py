@@ -36,6 +36,14 @@ class HoneyPotRealm:
         global _ACTIVE_REALM
         self._servers_by_ip: OrderedDict[str, shellserver.CowrieServer] = OrderedDict()
         _ACTIVE_REALM = self
+        from cowrie.core import reboot_gate
+        from cowrie.shell import instance_state
+
+        def rebooting(ip: str) -> bool:
+            server = get_server_for_ip(ip)
+            return server is not None and instance_state.is_down(server)
+
+        reboot_gate.register(rebooting)
         if persist.enabled():
             from twisted.internet import reactor
 

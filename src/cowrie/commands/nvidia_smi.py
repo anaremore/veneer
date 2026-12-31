@@ -143,6 +143,10 @@ GPU_PROCESSES = [
 
 commands: dict[str, Any] = {}
 
+# The server of the nvidia-smi invocation being rendered (the reactor runs
+# one command at a time), so the process list follows its kills.
+_SERVER: Any = None
+
 
 def _query_field(gpu: dict[str, Any], field: str, nounits: bool) -> str:
     f = field.strip().lower()
@@ -189,7 +193,12 @@ def _gpu_processes(
     the selected GPUs: the host's own workload, then jobs the session
     started. The table's Processes section and --query-compute-apps both
     read this, so they always agree."""
-    procs = [p for p in GPU_PROCESSES if p[0] in selected_ids]
+    host = None
+    if _SERVER is not None:
+        from cowrie.shell import gpuproc
+
+        host = gpuproc.gpu_processes(_SERVER, {g["index"]: g["mem_used"] for g in _base_gpus()})
+    procs = [p for p in (GPU_PROCESSES if host is None else host) if p[0] in selected_ids]
     for job in sim_jobs or []:
         for gidx in job.get("gpus") or ():
             if gidx in selected_ids:
@@ -398,12 +407,20 @@ def _base_gpus() -> list[dict[str, Any]]:
     profile_devs = node_gpu_devices()
     if not profile_devs:
         return GPUS
+    from cowrie.core.node_profile import veneer_profile
+
+    vcfg = veneer_profile().get("services", {}).get("vllm", {}) or {}
+    # The vLLM server holds the first tensor_parallel_size GPUs.
+    n_busy = int(vcfg.get("tensor_parallel_size") or 0) if vcfg.get("enabled") else 0
+    if n_busy <= 0:
+        n_busy = max(1, len(profile_devs) // 2)
+    util = float(vcfg.get("gpu_memory_utilization") or 0.88)
     out: list[dict[str, Any]] = []
     for d in profile_devs:
         idx = int(d.get("index", len(out)))
         mem_total = int(d.get("memory_mib", 81920))
         tdp = float(d.get("tdp_watts", 700))
-        busy = idx < max(1, len(profile_devs) // 2)
+        busy = idx < n_busy
         out.append(
             {
                 "index": idx,
@@ -414,7 +431,7 @@ def _base_gpus() -> list[dict[str, Any]]:
                 "temp": 49 + (idx % 4) if busy else 32 + (idx % 3),
                 "power_draw": round(tdp * (0.45 if busy else 0.10), 2),
                 "power_limit": tdp,
-                "mem_used": int(mem_total * 0.88) if busy else 4,
+                "mem_used": int(mem_total * util) if busy else 4,
                 "mem_total": mem_total,
                 "util_gpu": 40 + (idx % 5) if busy else 0,
                 "util_mem": 28 if busy else 0,
@@ -429,9 +446,18 @@ def _live_gpus(sim_jobs: list[dict[str, Any]] | None = None) -> list[dict[str, A
     active_sim_gpus: set[int] = set()
     for job in sim_jobs or []:
         active_sim_gpus.update(job.get("gpus") or ())
+    busy = None
+    if _SERVER is not None:
+        from cowrie.shell import gpuproc
+
+        busy = gpuproc.busy_gpus(_SERVER)
     out: list[dict[str, Any]] = []
     for base in _base_gpus():
         g = dict(base)
+        if busy is not None and g["index"] not in busy and g["util_gpu"] > 0:
+            # Its process was killed: the memory is freed, the GPU idles.
+            g.update(mem_used=4, util_gpu=0, util_mem=0, temp=33 + g["index"] % 3,
+                     power_draw=round(g["power_limit"] * 0.10, 2))
         if g["index"] in active_sim_gpus:
             g["temp"] = random.randint(63, 70)
             g["power_draw"] = round(random.uniform(565.0, 625.0), 2)
@@ -465,6 +491,8 @@ class Command_nvidia_smi(HoneyPotCommand):
         args = list(self.args)
         from cowrie.shell import jobs as jobmod
 
+        global _SERVER
+        _SERVER = self.protocol.user.server
         sim_jobs = jobmod.alive(self.protocol.user.server)
         live = _live_gpus(sim_jobs)
         selected = list(live)

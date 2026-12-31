@@ -183,7 +183,8 @@ or available locally via: info '(coreutils) du invocation'\n"""
 
         total = own
         children = node[fs.A_CONTENTS]
-        if isinstance(children, list):
+        # Base-image directories are frozen tuples until written to.
+        if isinstance(children, (list, tuple)):
             for child in children:
                 cname = child[fs.A_NAME]
                 if cname in (".", ".."):

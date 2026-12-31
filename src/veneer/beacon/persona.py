@@ -317,9 +317,32 @@ def load_profile_file(path: str | os.PathLike[str], *, strict: bool = False) -> 
     prof["boot_offset"] = persona_facts.boot_offset
     prof["boot_id"] = persona_facts.boot_id
     prof["docker_engine_id"] = persona_facts.docker_engine_id
+    prof.update(_vllm_placement(runtime_dir))
     state._PROFILE = prof
     configure_runtime(runtime_dir)
     return state._PROFILE
+
+
+def _vllm_placement(runtime_dir: Path) -> dict[str, Any]:
+    """Whether vLLM runs in a container, and its API PID, read from the same
+    compiled process table `ps` and `docker ps` use (nothing when absent)."""
+    try:
+        table = json.loads((runtime_dir / "cmdoutput.json").read_text(encoding="utf-8"))["command"]["ps"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    prev: dict[str, Any] | None = None
+    for row in table if isinstance(table, list) else []:
+        if not isinstance(row, dict):
+            continue
+        if "vllm.entrypoints" in str(row.get("COMMAND", "")):
+            shim = prev is not None and "containerd-shim" in str(prev.get("COMMAND", ""))
+            try:
+                pid = int(row.get("PID", 0))
+            except (TypeError, ValueError):
+                pid = 0
+            return {"vllm_in_docker": shim, "vllm_api_pid": pid}
+        prev = row
+    return {"vllm_in_docker": False}
 
 
 def _served_models() -> list[str]:

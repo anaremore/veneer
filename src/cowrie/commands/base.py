@@ -327,15 +327,36 @@ commands["date"] = Command_date
 
 
 class Command_yes(HoneyPotCommand):
+    """yes: on a terminal it runs until interrupted; into a pipe or file it
+    writes a bounded burst and ends, as the reader closing the pipe (SIGPIPE)
+    ends the real one (`yes | head -3`, `yes | apt install x`)."""
+
+    _PIPE_BYTES = 64 * 1024
+
     def start(self) -> None:
+        if self.args and self.args[0] == "--version":
+            self.write("yes (GNU coreutils) 8.32\nCopyright (C) 2020 Free Software Foundation, Inc.\n"
+                       "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
+                       "This is free software: you are free to change and redistribute it.\n"
+                       "There is NO WARRANTY, to the extent permitted by law.\n\nWritten by David MacKenzie.\n")
+            self.exit()
+            return
+        if self.args and self.args[0] == "--help":
+            self.write("Usage: yes [STRING]...\n  or:  yes OPTION\nRepeatedly output a line with all specified STRING(s), or 'y'.\n\n"
+                       "      --help     display this help and exit\n      --version  output version information and exit\n")
+            self.exit()
+            return
+        self.line = (" ".join(self.args) if self.args else "y") + "\n"
+        if not self.stdout_is_tty():
+            reps = max(1, self._PIPE_BYTES // len(self.line))
+            self.write(self.line * reps)
+            self.exit()
+            return
         self.y()
 
     def y(self) -> None:
-        if self.args:
-            self.write(f"{' '.join(self.args)}\n")
-        else:
-            self.write("y\n")
-        self.callLater(0.01, self.y)
+        self.write(self.line * 32)
+        self.callLater(0.02, self.y)
 
 
 commands["/usr/bin/yes"] = Command_yes

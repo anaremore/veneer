@@ -329,6 +329,96 @@ def _empty_root(ctime: int) -> list[Any]:
     return ["/", T_DIR, 0, 0, 4096, stat.S_IFDIR | 0o755, ctime, [], None, None]
 
 
+def _model_shards(b: _Builder, honeyfs: Path) -> None:
+    """The weight shards a model's safetensors index names, at their real
+    sizes. Their bytes are synthesized on read (a safetensors header), so a
+    70B model directory is ~140 GB to ls and du, not a few KB of JSON."""
+    if not honeyfs.is_dir():
+        return
+    for index in sorted(honeyfs.rglob("model.safetensors.index.json")):
+        try:
+            meta = json.loads(index.read_text(encoding="utf-8"))
+            shards = sorted(set(meta.get("weight_map", {}).values()))
+            total = int(meta.get("metadata", {}).get("total_size", 0))
+        except (ValueError, OSError, AttributeError, TypeError):
+            continue
+        if not shards or total <= 0:
+            continue
+        rel_dir = "/" + index.parent.relative_to(honeyfs).as_posix()
+        per = total // len(shards)
+        for i, name in enumerate(shards):
+            jitter = (zlib.crc32(f"{b.seed}:{rel_dir}/{name}".encode()) % 4096) * 1024
+            size = per - jitter if i < len(shards) - 1 else total - per * (len(shards) - 1)
+            b.put(f"{rel_dir}/{name}", T_FILE, stat.S_IFREG | 0o644, [], size=max(size, 1 << 20))
+
+
+def _systemd_links(b: _Builder, profile: dict[str, Any], rhel: bool) -> None:
+    """systemd's binaries and the links reboot, shutdown and friends are:
+    `type reboot` finds /sbin/reboot, so ls and file must find it too."""
+    usr_bin = b.resolve_dir("/usr/bin")
+    if b.find_child(usr_bin, "systemctl") is None:
+        b.put("/usr/bin/systemctl", T_FILE, stat.S_IFREG | 0o755, [], size=182352, uid=0, gid=0)
+    sysd = b.resolve_dir("/usr/lib/systemd")
+    if b.find_child(sysd, "systemd") is None:
+        b.put("/usr/lib/systemd/systemd", T_FILE, stat.S_IFREG | 0o755, [], size=1849624, uid=0, gid=0)
+    for name in ("reboot", "shutdown", "poweroff", "halt", "telinit", "runlevel"):
+        if b.find_child(b.resolve_dir("/usr/sbin"), name) is None:
+            target = "/bin/systemctl"
+            b.put(f"/usr/sbin/{name}", T_LINK, stat.S_IFLNK | 0o777, [], size=len(target),
+                  uid=0, gid=0, target=target)
+    if b.find_child(b.resolve_dir("/usr/sbin"), "init") is None:
+        target = "/lib/systemd/systemd"
+        b.put("/usr/sbin/init", T_LINK, stat.S_IFLNK | 0o777, [], size=len(target),
+              uid=0, gid=0, target=target)
+    # /run is a tmpfs systemd fills at boot; the base image's leftovers
+    # (adduser, runit) are not what a booted host has in it.
+    run = b.resolve_dir("/run")
+    run[A_CONTENTS] = []
+    svc = profile.get("services", {})
+    gpu = bool(profile.get("hardware", {}).get("gpu", {}).get("enabled"))
+    docker = bool(svc.get("docker", {}).get("enabled")) or gpu
+    dirs = ["credentials", "dbus", "lock", "log", "mount", "network", "sendsigs.omit.d", "shm",
+            "sshd", "sudo", "systemd", "systemd/system", "systemd/users", "systemd/sessions",
+            "systemd/inaccessible", "tmpfiles.d", "udev", "user", "user/0", "lvm", "mdadm"]
+    if docker:
+        dirs += ["containerd", "docker", "docker/netns", "containerd/io.containerd.runtime.v2.task"]
+    if gpu:
+        dirs += ["nvidia-persistenced", "nvidia-xdriver-" + format(zlib.crc32(b.seed.encode()) & 0xFFFFFFFF, "08x")]
+    for d in dirs:
+        b.put(f"/run/{d}", T_DIR, stat.S_IFDIR | 0o755, [], size=60, uid=0, gid=0)
+    files = {"agetty.reload": b"", "crond.pid": b"1712\n", "sshd.pid": b"1690\n",
+             "motd.dynamic": b"", "utmp": b"", "mdadm/map": b"md127 1.2 00000000:00000000:00000000:00000000 /dev/md/data\n"}
+    if docker:
+        files["docker.pid"] = b"2045\n"
+    if gpu:
+        files["nvidia-persistenced/nvidia-persistenced.pid"] = b"1420\n"
+    for name, data in files.items():
+        b.put(f"/run/{name}", T_FILE, stat.S_IFREG | 0o644, data, size=len(data), uid=0, gid=0)
+    b.put("/run/initctl", T_FIFO, stat.S_IFIFO | 0o600, b"", size=0, uid=0, gid=0)
+    b.put("/run/systemd/notify", T_SOCK, stat.S_IFSOCK | 0o777, b"", size=0, uid=0, gid=0)
+    if docker:
+        b.put("/run/docker.sock", T_SOCK, stat.S_IFSOCK | 0o660, b"", size=0, uid=0, gid=999)
+        b.put("/run/containerd/containerd.sock", T_SOCK, stat.S_IFSOCK | 0o660, b"", size=0, uid=0, gid=0)
+    run[A_SIZE] = 40 + 20 * len(run[A_CONTENTS])
+
+
+def _python_310(b: _Builder) -> None:
+    """Ubuntu 22.04 ships Python 3.10; the base image's 3.11 paths would
+    contradict `python3 --version`."""
+    for parent, old, new in (("/usr/bin", "python3.11", "python3.10"), ("/usr/lib", "python3.11", "python3.10")):
+        pdir = b.resolve_dir(parent)
+        node = b.find_child(pdir, old)
+        if node is not None and b.find_child(pdir, new) is None:
+            node[A_NAME] = new
+    link = b.find_child(b.resolve_dir("/usr/bin"), "python3")
+    target = str(link[A_TARGET] or "") if link is not None else ""
+    if link is not None and link[A_TYPE] == T_LINK and target.rsplit("/", 1)[-1].startswith("python3.1"):
+        # Keep the base image's form of the target (relative or absolute).
+        head = target.rsplit("/", 1)[0] + "/" if "/" in target else ""
+        link[A_TARGET] = head + "python3.10"
+        link[A_SIZE] = len("python3.10")
+
+
 def build_fs_pickle(
     profile: dict[str, Any],
     runtime_dir: Path,
@@ -405,6 +495,11 @@ def build_fs_pickle(
             uid, gid = forced if forced else b.owner_for(rel)
             b.put(rel, T_FILE, mode, raw, size=len(raw), uid=uid, gid=gid)
             files += 1
+
+    _model_shards(b, honeyfs)
+    _systemd_links(b, profile, rhel)
+    if not rhel:
+        _python_310(b)
 
     # txtcmds -> executables in the VFS so `which`/`ls -l` find them
     cmds = 0

@@ -80,6 +80,39 @@ def allocated_blocks_1k(node: Node, path: str) -> int:
     return ((size + 4095) // 4096) * 4
 
 
+def _safetensors_head(path: str, size: int) -> bytes:
+    """The first bytes of a weight shard listed without contents: the
+    safetensors header (an 8-byte little-endian length, then JSON naming
+    bf16 tensors), then tensor data. Only a bounded prefix is produced; the
+    listed size stays what ls, du and stat report."""
+    import hashlib
+    import json
+    import struct
+
+    seed = hashlib.sha256(path.encode()).digest()
+    layer = seed[0] % 80
+    hidden, inter = 8192, 28672
+    tensors: dict[str, object] = {"__metadata__": {"format": "pt"}}
+    offset = 0
+    for part, shape in (
+        ("mlp.down_proj.weight", [hidden, inter]),
+        ("mlp.gate_proj.weight", [inter, hidden]),
+        ("mlp.up_proj.weight", [inter, hidden]),
+        ("self_attn.k_proj.weight", [1024, hidden]),
+        ("self_attn.o_proj.weight", [hidden, hidden]),
+        ("self_attn.q_proj.weight", [hidden, hidden]),
+        ("self_attn.v_proj.weight", [1024, hidden]),
+    ):
+        n = shape[0] * shape[1] * 2
+        tensors[f"model.layers.{layer}.{part}"] = {"dtype": "BF16", "shape": shape, "data_offsets": [offset, offset + n]}
+        offset += n
+    header = json.dumps(tensors, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 8)
+    head = struct.pack("<Q", len(header)) + header
+    body = hashlib.shake_256(seed).digest(min(max(size - len(head), 0), 1 << 16))
+    return (head + body)[: max(size, 0)]
+
+
 def format_human_size(size_bytes: int, *, si: bool = False) -> str:
     """Format a byte count matching GNU coreutils 8.32 human_readable (-h / --si)."""
     if size_bytes <= 0:
@@ -581,6 +614,8 @@ class HoneyPotFilesystem:
             # (The exceptions to this are some system files in /proc and /sys,
             # but it's likely better to return nothing than suspiciously fail.)
             return b""
+        if f[A_TYPE] == T_FILE and path.endswith(".safetensors"):
+            return _safetensors_head(path, int(f[A_SIZE]))
         if f[A_TYPE] == T_FILE and elfsynth.wants_synthesis(
             path, f[A_SIZE], bool(f[A_MODE] & stat.S_IXUSR)
         ):

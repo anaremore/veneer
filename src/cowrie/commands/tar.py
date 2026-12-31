@@ -11,14 +11,24 @@ import io
 import lzma
 import posixpath
 import tarfile
+import time
 
 from twisted.logger import Logger
 
 from cowrie.shell.command import HoneyPotCommand
 from cowrie.shell.fs import (
     A_CONTENTS,
+    A_CTIME,
+    A_GID,
+    A_MODE,
+    A_NAME,
     A_REALFILE,
     A_SIZE,
+    A_TARGET,
+    A_TYPE,
+    A_UID,
+    T_DIR,
+    T_LINK,
     FileNotFound,
     OperationNotPermitted,
 )
@@ -84,10 +94,67 @@ class Command_tar(HoneyPotCommand):
                 )
 
     def call(self) -> None:
-        if len(self.args) < 2:
-            self.errorWrite("tar: You must specify one of the `-Acdtrux' options\n")
-            self.errorWrite("Try `tar --help' or `tar --usage' for more information.\n")
+        if "--version" in self.args:
+            self.write(
+                "tar (GNU tar) 1.34\n"
+                "Copyright (C) 2021 Free Software Foundation, Inc.\n"
+                "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
+                "This is free software: you are free to change and redistribute it.\n"
+                "There is NO WARRANTY, to the extent permitted by law.\n\n"
+                "Written by John Gilmore and Jay Fenlason.\n"
+            )
+            return
+        if "--help" in self.args or "--usage" in self.args:
+            self.write(
+                "Usage: tar [OPTION...] [FILE]...\n"
+                "GNU 'tar' saves many files together into a single tape or disk archive, and can\n"
+                "restore individual files from the archive.\n\n"
+                "Examples:\n"
+                "  tar -cf archive.tar foo bar  # Create archive.tar from files foo and bar.\n"
+                "  tar -tvf archive.tar         # List all files in archive.tar verbosely.\n"
+                "  tar -xf archive.tar          # Extract all files from archive.tar.\n\n"
+                " Main operation mode:\n\n"
+                "  -A, --catenate, --concatenate   append tar files to an archive\n"
+                "  -c, --create               create a new archive\n"
+                "  -d, --diff, --compare      find differences between archive and file system\n"
+                "      --delete               delete from the archive (not on mag tapes!)\n"
+                "  -r, --append               append files to the end of an archive\n"
+                "  -t, --list                 list the contents of an archive\n"
+                "  -u, --update               only append files newer than copy in archive\n"
+                "  -x, --extract, --get       extract files from an archive\n"
+            )
+            return
+        modes = set()
+        for i, arg in enumerate(self.args):
+            if arg.startswith("--"):
+                name = arg.partition("=")[0]
+                if name in ("--create",):
+                    modes.add("c")
+                elif name in ("--list",):
+                    modes.add("t")
+                elif name in ("--extract", "--get"):
+                    modes.add("x")
+                elif name in ("--append", "--update", "--catenate", "--concatenate", "--diff", "--compare", "--delete"):
+                    modes.add("r")
+            elif arg.startswith("-") or i == 0:
+                letters = arg[1:] if arg.startswith("-") else arg
+                for flag in letters:
+                    if flag in "fC":
+                        break
+                    if flag in "ctxrudA":
+                        modes.add(flag)
+        if not modes:
+            self.errorWrite("tar: You must specify one of the '-Acdtrux', '--delete' or '--test-label' options\n")
+            self.errorWrite("Try 'tar --help' or 'tar --usage' for more information.\n")
             self.exit_code = 2
+            return
+        if len(modes) > 1:
+            self.errorWrite("tar: You may not specify more than one '-Acdtrux', '--delete' or  '--test-label' option\n")
+            self.errorWrite("Try 'tar --help' or 'tar --usage' for more information.\n")
+            self.exit_code = 2
+            return
+        if "c" in modes:
+            self._create()
             return
 
         extract = False
@@ -224,9 +291,12 @@ class Command_tar(HoneyPotCommand):
                     if not parts:
                         continue
                 dest = self.fs.resolve_path("/".join(parts), base) if parts else ""
+                if not extract:
+                    self.write(self._long(f) if verbose else f"{f.name}\n")
+                    continue
                 if verbose:
                     self.write(f"{f.name}\n")
-                if not extract or not len(dest):
+                if not len(dest):
                     continue
                 if f.isdir():
                     try:
@@ -270,6 +340,152 @@ class Command_tar(HoneyPotCommand):
             self.errorWrite(
                 "tar: Exiting with failure status due to previous errors\n"
             )
+            self.exit_code = 2
+
+    @staticmethod
+    def _long(f: tarfile.TarInfo) -> str:
+        """One line of `tar -tv`."""
+        kind = "d" if f.isdir() else ("l" if f.issym() else ("h" if f.islnk() else "-"))
+        perms = "".join(
+            c if f.mode & (1 << (8 - i)) else "-" for i, c in enumerate("rwxrwxrwx")
+        )
+        owner = f"{f.uname or f.uid}/{f.gname or f.gid}"
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(f.mtime))
+        name = f.name + ("/" if f.isdir() and not f.name.endswith("/") else "")
+        if f.issym():
+            name += f" -> {f.linkname}"
+        elif f.islnk():
+            name += f" link to {f.linkname}"
+        return f"{kind}{perms} {owner} {f.size:>{max(19 - len(owner), 1)}} {stamp} {name}\n"
+
+    def _create(self) -> None:
+        """tar -c[zjJv]f ARCHIVE [-C DIR] PATH...: build a real archive of the
+        emulated files, so it lists, extracts and hashes like one."""
+        archive = None
+        directory = self.cwd
+        comp = ""
+        verbose = False
+        paths: list[str] = []
+        args = list(self.args)
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a.startswith("--"):
+                name, eq, value = a.partition("=")
+                if name in ("--file", "--directory") and not eq and i + 1 < len(args):
+                    i += 1
+                    value = args[i]
+                if name == "--file":
+                    archive = value
+                elif name == "--directory":
+                    directory = self.fs.resolve_path(value, self.cwd)
+                elif name in ("--gzip", "--gunzip"):
+                    comp = "gz"
+                elif name == "--bzip2":
+                    comp = "bz2"
+                elif name == "--xz":
+                    comp = "xz"
+                elif name == "--verbose":
+                    verbose = True
+            elif a.startswith("-") or i == 0:
+                letters = a[1:] if a.startswith("-") else a
+                for pos, flag in enumerate(letters):
+                    if flag in "fC":
+                        value = letters[pos + 1:] if pos + 1 < len(letters) else (args[i + 1] if i + 1 < len(args) else "")
+                        if pos + 1 >= len(letters):
+                            i += 1
+                        if flag == "f":
+                            archive = value
+                        else:
+                            directory = self.fs.resolve_path(value, self.cwd)
+                        break
+                    if flag == "z":
+                        comp = "gz"
+                    elif flag == "j":
+                        comp = "bz2"
+                    elif flag == "J":
+                        comp = "xz"
+                    elif flag == "v":
+                        verbose = True
+            else:
+                paths.append(a)
+            i += 1
+        if not paths:
+            self.errorWrite("tar: Cowardly refusing to create an empty archive\n")
+            self.errorWrite("Try 'tar --help' or 'tar --usage' for more information.\n")
+            self.exit_code = 2
+            return
+        buf = io.BytesIO()
+        failed = False
+        total = 0
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for p in paths:
+                shown = p.lstrip("/") if p.startswith("/") else p
+                if p.startswith("/"):
+                    self.errorWrite("tar: Removing leading `/' from member names\n")
+                full = self.fs.resolve_path(p, directory)
+                if not self.fs.exists(full):
+                    self.errorWrite(f"tar: {p}: Cannot stat: No such file or directory\n")
+                    failed = True
+                    continue
+                stack = [(full, shown)]
+                while stack and total <= _MAX_TAR_BYTES:
+                    path, name = stack.pop(0)
+                    node = self.fs.getfile(path, follow_symlinks=False)
+                    if node is None:
+                        continue
+                    info = tarfile.TarInfo(name)
+                    info.mode = int(node[A_MODE]) & 0o7777
+                    info.mtime = int(node[A_CTIME])
+                    info.uid, info.gid = int(node[A_UID]), int(node[A_GID])
+                    info.uname = "root" if info.uid == 0 else str(info.uid)
+                    info.gname = "root" if info.gid == 0 else str(info.gid)
+                    if verbose:
+                        self.write(name + ("/" if node[A_TYPE] == T_DIR else "") + "\n")
+                    if node[A_TYPE] == T_DIR:
+                        info.type = tarfile.DIRTYPE
+                        tar.addfile(info)
+                        for child in node[A_CONTENTS]:
+                            if child[A_NAME] not in (".", ".."):
+                                stack.append((posixpath.join(path, child[A_NAME]), f"{name.rstrip('/')}/{child[A_NAME]}"))
+                    elif node[A_TYPE] == T_LINK:
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = str(node[A_TARGET] or "")
+                        tar.addfile(info)
+                    else:
+                        try:
+                            data = self.fs.file_contents(path)
+                        except Exception:
+                            data = b""
+                        data = data[: _MAX_MEMBER_BYTES]
+                        total += len(data)
+                        info.size = len(data)
+                        tar.addfile(info, io.BytesIO(data))
+        raw = buf.getvalue()
+        if comp == "gz":
+            raw = gzip.compress(raw)
+        elif comp == "bz2":
+            raw = bz2.compress(raw)
+        elif comp == "xz":
+            raw = lzma.compress(raw)
+        if archive in (None, "-"):
+            self.writeBytes(raw)
+        else:
+            dest = self.fs.resolve_path(archive, self.cwd)
+            try:
+                self.fs.mkfile(dest, self.user["uid"], self.user["gid"], len(raw), 0o100644)
+            except (OperationNotPermitted, PermissionError, FileNotFound):
+                self.errorWrite(f"tar: {archive}: Cannot open: No such file or directory\n")
+                self.errorWrite("tar: Error is not recoverable: exiting now\n")
+                self.exit_code = 2
+                return
+            node = self.fs.getfile(dest)
+            if node is not None:
+                node[A_CONTENTS] = raw
+                node[A_SIZE] = len(raw)
+                node[A_REALFILE] = None
+        if failed:
+            self.errorWrite("tar: Exiting with failure status due to previous errors\n")
             self.exit_code = 2
 
     def _store_member(self, t: tarfile.TarFile, f: tarfile.TarInfo, dest: str) -> int:

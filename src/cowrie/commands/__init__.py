@@ -52,6 +52,7 @@ command_modules = [
     "lsattr",
     "lscpu",
     "lspci",
+    "misc",
     "mkdir",
     "mktemp",
     "mount",

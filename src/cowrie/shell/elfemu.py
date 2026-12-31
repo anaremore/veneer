@@ -1075,8 +1075,8 @@ def emulate_elf(
         fields = [
             b"Linux",
             hostname.encode("utf-8", "replace"),
-            b"5.15.0-122-generic",
-            b"#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024",
+            (files_map.get("/proc/sys/kernel/osrelease") or b"5.15.0-122-generic").rstrip(b"\n"),
+            (files_map.get("/proc/sys/kernel/version") or b"#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024").rstrip(b"\n"),
             b"x86_64",
             b"(none)",
         ]

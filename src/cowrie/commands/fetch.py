@@ -106,7 +106,9 @@ def _packages(protocol: Any) -> int:
 def _info(cmd: HoneyPotCommand) -> list[tuple[str, str]]:
     prof = veneer_profile()
     os_name = str(prof.get("os", {}).get("pretty_name") or "Ubuntu 22.04.5 LTS")
-    kernel = str(prof.get("os", {}).get("kernel_release") or "5.15.0-122-generic")
+    from cowrie.commands.uname import kernel_version
+
+    kernel = kernel_version() if prof else "5.15.0-122-generic"
     manu, product = hwprofile.platform()
     used, total = _mem(cmd.protocol)
     user = str(cmd.user["username"])

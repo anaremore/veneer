@@ -35,9 +35,17 @@ DGX_DMESG = """[    0.000000] Linux version 5.15.0-122-generic (buildd@lcy02-amd
 """
 
 
-def render_dmesg() -> str:
+def _proc_line(fs: Any, path: str) -> str:
+    try:
+        return fs.file_contents(path).decode("utf-8", "replace").rstrip("\n") if fs is not None else ""
+    except Exception:
+        return ""
+
+
+def render_dmesg(fs: Any = None) -> str:
     """Kernel ring buffer for the configured persona (legacy DGX text when no
-    Veneer profile is configured)."""
+    Veneer profile is configured). Its first two lines are what /proc/version
+    and /proc/cmdline say, as on a real host."""
     prof = veneer_profile()
     if not prof:
         return DGX_DMESG
@@ -63,8 +71,8 @@ def render_dmesg() -> str:
     ram_k = hwprofile.ram_gb() * 1024 * 1024
     avail_k = int(ram_k * 0.984375)
     lines = [
-        f"[    0.000000] Linux version {kver} ({builder}) ({cc}) {kbuild}",
-        f"[    0.000000] Command line: {boot}",
+        f"[    0.000000] {_proc_line(fs, '/proc/version') or f'Linux version {kver} ({builder}) ({cc}) {kbuild}'}",
+        f"[    0.000000] Command line: {_proc_line(fs, '/proc/cmdline') or boot}",
         f"[    0.000000] DMI: {manu} {product}/{product}, BIOS 2.14.1 06/12/2024",
         f"[    0.412801] smpboot: Allowing {total} CPUs, 0 hotplug CPUs",
         f"[    0.428114] Memory: {avail_k}K/{ram_k}K available (16392K kernel code, 4398K rwdata, 10844K rodata)",
@@ -106,7 +114,7 @@ class Command_dmesg(HoneyPotCommand):
             self.errorWrite("dmesg: read kernel buffer failed: Operation not permitted\n")
             self.exit_code = 1
             return
-        self.write(render_dmesg())
+        self.write(render_dmesg(self.fs))
 
 
 commands["/bin/dmesg"] = Command_dmesg

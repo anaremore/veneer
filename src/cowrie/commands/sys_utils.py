@@ -354,7 +354,8 @@ class Command_sysctl(HoneyPotCommand):
 
     _DEFAULTS: dict[str, str] = {
         "kernel.ostype": "Linux",
-        "kernel.osrelease": "5.15.0-122-generic",
+        "kernel.osrelease": "5.15.0-122-generic",  # read from uname below
+        "kernel.version": "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024",  # likewise
         "kernel.hostname": node_hostname(),
         "kernel.pid_max": "4194304",
         "kernel.sysrq": "176",
@@ -385,6 +386,10 @@ class Command_sysctl(HoneyPotCommand):
             return over
         if key == "kernel.hostname":
             return self.protocol.hostname
+        if key in ("kernel.osrelease", "kernel.version"):
+            from cowrie.commands.uname import kernel_build_string, kernel_version
+
+            return kernel_version() if key == "kernel.osrelease" else kernel_build_string()
         if key in self._DEFAULTS:
             return self._DEFAULTS[key]
         path = "/proc/sys/" + key.replace(".", "/")
@@ -793,6 +798,10 @@ class Command_dpkg(HoneyPotCommand):
                     ver = debpkg.openssh_version(ver)
                 out.append((name, ver, "all" if name in ("adduser", "base-passwd", "bash-completion", "ca-certificates", "debconf", "lsb-release", "netbase", "python3-pip", "software-properties-common", "tzdata", "locales") else "amd64", desc, name))
                 have.add(name)
+        for name, ver, desc, _files in debpkg.kernel_packages():
+            if name not in have:
+                out.append((name, ver, "amd64", desc, name))
+                have.add(name)
         for name, info in debpkg.installed(self.protocol).items():
             if name not in have:
                 out.append((name, str(info.get("version", "")), "amd64", str(info.get("desc", "")), name))
@@ -804,6 +813,9 @@ class Command_dpkg(HoneyPotCommand):
         extra = debpkg.installed(self.protocol).get(base)
         if extra is not None:
             return tuple(extra.get("files") or ())
+        for name, _ver, _desc, files in debpkg.kernel_packages():
+            if name == base:
+                return files
         return self._FILES.get(base, ())
 
     def _search(self, patterns: list[str]) -> None:

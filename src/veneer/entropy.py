@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from veneer.os_versions import SSH_BUILDS
+from veneer.os_versions import KERNEL_BUILDS, KERNEL_CURRENT, SSH_BUILDS
 from veneer.schema import MAX_GPUS, PersonaSpec, normalize_seed
 
 # Realistic OS profiles with matched kernel + OpenSSH versions & cipher suites.
@@ -30,7 +30,7 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
         "id": "ubuntu",
         "id_like": "debian",
         "kernel_name": "Linux",
-        "kernel_versions": [
+        "legacy_kernel_versions": [
             ("5.15.0-119-generic", "#129-Ubuntu SMP Fri Aug 2 19:25:20 UTC 2024"),
             ("5.15.0-122-generic", "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024"),
             ("5.15.0-125-generic", "#135-Ubuntu SMP Fri Sep 27 13:53:58 UTC 2024"),
@@ -52,7 +52,7 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
         "id": "ubuntu",
         "id_like": "debian",
         "kernel_name": "Linux",
-        "kernel_versions": [
+        "legacy_kernel_versions": [
             ("6.8.0-45-generic", "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024"),
             ("6.8.0-48-generic", "#48-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep 27 14:04:52 UTC 2024"),
             ("6.8.0-49-generic", "#49-Ubuntu SMP PREEMPT_DYNAMIC Mon Nov 4 02:06:24 UTC 2024"),
@@ -73,7 +73,7 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
         "id": "debian",
         "id_like": "",
         "kernel_name": "Linux",
-        "kernel_versions": [
+        "legacy_kernel_versions": [
             ("6.1.0-25-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.106-3 (2024-08-26)"),
             ("6.1.0-26-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.112-1 (2024-09-30)"),
             ("6.1.0-28-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)"),
@@ -94,7 +94,7 @@ OS_PROFILES: dict[str, dict[str, Any]] = {
         "id": "rocky",
         "id_like": "rhel centos fedora",
         "kernel_name": "Linux",
-        "kernel_versions": [
+        "legacy_kernel_versions": [
             ("5.14.0-427.33.1.el9_4.x86_64", "#1 SMP PREEMPT_DYNAMIC Fri Aug 30 11:02:14 UTC 2024"),
             ("5.14.0-427.37.1.el9_4.x86_64", "#1 SMP PREEMPT_DYNAMIC Wed Sep 25 14:21:08 UTC 2024"),
         ],
@@ -408,6 +408,44 @@ def _ssh_build(spec: Any, seed: str, os_meta: dict[str, Any], legacy_pick: tuple
     return _rng_for(seed, "ssh-build").choices(builds, weights=weights)[0]
 
 
+# The kernel truncates UTS_VERSION (uname -v) to 64 bytes; long HWE strings
+# really do end mid-year on a live host.
+_UTS_LEN = 64
+
+
+def kernel_known(os_profile: str, release: str) -> bool:
+    legacy = OS_PROFILES[os_profile]["legacy_kernel_versions"]
+    return release in KERNEL_BUILDS.get(os_profile, {}) or any(r == release for r, _ in legacy)
+
+
+def _kernel_build(spec: Any, seed: str, legacy: tuple[str, str], booted: int) -> tuple[str, str, str, str]:
+    """(uname -r, uname -v, builder, compiler) for the persona. Builder and
+    compiler are empty for the frozen legacy kernels, whose /proc/version line
+    the decoys still synthesise."""
+    table = KERNEL_BUILDS.get(spec.os_profile, {})
+    legacy_list = OS_PROFILES[spec.os_profile]["legacy_kernel_versions"]
+    if spec.kernel != "auto":
+        if spec.kernel in table:
+            uts, builder, compiler, _ = table[spec.kernel]
+            return spec.kernel, uts[:_UTS_LEN], builder, compiler
+        for release, uts in legacy_list:
+            if release == spec.kernel:
+                return release, uts[:_UTS_LEN], "", ""
+        raise ValueError(f"kernel {spec.kernel!r} is not a known {spec.os_profile} build")
+    current = KERNEL_CURRENT.get(spec.os_profile)
+    if not current:
+        return legacy[0], legacy[1][:_UTS_LEN], "", ""
+    # A host runs a kernel that existed when it last booted.
+    ready = [r for r in current if table[r][3] < booted - 86400]
+    if not ready:
+        older = sorted((e[3], r) for r, e in table.items() if e[3] < booted - 86400)
+        ready = [older[-1][1]] if older else [current[0]]
+    weights = _BUILD_WEIGHTS[-len(ready):] if len(ready) <= len(_BUILD_WEIGHTS) else None
+    release = _rng_for(seed, "kernel-build").choices(ready, weights=weights)[0]
+    uts, builder, compiler, _ = table[release]
+    return release, uts[:_UTS_LEN], builder, compiler
+
+
 def generate_seed() -> str:
     """Return a fresh 128-bit hex seed."""
     return secrets.token_hex(16)
@@ -580,10 +618,11 @@ def resolve_profile(spec: PersonaSpec, now: datetime | float | None = None) -> d
 
     # OS & SSH
     os_meta = OS_PROFILES[spec.os_profile]
-    kernel_version, kernel_build_string = rng_os.choice(os_meta["kernel_versions"])
-    # The os stream used to pick the banner here from the frozen legacy list.
-    # Keep consuming exactly that draw so every later os-stream value (uptime,
-    # filesystem age) stays the same for personas built before banners moved.
+    # The os stream used to pick the kernel and banner here from frozen legacy
+    # lists. Keep consuming exactly those draws so every later os-stream value
+    # (uptime, filesystem age) stays the same for personas built before both
+    # moved to the refreshed tables in os_versions.
+    legacy_kernel = rng_os.choice(os_meta["legacy_kernel_versions"])
     legacy_pick = rng_os.choice(os_meta["legacy_ssh_banners"])
     ssh_banner, ssh_version = _ssh_build(spec, seed, os_meta, legacy_pick)
 
@@ -596,6 +635,9 @@ def resolve_profile(spec: PersonaSpec, now: datetime | float | None = None) -> d
     else:
         now_ts = int(now)
     fs_ctime = now_ts - rng_os.randint(90 * 86400, 420 * 86400)
+    kernel_version, kernel_build_string, kernel_builder, kernel_compiler = _kernel_build(
+        spec, seed, legacy_kernel, now_ts - boot_offset
+    )
 
     # Hardware: MACs, GPUs, serials
     oui = rng_hw.choice(_OUI_PREFIXES)
@@ -674,6 +716,8 @@ def resolve_profile(spec: PersonaSpec, now: datetime | float | None = None) -> d
             "kernel_name": os_meta["kernel_name"],
             "kernel_version": kernel_version,
             "kernel_build_string": kernel_build_string,
+            "kernel_builder": kernel_builder,
+            "kernel_compiler": kernel_compiler,
             "ssh_banner": ssh_banner,
             "ssh_version": ssh_version,
             "ssh_ciphers": os_meta["ssh_ciphers"],

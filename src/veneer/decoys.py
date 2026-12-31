@@ -621,6 +621,10 @@ def _proc_files(c: _Ctx) -> None:
     else:
         gcc = "gcc (GCC) 11.4.1 20231218 (Red Hat 11.4.1-3), GNU ld version 2.35.2-43.el9"
         builder = "mockbuild@iad1-prod-build001.bld.equ.rockylinux.org"
+    # Kernels from the refreshed build table carry their real builder and
+    # compiler; the frozen legacy ones keep the synthesised pair drawn above.
+    builder = c.os.get("kernel_builder") or builder
+    gcc = c.os.get("kernel_compiler") or gcc
     c.put("proc/version", f"Linux version {kver} ({builder}) ({gcc}) {c.os['kernel_build_string']}\n")
 
     root_part = "/dev/nvme0n1p2"

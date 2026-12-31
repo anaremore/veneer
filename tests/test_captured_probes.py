@@ -204,6 +204,18 @@ BANNER = [
     "dpkg -l openssh-server openssh-client | grep ^ii",
 ]
 
+# Every place a host names its kernel must name the same build.
+KERNEL = [
+    "uname -r; uname -v",
+    "cat /proc/version",
+    "dmesg | head -2",
+    "cat /proc/cmdline",
+    "sysctl -n kernel.osrelease kernel.version",
+    "cat /proc/sys/kernel/osrelease /proc/sys/kernel/version",
+    "dpkg -l 'linux-image*' 'linux-modules*' | grep ^ii",
+    "ls /boot /lib/modules",
+]
+
 TELLS = [
     f"echo {_b64(FF_DEB)} | base64 -d > /tmp/ff.deb; dpkg-deb -f /tmp/ff.deb Package Version; dpkg-deb -c /tmp/ff.deb | wc -l",
     "dpkg -i /tmp/ff.deb; echo rc=$?",
@@ -271,7 +283,7 @@ def probe(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, str], dic
     )
     (base / "downloads").mkdir()
     proc = subprocess.run(
-        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS + TELLS + BANNER)],
+        [py, "-c", _HARNESS, str(rt / "cmdoutput.json"), json.dumps(CHECKLIST + EXTRA + SCRIPTS + TELLS + BANNER + KERNEL)],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -608,3 +620,25 @@ def test_openssh_build_agrees_with_the_banner(probe: tuple[dict[str, str], Any])
     rows = out[BANNER[1]].splitlines()
     assert [r.split()[1] for r in rows] == ["openssh-client", "openssh-server"]
     assert all(r.split()[2] == f"1:{upstream}-{rev}" for r in rows), rows
+
+
+def test_kernel_build_agrees_everywhere(probe: tuple[dict[str, str], Any]) -> None:
+    """uname, /proc, dmesg, sysctl and dpkg name one kernel build, and that
+    build comes from the refreshed table with its real builder and compiler."""
+    out, prof = probe
+    osi = prof["os"]
+    rel, uts = osi["kernel_version"], osi["kernel_build_string"]
+    assert out[KERNEL[0]].splitlines() == [rel, uts.rstrip()]
+    proc_version = f"Linux version {rel} ({osi['kernel_builder']}) ({osi['kernel_compiler']}) {uts}"
+    assert osi["kernel_builder"].startswith("buildd@") and "gcc" in osi["kernel_compiler"]
+    assert out[KERNEL[1]].rstrip("\n") == proc_version
+    first, second = out[KERNEL[2]].splitlines()
+    assert first == f"[    0.000000] {proc_version}".rstrip()
+    assert second == f"[    0.000000] Command line: {out[KERNEL[3]].strip()}"
+    assert out[KERNEL[4]].splitlines() == [rel, uts.rstrip()]
+    assert out[KERNEL[5]].splitlines() == [rel, uts.rstrip()]
+    rows = out[KERNEL[6]].splitlines()
+    assert [r.split()[1] for r in rows] == [f"linux-image-{rel}", f"linux-modules-{rel}"]
+    m = re.match(r"#(\S+?)-Ubuntu ", uts)
+    assert all(r.split()[2] == f"{rel.rsplit('-', 1)[0]}.{m.group(1)}" for r in rows), rows
+    assert f"vmlinuz-{rel}" in out[KERNEL[7]] and rel in out[KERNEL[7]].split("/lib/modules:")[-1]

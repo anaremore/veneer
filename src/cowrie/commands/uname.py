@@ -23,12 +23,23 @@ def kernel_name() -> str:
     return CowrieConfig.get("shell", "kernel_name", fallback="Linux")
 
 
+def _profile_os(key: str) -> str:
+    from cowrie.core.node_profile import veneer_profile
+
+    try:
+        return str(veneer_profile().get("os", {}).get(key) or "")
+    except Exception:
+        return ""
+
+
 def kernel_version() -> str:
-    return CowrieConfig.get("shell", "kernel_version", fallback="3.2.0-4-amd64")
+    return _profile_os("kernel_version") or CowrieConfig.get("shell", "kernel_version", fallback="3.2.0-4-amd64")
 
 
 def kernel_build_string() -> str:
-    return CowrieConfig.get(
+    # From the profile first: a 64-byte UTS version can end in a space, which
+    # cowrie.cfg would strip.
+    return _profile_os("kernel_build_string") or CowrieConfig.get(
         "shell", "kernel_build_string", fallback="#1 SMP Debian 3.2.68-1+deb7u1"
     )
 

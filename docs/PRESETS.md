@@ -25,14 +25,16 @@ The `os_profile` field selects a matched set of `/etc/os-release` metadata, Linu
 
 | `os_profile` | Pretty Name | Kernel Candidates | OpenSSH Banner Candidates |
 | :--- | :--- | :--- | :--- |
-| `ubuntu-22.04` | `Ubuntu 22.04.5 LTS` | `5.15.0-119/122/125-generic`, `6.8.0-45-generic` | The last 6 builds in `src/veneer/os_versions.py` |
-| `ubuntu-24.04` | `Ubuntu 24.04.1 LTS` | `6.8.0-45/48/49-generic` | The last 6 builds in `src/veneer/os_versions.py` |
-| `debian-12` | `Debian GNU/Linux 12 (bookworm)` | `6.1.0-25/26/28-amd64` | The last 6 builds in `src/veneer/os_versions.py` |
+| `ubuntu-22.04` | `Ubuntu 22.04.5 LTS` | The current builds in `src/veneer/os_versions.py` | The last 6 builds in `src/veneer/os_versions.py` |
+| `ubuntu-24.04` | `Ubuntu 24.04.1 LTS` | The current builds in `src/veneer/os_versions.py` | The last 6 builds in `src/veneer/os_versions.py` |
+| `debian-12` | `Debian GNU/Linux 12 (bookworm)` | The current builds in `src/veneer/os_versions.py` | The last 6 builds in `src/veneer/os_versions.py` |
 | `rocky-9` | `Rocky Linux 9.4 (Blue Onyx)` | `5.14.0-427.33.1/37.1.el9_4.x86_64` | `SSH-2.0-OpenSSH_8.7` |
 
-The specific patch-level kernel and OpenSSH banner are chosen deterministically from your deployment's `seed`. The banner is drawn from the OpenSSH builds each distro currently ships, weighted towards the newest. A weekly workflow (`.github/workflows/refresh-os-versions.yml`, running `scripts/refresh_os_versions.py`) refreshes that table from Launchpad and Debian and proposes the change as a pull request. `ssh -V` and `dpkg -l openssh-*` always name the same build as the banner.
+The specific patch-level kernel and OpenSSH banner are chosen deterministically from your deployment's `seed`. The banner is drawn from the OpenSSH builds each distro currently ships, weighted towards the newest. A weekly workflow (`.github/workflows/refresh-os-versions.yml`, running `scripts/refresh_os_versions.py`) refreshes the OpenSSH and kernel tables from Launchpad and Debian and proposes the change as a pull request. `ssh -V` and `dpkg -l openssh-*` always name the same build as the banner.
 
-Because the table moves, `deploy/install-systemd.sh` pins the drawn banner into `persona.yaml` as `ssh_banner`, just as it pins `seed`. On an upgrade it pins the banner the running sensor already sends. A sensor's port-22 answer therefore never changes underneath returning attackers. To move a sensor to a current build, set `ssh_banner: auto` and reinstall.
+The kernel works the same way. Fresh personas run a current build that was published before the persona's boot time: the GA and HWE kernels on Ubuntu 22.04, and the GA kernel on 24.04 and Debian 12. Each kernel's `uname -v`, build host and compiler are read from its own linux-headers package (or, for Ubuntu 6.x kernels, from the kernel image), so `uname -a`, `/proc/version`, `dmesg`, `sysctl kernel.osrelease`, `dpkg -l 'linux-image*'`, `/boot` and `/lib/modules` all name the exact real build. `uname -v` is capped at 64 bytes, as the kernel itself caps it, so long HWE strings end mid-year as they do on a real host.
+
+Because the tables move, `deploy/install-systemd.sh` pins the drawn banner and kernel into `persona.yaml` as `ssh_banner` and `kernel`, just as it pins `seed`. On an upgrade it pins the values the running sensor already reports. A sensor's port-22 answer and `uname -r` therefore never change underneath returning attackers. Kernel entries are never dropped from the table, so a pinned kernel keeps resolving after newer builds replace it. To move a sensor to current builds, set `ssh_banner: auto` and/or `kernel: auto` and reinstall.
 
 ---
 
@@ -48,6 +50,7 @@ All fields are validated by `src/veneer/schema.py`. Unknown keys raise a `ValueE
 | `seed` | `string` | `"auto"` | 128-bit hex string for deterministic procedural generation. `veneer init` populates a fresh random seed; `"auto"` generates a new seed on every build. |
 | `os_profile` | `string` | `"ubuntu-22.04"` | One of `ubuntu-22.04`, `ubuntu-24.04`, `debian-12`, `rocky-9`. |
 | `ssh_banner` | `string` | `"auto"` | `"auto"` draws a current OpenSSH build for `os_profile`. Otherwise it must be a build that OS ships, for example `"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.18"`. The installer pins it automatically. |
+| `kernel` | `string` | `"auto"` | `"auto"` draws a current kernel build for `os_profile`. Otherwise it must be a `uname -r` release in the kernel table, for example `"5.15.0-217-generic"`. The installer pins it automatically. |
 | `identity` | `object` | `{}` | Hostname, domain, user, subnet, and timezone settings. |
 | `hardware` | `object` | `{}` | Platform, RAM, storage, CPU, and GPU specifications. |
 | `services` | `object` | `{}` | SSH, AI/infra beacons, and ELF emulation settings. |
